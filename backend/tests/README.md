@@ -43,15 +43,16 @@ suite in a single job as a comprehensive backstop.
 
 ## Local commands
 
-PRA-299 retired the dev container, so the production image no longer carries
-pytest. Backend tests run in a Python 3.14 virtualenv against a throwaway
-Postgres — exactly the way the CI `backend-test` lanes run them, and on the same
-Python line as the shipped 3.14 backend runtime (PRA-319). One-time setup
-(from `backend/`):
+The production image carries only the runtime dependencies (`requirements.txt`),
+so it has no pytest, black, isort or pylint. Test and lint tooling installs from
+`requirements-dev.txt`, which includes the runtime set. Backend tests run in a
+Python 3.14 virtualenv against a throwaway Postgres, exactly the way the CI
+`backend-test` lanes run them, and on the same Python line as the shipped 3.14
+backend runtime (PRA-319). One-time setup (from `backend/`):
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt && pip install -e . && pip install pytest
+pip install -r requirements-dev.txt && pip install -e .
 # a disposable Postgres on localhost:5432 (mirrors the CI service container)
 docker run -d --name praxis-test-db -p 5432:5432 \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=praxis \

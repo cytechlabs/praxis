@@ -111,6 +111,11 @@ RUN /opt/venv/bin/python -m pip uninstall -y pip \
  && ! /usr/local/bin/python -c "import pip" 2>/dev/null \
  && ! find /usr/local /opt/venv -type d -path "*/pip/_vendor" | grep -q .
 
+# Test and lint tooling is installed from requirements-dev.txt, never into this
+# image. Fail the build if one of those packages reaches the runtime venv, for
+# example through a new runtime requirement that depends on one.
+RUN /opt/venv/bin/python -c "import importlib.util, sys; found = [m for m in ('black', 'blib2to3', 'pylint', 'astroid', 'isort', 'pytest', '_pytest', 'pytest_asyncio', 'docker') if importlib.util.find_spec(m)]; print('development tooling in runtime image: ' + ', '.join(found)) if found else None; sys.exit(1 if found else 0)"
+
 COPY --from=builder /build/app /app/app
 COPY --from=builder /build/alembic.ini /app/
 COPY --from=builder /build/alembic /app/alembic

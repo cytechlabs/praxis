@@ -28,7 +28,11 @@ Configuration settings are managed using Pydantic's `BaseSettings` in `backend/a
 
 ## Dependencies
 
-Dependencies are listed in `backend/requirements.txt`. Ensure you have all necessary packages installed.
+Runtime dependencies are listed in `backend/requirements.txt`, which is what the
+production image installs. Test and lint tooling (pytest, black, isort, pylint) is
+listed in `backend/requirements-dev.txt`, which includes the runtime set. For
+local development install it with
+`pip install -r requirements-dev.txt && pip install -e .`.
 
 ## Docker Integration
 
