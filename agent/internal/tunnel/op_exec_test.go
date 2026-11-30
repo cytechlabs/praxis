@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -488,5 +490,202 @@ func TestExecCancelKillsProcessGroup(t *testing.T) {
 			t.Fatalf("grandchild pid=%s still alive after cancel; status=%s",
 				pid, string(statusBytes))
 		}
+	}
+}
+
+// TestParseExecParams pins the accepted parameter shapes and the
+// invalid_params refusals, including legacy and malformed input: values of
+// the wrong JSON type for optional keys are ignored, while malformed
+// elements inside args, cwd and env are refused.
+func TestParseExecParams(t *testing.T) {
+	t.Setenv("PATH", "/agent/bin")
+	defaultEnv := []string{"PATH=/agent/bin", "LANG=C.UTF-8"}
+	tests := []struct {
+		name    string
+		raw     map[string]any
+		want    execParams
+		sortEnv bool
+	}{
+		{name: "nil map rejected", raw: nil, want: execParams{rejected: "invalid_params"}},
+		{name: "missing cmd", raw: map[string]any{}, want: execParams{rejected: "invalid_params"}},
+		{name: "empty cmd", raw: map[string]any{"cmd": ""}, want: execParams{rejected: "invalid_params"}},
+		{name: "non-string cmd", raw: map[string]any{"cmd": 7.0}, want: execParams{rejected: "invalid_params"}},
+		{name: "cmd only", raw: map[string]any{"cmd": "ls"}, want: execParams{cmd: "ls", env: defaultEnv}},
+		{name: "relative cmd path taken verbatim", raw: map[string]any{"cmd": "./x"}, want: execParams{cmd: "./x", env: defaultEnv}},
+		{
+			name: "args strings",
+			raw:  map[string]any{"cmd": "ls", "args": []any{"-l", "", "/tmp"}},
+			want: execParams{cmd: "ls", args: []string{"-l", "", "/tmp"}, env: defaultEnv},
+		},
+		{
+			name: "empty args list",
+			raw:  map[string]any{"cmd": "ls", "args": []any{}},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "args wrong container type ignored",
+			raw:  map[string]any{"cmd": "ls", "args": "-l"},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "args null ignored",
+			raw:  map[string]any{"cmd": "ls", "args": nil},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "args typed string slice ignored",
+			raw:  map[string]any{"cmd": "ls", "args": []string{"-l"}},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "args non-string element rejected",
+			raw:  map[string]any{"cmd": "ls", "args": []any{"-l", 1.0}},
+			want: execParams{rejected: "invalid_params"},
+		},
+		{
+			name: "args null element rejected",
+			raw:  map[string]any{"cmd": "ls", "args": []any{nil}},
+			want: execParams{rejected: "invalid_params"},
+		},
+		{
+			name: "absolute cwd",
+			raw:  map[string]any{"cmd": "ls", "cwd": "/var/tmp"},
+			want: execParams{cmd: "ls", cwd: "/var/tmp", env: defaultEnv},
+		},
+		{
+			name: "relative cwd rejected",
+			raw:  map[string]any{"cmd": "ls", "cwd": "tmp"},
+			want: execParams{rejected: "invalid_params"},
+		},
+		{
+			name: "dot cwd rejected",
+			raw:  map[string]any{"cmd": "ls", "cwd": "./tmp"},
+			want: execParams{rejected: "invalid_params"},
+		},
+		{
+			name: "empty cwd ignored",
+			raw:  map[string]any{"cmd": "ls", "cwd": ""},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "non-string cwd ignored",
+			raw:  map[string]any{"cmd": "ls", "cwd": 5.0},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name:    "env without PATH gets safe default PATH",
+			raw:     map[string]any{"cmd": "ls", "env": map[string]any{"B": "2", "A": "1"}},
+			want:    execParams{cmd: "ls", env: []string{"A=1", "B=2", "PATH=" + safeDefaultPath}},
+			sortEnv: true,
+		},
+		{
+			name: "env with PATH kept and no LANG added",
+			raw:  map[string]any{"cmd": "ls", "env": map[string]any{"PATH": "/opt/bin"}},
+			want: execParams{cmd: "ls", env: []string{"PATH=/opt/bin"}},
+		},
+		{
+			name: "env empty PATH value kept",
+			raw:  map[string]any{"cmd": "ls", "env": map[string]any{"PATH": ""}},
+			want: execParams{cmd: "ls", env: []string{"PATH="}},
+		},
+		{
+			name: "empty env map gets only safe default PATH",
+			raw:  map[string]any{"cmd": "ls", "env": map[string]any{}},
+			want: execParams{cmd: "ls", env: []string{"PATH=" + safeDefaultPath}},
+		},
+		{
+			name: "null env uses agent default",
+			raw:  map[string]any{"cmd": "ls", "env": nil},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "env wrong container type uses agent default",
+			raw:  map[string]any{"cmd": "ls", "env": []any{"A=1"}},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "env non-string value rejected",
+			raw:  map[string]any{"cmd": "ls", "env": map[string]any{"A": "1", "B": 2.0}},
+			want: execParams{rejected: "invalid_params"},
+		},
+		{
+			name: "env typed string map uses agent default",
+			raw:  map[string]any{"cmd": "ls", "env": map[string]string{"A": "1"}},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "timeout seconds",
+			raw:  map[string]any{"cmd": "ls", "timeout_s": 1.5},
+			want: execParams{cmd: "ls", env: defaultEnv, timeout: 1500 * time.Millisecond},
+		},
+		{
+			name: "zero timeout means none",
+			raw:  map[string]any{"cmd": "ls", "timeout_s": 0.0},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "negative timeout means none",
+			raw:  map[string]any{"cmd": "ls", "timeout_s": -3.0},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "non-float timeout ignored",
+			raw:  map[string]any{"cmd": "ls", "timeout_s": "5"},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "integer-typed timeout ignored",
+			raw:  map[string]any{"cmd": "ls", "timeout_s": 5},
+			want: execParams{cmd: "ls", env: defaultEnv},
+		},
+		{
+			name: "full",
+			raw: map[string]any{
+				"cmd": "/bin/echo", "args": []any{"hi"}, "cwd": "/",
+				"env": map[string]any{"PATH": "/x"}, "timeout_s": 2.0,
+			},
+			want: execParams{
+				cmd: "/bin/echo", args: []string{"hi"}, cwd: "/",
+				env: []string{"PATH=/x"}, timeout: 2 * time.Second,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseExecParams(tc.raw)
+			if got.rejected != "" {
+				// Only the refusal reason is part of the contract on rejection.
+				got = execParams{rejected: got.rejected}
+			}
+			if tc.sortEnv {
+				sort.Strings(got.env)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("parseExecParams(%v)\n got %+v\nwant %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseExecParamsEmptyAgentPath covers the fallback to the safe default
+// PATH when the agent itself has none and the caller supplied no env.
+func TestParseExecParamsEmptyAgentPath(t *testing.T) {
+	t.Setenv("PATH", "")
+	got := parseExecParams(map[string]any{"cmd": "ls"})
+	want := []string{"PATH=" + safeDefaultPath, "LANG=C.UTF-8"}
+	if got.rejected != "" || !reflect.DeepEqual(got.env, want) {
+		t.Fatalf("got rejected=%q env=%v want env=%v", got.rejected, got.env, want)
+	}
+}
+
+// TestParseExecParamsRejectionIsFirstFailure confirms every malformed field
+// yields the same refusal reason regardless of which other fields are valid.
+func TestParseExecParamsRejectionIsFirstFailure(t *testing.T) {
+	raw := map[string]any{
+		"cmd": "ls", "args": []any{1.0}, "cwd": "rel",
+		"env": map[string]any{"A": 1.0}, "timeout_s": 1.0,
+	}
+	if got := parseExecParams(raw); got.rejected != "invalid_params" {
+		t.Fatalf("rejected=%q want invalid_params", got.rejected)
 	}
 }
