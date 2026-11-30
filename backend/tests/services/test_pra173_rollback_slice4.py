@@ -39,6 +39,7 @@ from app.db.models import (
     PatchUpdateExecutionHost,
     PatchUpdateExecutionHostPackage,
     PatchUpdateExecutionRollback,
+    PatchUpdateExecutionRollbackHost,
     PatchUpdateExecutionRollbackPackage,
     PatchUpdatePlan,
     PatchUpdatePlanHost,
@@ -937,3 +938,497 @@ def test_verify_due_distinguishes_verified_not_installed_from_pending(
     )
     db.refresh(pkg_row)
     assert pkg_row.verified_at == first_verified_at
+
+
+# ---------------------------------------------------------------------------
+# Refactor characterization: audit emission, ordering, per-host outcomes
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def emitted(monkeypatch):
+    """Capture every ``safe_emit`` call made by the verifier.
+
+    Each entry is the keyword arguments of one call, in emission order.
+    Tests that assert commit ordering record commit counts separately
+    (see ``_commit_counter``).
+    """
+    events: list = []
+    monkeypatch.setattr(
+        patch_rollback_verify_service,
+        "safe_emit",
+        lambda **kwargs: events.append(kwargs),
+    )
+    return events
+
+
+def _commit_counter(db, monkeypatch):
+    """Wrap ``db.commit`` so emitted events can be tied to commit order."""
+    log: list = []
+    real_commit = db.commit
+
+    def _commit():
+        log.append("commit")
+        return real_commit()
+
+    monkeypatch.setattr(db, "commit", _commit)
+    return log
+
+
+def _clone_row(db, row, **overrides):
+    """Insert a copy of ``row`` with ``overrides`` applied."""
+    values = {
+        c.key: getattr(row, c.key)
+        for c in row.__table__.columns
+        if not c.primary_key and c.key not in ("created_at", "updated_at")
+    }
+    values.update(overrides)
+    clone = type(row)(**values)
+    db.add(clone)
+    db.flush()
+    return clone
+
+
+def _add_second_package(db, host_row, system, *, name="curl"):
+    """Add a second pending package row to an existing dispatch host."""
+    _add_package_row(db, system.id, name, version="2.1")
+    first = (
+        db.query(PatchRollbackDispatchHostPackage)
+        .filter(
+            PatchRollbackDispatchHostPackage.rollback_dispatch_host_id == host_row.id
+        )
+        .one()
+    )
+    row = _clone_row(
+        db,
+        first,
+        package_name=name,
+        installed_version_before="2.1",
+        installed_version_after=None,
+        verified_at=None,
+        details={},
+    )
+    db.commit()
+    return row
+
+
+def test_verify_due_reachable_emits_host_and_completion_events_in_order(
+    db, admin_user, host_factory, monkeypatch
+):
+    """Reachable host: one ``host_verified`` event with the full context,
+    then exactly one ``verification_complete`` event, each emitted after
+    its state was committed."""
+    run, host_row, system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-audit-ok"
+    )
+    commits = _commit_counter(db, monkeypatch)
+    emitted: list = []
+    seen_commits_at_emit: list = []
+
+    def _record(**kwargs):
+        seen_commits_at_emit.append(len(commits))
+        emitted.append(kwargs)
+
+    monkeypatch.setattr(patch_rollback_verify_service, "safe_emit", _record)
+
+    verify_due_rollbacks(
+        db,
+        run.id,
+        actor_user_id=admin_user.id,
+        actor_username="alice",
+        actor_ip="10.9.8.7",
+        probe_callable=_FakeProbe(
+            [
+                RollbackPackageProbeResult(
+                    reachable=True, observed_versions={"openssl": "1.0"}
+                )
+            ]
+        ),
+    )
+
+    assert [e["action"] for e in emitted] == [
+        patch_rollback_verify_service.AUDIT_ROLLBACK_HOST_VERIFIED,
+        patch_rollback_verify_service.AUDIT_ROLLBACK_VERIFICATION_COMPLETE,
+    ]
+    host_ev, done_ev = emitted
+    assert host_ev["outcome"] == "success"
+    assert host_ev["actor_user_id"] == admin_user.id
+    assert host_ev["actor_username"] == "alice"
+    assert host_ev["actor_ip"] == "10.9.8.7"
+    assert host_ev["target_system_id"] == system.id
+    assert host_ev["target_kind"] == "patch_rollback_dispatch_host"
+    assert host_ev["target_id"] == str(host_row.id)
+    ctx = host_ev["context"]
+    assert ctx["rollback_id"] == run.rollback_id
+    assert ctx["rollback_dispatch_run_id"] == run.id
+    assert ctx["rollback_dispatch_host_id"] == host_row.id
+    assert ctx["rollback_host_id"] == host_row.rollback_host_id
+    assert ctx["system_id"] == system.id
+    assert ctx["system_hostname"] == host_row.system_hostname_snapshot
+    assert ctx["reachable"] is True
+    assert ctx["verified_package_count"] == 1
+    assert ctx["package_history_written_count"] == 1
+    assert "reason" not in ctx and "error" not in ctx
+
+    assert done_ev["outcome"] == "success"
+    assert done_ev["actor_user_id"] == admin_user.id
+    assert done_ev["actor_username"] == "alice"
+    assert done_ev["actor_ip"] == "10.9.8.7"
+    assert done_ev["target_kind"] == "patch_rollback_dispatch_run"
+    assert done_ev["target_id"] == str(run.id)
+    assert "target_system_id" not in done_ev
+    assert set(done_ev["context"]) == {
+        "rollback_id",
+        "rollback_dispatch_run_id",
+        "completed_at",
+    }
+    # Host event fired after the host commit; completion after a further
+    # commit of the run's progress marker.
+    assert seen_commits_at_emit[0] >= 1
+    assert seen_commits_at_emit[1] > seen_commits_at_emit[0]
+
+
+def test_verify_due_unreachable_audit_context_carries_reason_and_error(
+    db, admin_user, host_factory, emitted
+):
+    run, host_row, system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-audit-unreach"
+    )
+    summary = verify_due_rollbacks(
+        db,
+        run.id,
+        actor_user_id=admin_user.id,
+        probe_callable=_FakeProbe(
+            [
+                RollbackPackageProbeResult(
+                    reachable=False,
+                    reason=VERIFY_REASON_TRANSPORT_UNAVAILABLE,
+                    error="SSH closed",
+                )
+            ]
+        ),
+    )
+    # A refused host is a recorded refusal, so the run still completes.
+    assert summary.verification_complete is True
+    assert [e["action"] for e in emitted] == [
+        patch_rollback_verify_service.AUDIT_ROLLBACK_HOST_VERIFIED,
+        patch_rollback_verify_service.AUDIT_ROLLBACK_VERIFICATION_COMPLETE,
+    ]
+    ctx = emitted[0]["context"]
+    assert ctx["reachable"] is False
+    assert ctx["reason"] == VERIFY_REASON_TRANSPORT_UNAVAILABLE
+    assert ctx["error"] == "SSH closed"
+    assert "verified_package_count" not in ctx
+    assert emitted[0]["target_system_id"] == system.id
+    assert emitted[0]["target_id"] == str(host_row.id)
+
+    db.refresh(host_row)
+    refusal = host_row.error_details["verification_refusal"]
+    assert refusal["reason"] == VERIFY_REASON_TRANSPORT_UNAVAILABLE
+    assert refusal["error"] == "SSH closed"
+    assert refusal["verified_at"]
+
+
+def test_verify_due_system_deleted_audit_has_no_error_key(
+    db, admin_user, host_factory, emitted
+):
+    run, host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-audit-sysdel"
+    )
+    host_row.system_id_snapshot = 987654
+    db.commit()
+
+    probe = _FakeProbe([])
+    summary = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=probe
+    )
+    assert probe.calls == [], "a deleted system must not be probed"
+    assert summary.host_outcomes == [
+        {
+            "rollback_dispatch_host_id": host_row.id,
+            "system_id": 987654,
+            "reachable": False,
+            "verified_package_count": 0,
+            "package_history_written_count": 0,
+            "reason": VERIFY_REASON_SYSTEM_DELETED,
+        }
+    ]
+    ctx = emitted[0]["context"]
+    assert ctx["reachable"] is False
+    assert ctx["reason"] == VERIFY_REASON_SYSTEM_DELETED
+    assert "error" not in ctx
+    assert emitted[0]["target_system_id"] == 987654
+    db.refresh(host_row)
+    refusal = host_row.error_details["verification_refusal"]
+    assert set(refusal) == {"reason", "verified_at"}
+
+
+def test_verify_due_probe_exception_is_recorded_as_transport_error(
+    db, admin_user, host_factory, emitted
+):
+    run, host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-probe-raises"
+    )
+
+    def _boom(system, package_names):
+        raise RuntimeError("probe exploded")
+
+    summary = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=_boom
+    )
+    assert summary.unreachable_host_count == 1
+    assert summary.host_outcomes[0]["reason"] == (
+        patch_rollback_verify_service.VERIFY_REASON_TRANSPORT_ERROR
+    )
+    ctx = emitted[0]["context"]
+    assert ctx["reason"] == patch_rollback_verify_service.VERIFY_REASON_TRANSPORT_ERROR
+    assert ctx["error"] == "probe exploded"
+    db.refresh(host_row)
+    refusal = host_row.error_details["verification_refusal"]
+    assert refusal["error"] == "probe exploded"
+    pkg_row = db.query(PatchRollbackDispatchHostPackage).one()
+    assert pkg_row.verified_at is None
+
+
+def test_verify_due_unreachable_without_reason_defaults_stored_refusal_only(
+    db, admin_user, host_factory, emitted
+):
+    """A probe that reports ``reachable=False`` with no reason stores the
+    ``transport_unavailable`` default in the refusal block, while the
+    per-host outcome and audit event keep the probe's own (null) reason."""
+    run, host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-no-reason"
+    )
+    summary = verify_due_rollbacks(
+        db,
+        run.id,
+        actor_user_id=admin_user.id,
+        probe_callable=_FakeProbe([RollbackPackageProbeResult(reachable=False)]),
+    )
+    assert summary.host_outcomes[0]["reason"] is None
+    assert emitted[0]["context"]["reason"] is None
+    assert emitted[0]["context"]["error"] is None
+    db.refresh(host_row)
+    refusal = host_row.error_details["verification_refusal"]
+    assert refusal["reason"] == VERIFY_REASON_TRANSPORT_UNAVAILABLE
+    assert refusal["error"] is None
+
+
+def test_verify_due_retry_clears_refusal_but_keeps_other_error_details(
+    db, admin_user, host_factory
+):
+    run, host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-clear-keeps"
+    )
+    host_row.error_details = {"dispatch_note": "keep me"}
+    db.commit()
+
+    verify_due_rollbacks(
+        db,
+        run.id,
+        actor_user_id=admin_user.id,
+        probe_callable=_FakeProbe(
+            [RollbackPackageProbeResult(reachable=False, reason="boom", error="e")]
+        ),
+    )
+    db.refresh(host_row)
+    assert host_row.error_details["dispatch_note"] == "keep me"
+    assert host_row.error_details["verification_refusal"]["reason"] == "boom"
+
+    verify_due_rollbacks(
+        db,
+        run.id,
+        actor_user_id=admin_user.id,
+        probe_callable=_FakeProbe(
+            [
+                RollbackPackageProbeResult(
+                    reachable=True, observed_versions={"openssl": "1.0"}
+                )
+            ]
+        ),
+    )
+    db.refresh(host_row)
+    assert host_row.error_details == {"dispatch_note": "keep me"}
+
+
+def test_verify_due_completion_event_fires_once_across_batches(
+    db, admin_user, host_factory, emitted
+):
+    run, _host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-complete-once"
+    )
+    probe = _FakeProbe(
+        [
+            RollbackPackageProbeResult(
+                reachable=True, observed_versions={"openssl": "1.0"}
+            )
+        ]
+    )
+    verify_due_rollbacks(db, run.id, actor_user_id=admin_user.id, probe_callable=probe)
+    second = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=_FakeProbe([])
+    )
+    third = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=_FakeProbe([])
+    )
+    assert second.no_due is True and second.verification_complete is True
+    assert third.no_due is True and third.verification_complete is True
+    done = [
+        e
+        for e in emitted
+        if e["action"]
+        == patch_rollback_verify_service.AUDIT_ROLLBACK_VERIFICATION_COMPLETE
+    ]
+    assert len(done) == 1
+    db.refresh(run)
+    assert run.progress_summary["verification_complete_emitted"] is True
+    assert run.progress_summary["verification_complete_at"]
+
+
+def test_verify_due_no_due_path_emits_completion_when_refusal_already_recorded(
+    db, admin_user, host_factory, emitted
+):
+    """A run whose only host already carries a recorded refusal and has
+    no completion marker yet takes the ``no_due`` branch (the host has no
+    pending packages) and still emits completion once."""
+    run, host_row, _system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-nodue-complete"
+    )
+    pkg_row = db.query(PatchRollbackDispatchHostPackage).one()
+    pkg_row.verified_at = datetime.utcnow()
+    host_row.error_details = {"verification_refusal": {"reason": "x"}}
+    db.commit()
+
+    summary = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=_FakeProbe([])
+    )
+    assert summary.no_due is True
+    assert summary.verification_complete is True
+    assert summary.attempted_host_count == 0
+    assert [e["action"] for e in emitted] == [
+        patch_rollback_verify_service.AUDIT_ROLLBACK_VERIFICATION_COMPLETE
+    ]
+
+
+def test_verify_due_multi_package_batch_counts_and_probe_arguments(
+    db, admin_user, host_factory, emitted
+):
+    run, host_row, system = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-multi-pkg"
+    )
+    _add_second_package(db, host_row, system, name="curl")
+    probe = _FakeProbe(
+        [
+            RollbackPackageProbeResult(
+                reachable=True,
+                observed_versions={"openssl": "1.0", "curl": None},
+            )
+        ]
+    )
+    summary = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=probe
+    )
+    assert probe.calls == [["curl", "openssl"]], "pending rows are sorted by name"
+    outcome = summary.host_outcomes[0]
+    assert outcome["verified_package_count"] == 2
+    # Both packages have a matching Package row, so both write history.
+    assert outcome["package_history_written_count"] == 2
+    rows = {
+        r.package_name: r
+        for r in db.query(PatchRollbackDispatchHostPackage)
+        .filter(
+            PatchRollbackDispatchHostPackage.rollback_dispatch_host_id == host_row.id
+        )
+        .all()
+    }
+    assert rows["openssl"].installed_version_after == "1.0"
+    assert rows["curl"].installed_version_after is None
+    assert rows["curl"].verified_at is not None
+    assert rows["openssl"].details["verification"]["observed_version"] == "1.0"
+    assert rows["curl"].details["verification"]["observed_version"] is None
+    assert rows["openssl"].details["verification"]["verified_at"]
+    assert emitted[0]["context"]["verified_package_count"] == 2
+
+
+def test_verify_due_multi_host_mixes_outcomes_and_defers_completion(
+    db, admin_user, host_factory, emitted
+):
+    """Two hosts in one run: the first is refused, the second verified.
+    Outcomes and events follow host-id order, and completion is reported
+    only after both hosts are verified or refused."""
+    run, host_a, _sys_a = _build_dispatched_run(
+        db, admin_user, host_factory, slug="rb-s4-multi-host"
+    )
+    # Build a second dispatch host (own system, execution host and rollback
+    # host) plus its package row on the same run.
+    sys_b = host_factory()
+    _add_package_row(db, sys_b.id, "openssl", version="1.1")
+    rb_host_a = db.get(PatchUpdateExecutionRollbackHost, host_a.rollback_host_id)
+    exec_host_a = db.get(PatchUpdateExecutionHost, rb_host_a.execution_host_id)
+    execution = db.get(PatchUpdateExecution, exec_host_a.execution_id)
+    plan = db.get(PatchUpdatePlan, execution.plan_id)
+    plan_host_a = db.get(PatchUpdatePlanHost, exec_host_a.plan_host_id)
+    plan_host_b = _make_plan_host(
+        db,
+        plan,
+        sys_b,
+        content_profile_id_snapshot=plan_host_a.content_profile_id_snapshot,
+    )
+    exec_host_b = _make_execution_host(db, execution, plan_host_b)
+    rb_host_b = _clone_row(
+        db,
+        rb_host_a,
+        execution_host_id=exec_host_b.id,
+        plan_host_id_snapshot=plan_host_b.id,
+        system_id_snapshot=sys_b.id,
+        system_hostname_snapshot=sys_b.hostname,
+    )
+    host_b = _clone_row(
+        db,
+        host_a,
+        rollback_host_id=rb_host_b.id,
+        system_id_snapshot=sys_b.id,
+        system_hostname_snapshot=sys_b.hostname,
+        error_details={},
+    )
+    pkg_a = db.query(PatchRollbackDispatchHostPackage).one()
+    _clone_row(
+        db,
+        pkg_a,
+        rollback_dispatch_host_id=host_b.id,
+        installed_version_before="1.1",
+        installed_version_after=None,
+        verified_at=None,
+        details={},
+    )
+    db.commit()
+
+    probe = _FakeProbe(
+        [
+            RollbackPackageProbeResult(
+                reachable=False, reason=VERIFY_REASON_TRANSPORT_UNAVAILABLE, error="x"
+            ),
+            RollbackPackageProbeResult(
+                reachable=True, observed_versions={"openssl": "1.0"}
+            ),
+        ]
+    )
+    summary = verify_due_rollbacks(
+        db, run.id, actor_user_id=admin_user.id, probe_callable=probe
+    )
+    assert summary.attempted_host_count == 2
+    assert summary.unreachable_host_count == 1
+    assert summary.reachable_host_count == 1
+    assert [o["rollback_dispatch_host_id"] for o in summary.host_outcomes] == [
+        host_a.id,
+        host_b.id,
+    ]
+    assert [o["reachable"] for o in summary.host_outcomes] == [False, True]
+    assert summary.verification_complete is True
+    assert [e["action"] for e in emitted] == [
+        patch_rollback_verify_service.AUDIT_ROLLBACK_HOST_VERIFIED,
+        patch_rollback_verify_service.AUDIT_ROLLBACK_HOST_VERIFIED,
+        patch_rollback_verify_service.AUDIT_ROLLBACK_VERIFICATION_COMPLETE,
+    ]
+    assert emitted[0]["target_id"] == str(host_a.id)
+    assert emitted[1]["target_id"] == str(host_b.id)
