@@ -1127,10 +1127,10 @@ class JobService:
             raise ValueError(f"Unsupported job type: {job_type}")
 
     def dry_run_job(self, job_id: int) -> Dict[str, Any]:
-        """PRA-82: Preview what a job would do without executing it."""
+        """Preview what a job would do without executing it."""
         from .package_service import PackageService
 
-        # PRA-281: fail-closed for out-of-scope/mixed-scope jobs; a visible job's
+        # Fail closed for out-of-scope or mixed-scope jobs; a visible job's
         # resolved targets are all in scope, so the preview never exposes
         # out-of-scope hostnames or package operations.
         job = self._get_visible_job_or_raise(job_id)
@@ -1144,79 +1144,16 @@ class JobService:
                 pass
 
         pkg_service = PackageService(self.db)
-        preview = []
-        total_packages = 0
-
-        for system in systems:
-            sys_preview: Dict[str, Any] = {
+        preview = [
+            {
                 "system_id": system.id,
                 "hostname": system.hostname,
+                **self._preview_system(
+                    job.job_type, system, pkg_service, package_filter
+                ),
             }
-
-            if job.job_type in ("package_scan", "audit"):
-                pkg_count = (
-                    self.db.query(Package)
-                    .filter(Package.system_id == system.id)
-                    .count()
-                )
-                sys_preview["action"] = "Would scan packages"
-                sys_preview["installed_packages"] = pkg_count
-                sys_preview["packages_affected"] = []
-            elif job.job_type == "update":
-                updates = pkg_service.get_updates(system_id=system.id)
-                if package_filter and package_filter.get("names"):
-                    names_filter = set(package_filter["names"])
-                    updates = [u for u in updates if u["package_name"] in names_filter]
-                # Skip held packages
-                held = {
-                    p.name
-                    for p in self.db.query(Package)
-                    .filter(
-                        Package.system_id == system.id,
-                        Package.is_held.is_(True),
-                    )
-                    .all()
-                }
-                updates = [u for u in updates if u["package_name"] not in held]
-                sys_preview["action"] = "Would update packages"
-                sys_preview["packages_affected"] = [
-                    {
-                        "name": u["package_name"],
-                        "from_version": u["installed_version"],
-                        "to_version": u["available_version"],
-                        "type": u["update_type"],
-                    }
-                    for u in updates
-                ]
-                total_packages += len(updates)
-            elif job.job_type == "security_update":
-                updates = pkg_service.get_security_updates(system_id=system.id)
-                held = {
-                    p.name
-                    for p in self.db.query(Package)
-                    .filter(
-                        Package.system_id == system.id,
-                        Package.is_held.is_(True),
-                    )
-                    .all()
-                }
-                updates = [u for u in updates if u["package_name"] not in held]
-                sys_preview["action"] = "Would apply security updates"
-                sys_preview["packages_affected"] = [
-                    {
-                        "name": u["package_name"],
-                        "from_version": u["installed_version"],
-                        "to_version": u["available_version"],
-                        "type": "security",
-                    }
-                    for u in updates
-                ]
-                total_packages += len(updates)
-            else:
-                sys_preview["action"] = f"Unknown job type: {job.job_type}"
-                sys_preview["packages_affected"] = []
-
-            preview.append(sys_preview)
+            for system in systems
+        ]
 
         return {
             "status": "success",
@@ -1225,8 +1162,72 @@ class JobService:
             "job_name": job.name,
             "job_type": job.job_type,
             "systems_targeted": len(systems),
-            "total_packages_affected": total_packages,
+            "total_packages_affected": sum(
+                len(entry["packages_affected"]) for entry in preview
+            ),
             "preview": preview,
+        }
+
+    def _preview_system(
+        self,
+        job_type: str,
+        system: System,
+        pkg_service: Any,
+        package_filter: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """What ``job_type`` would do on ``system``, read from stored inventory.
+
+        Never contacts the host and writes nothing. Held packages are never
+        previewed as affected.
+        """
+        if job_type in ("package_scan", "audit"):
+            return {
+                "action": "Would scan packages",
+                "installed_packages": (
+                    self.db.query(Package)
+                    .filter(Package.system_id == system.id)
+                    .count()
+                ),
+                "packages_affected": [],
+            }
+
+        if job_type == "update":
+            updates = pkg_service.get_updates(system_id=system.id)
+            if package_filter and package_filter.get("names"):
+                names_filter = set(package_filter["names"])
+                updates = [u for u in updates if u["package_name"] in names_filter]
+            action = "Would update packages"
+        elif job_type == "security_update":
+            updates = pkg_service.get_security_updates(system_id=system.id)
+            action = "Would apply security updates"
+        else:
+            return {
+                "action": f"Unknown job type: {job_type}",
+                "packages_affected": [],
+            }
+
+        held = self._held_package_names(system.id)
+        return {
+            "action": action,
+            "packages_affected": [
+                {
+                    "name": u["package_name"],
+                    "from_version": u["installed_version"],
+                    "to_version": u["available_version"],
+                    "type": u["update_type"],
+                }
+                for u in updates
+                if u["package_name"] not in held
+            ],
+        }
+
+    def _held_package_names(self, system_id: int) -> Set[str]:
+        """Names of the packages on ``system_id`` that are held back."""
+        return {
+            p.name
+            for p in self.db.query(Package)
+            .filter(Package.system_id == system_id, Package.is_held.is_(True))
+            .all()
         }
 
     def rollback_job_history(self, history_id: int, user_id: int) -> Dict[str, Any]:
