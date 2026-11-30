@@ -1230,48 +1230,13 @@ class JobService:
         }
 
     def rollback_job_history(self, history_id: int, user_id: int) -> Dict[str, Any]:
-        """PRA-83: Rollback packages updated by a job execution."""
+        """Roll back the packages updated by a job execution."""
         from .package_service import PackageService
 
-        history = self.db.query(JobHistory).filter(JobHistory.id == history_id).first()
-        if not history:
-            raise ValueError(f"Job history {history_id} not found")
+        job = self._get_rollback_job(history_id)
+        by_system = self._rollback_versions_by_system(history_id)
 
-        job = self.db.query(Job).filter(Job.id == history.job_id).first()
-        # PRA-281: a scoped caller may only roll back a history whose job is fully
-        # in scope; an out-of-scope/mixed-scope (or orphaned) history is
-        # indistinguishable from a nonexistent one.
-        if self.scope is not None and (not job or not self.is_job_visible(job)):
-            raise JobNotFound(f"Job history {history_id} not found")
-        if not job or job.job_type not in ("update", "security_update"):
-            raise ValueError("Rollback only supported for update/security_update jobs")
-
-        # Find all completed package operations from this job execution
-        package_ops = (
-            self.db.query(PackageHistory)
-            .filter(
-                PackageHistory.job_history_id == history_id,
-                PackageHistory.status == "completed",
-                PackageHistory.operation == "update",
-                PackageHistory.old_version.isnot(None),
-            )
-            .all()
-        )
-
-        if not package_ops:
-            raise ValueError(
-                "No rollback-eligible package operations found for this job"
-            )
-
-        # Group by system: { system_id: [(package_name, old_version), ...] }
-        by_system: Dict[int, List[tuple]] = {}
-        for op in package_ops:
-            pkg = self.db.query(Package).filter(Package.id == op.package_id).first()
-            if not pkg:
-                continue
-            by_system.setdefault(op.system_id, []).append((pkg.name, op.old_version))
-
-        # PRA-281 defense-in-depth: never partially roll back out-of-scope package
+        # Defense in depth: never partially roll back out-of-scope package
         # operations for a scoped caller. If the history touched any system now
         # outside scope (e.g. grants changed since the run), fail closed.
         if self.scope is not None and not set(by_system).issubset(self.scope):
@@ -1286,6 +1251,9 @@ class JobService:
             system = self.db.query(System).filter(System.id == system_id).first()
             if not system:
                 continue
+            # Install, record and count inside one boundary: a host whose
+            # result cannot be accounted for gets an error entry and the
+            # remaining hosts are still rolled back.
             try:
                 result = pkg_service.install_specific_versions(
                     system_id=system_id,
@@ -1314,7 +1282,6 @@ class JobService:
                 )
                 total_failed += 1
 
-        # Create notification for rollback
         create_notification(
             self.db,
             type="job_rollback",
@@ -1337,6 +1304,52 @@ class JobService:
             "total_failed": total_failed,
             "results": results,
         }
+
+    def _get_rollback_job(self, history_id: int) -> Job:
+        """The job behind ``history_id``, if the caller may roll it back.
+
+        A scoped caller may only roll back a history whose job is fully in
+        scope; an out-of-scope, mixed-scope or orphaned history is
+        indistinguishable from a nonexistent one. Only update and
+        security_update jobs have anything to roll back.
+        """
+        history = self.db.query(JobHistory).filter(JobHistory.id == history_id).first()
+        if not history:
+            raise ValueError(f"Job history {history_id} not found")
+
+        job = self.db.query(Job).filter(Job.id == history.job_id).first()
+        if self.scope is not None and (not job or not self.is_job_visible(job)):
+            raise JobNotFound(f"Job history {history_id} not found")
+        if not job or job.job_type not in ("update", "security_update"):
+            raise ValueError("Rollback only supported for update/security_update jobs")
+        return job
+
+    def _rollback_versions_by_system(self, history_id: int) -> Dict[int, List[tuple]]:
+        """Pre-update versions to restore, as ``{system_id: [(name, version)]}``,
+        from the completed updates recorded for this job execution."""
+        package_ops = (
+            self.db.query(PackageHistory)
+            .filter(
+                PackageHistory.job_history_id == history_id,
+                PackageHistory.status == "completed",
+                PackageHistory.operation == "update",
+                PackageHistory.old_version.isnot(None),
+            )
+            .all()
+        )
+        if not package_ops:
+            raise ValueError(
+                "No rollback-eligible package operations found for this job"
+            )
+
+        by_system: Dict[int, List[tuple]] = {}
+        for op in package_ops:
+            pkg = self.db.query(Package).filter(Package.id == op.package_id).first()
+            if pkg:
+                by_system.setdefault(op.system_id, []).append(
+                    (pkg.name, op.old_version)
+                )
+        return by_system
 
     def cancel_job_run(self, job_id: int) -> Dict[str, Any]:
         """Cancel a running job by job ID."""
