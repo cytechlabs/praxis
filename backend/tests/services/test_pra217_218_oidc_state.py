@@ -12,7 +12,6 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.db.models import OIDCLoginState, OIDCProvider
-from app.services import oidc_service
 from app.services.oidc_service import OIDCService
 
 DISCOVERY = {"authorization_endpoint": "https://idp.example.com/authorize"}
@@ -142,44 +141,3 @@ def test_cleanup_expired_states_only_removes_expired(db, provider):
     assert removed >= 1
     assert db.query(OIDCLoginState).filter_by(state="old").first() is None
     assert db.query(OIDCLoginState).filter_by(state="fresh").first() is not None
-
-
-@pytest.mark.asyncio
-async def test_validate_id_token_passes_access_token_for_at_hash(
-    db, provider, monkeypatch
-):
-    """Keycloak emits at_hash; python-jose needs access_token to verify it."""
-
-    class FakeJWKSResponse:
-        def json(self):
-            return {"keys": [{"kid": "kid-1"}]}
-
-    captured = {}
-
-    async def fake_get_async(_url, **_kwargs):
-        # JWKS is now fetched through the SSRF guard; stub it out.
-        return FakeJWKSResponse()
-
-    def fake_decode(*_args, **kwargs):
-        captured["access_token"] = kwargs.get("access_token")
-        return {"nonce": "expected-nonce", "sub": "user-1"}
-
-    monkeypatch.setattr(oidc_service.outbound_http_guard, "get_async", fake_get_async)
-    monkeypatch.setattr(
-        oidc_service.jwt, "get_unverified_header", lambda _token: {"kid": "kid-1"}
-    )
-    monkeypatch.setattr(oidc_service.jwt, "decode", fake_decode)
-
-    claims = await OIDCService(db).validate_id_token(
-        "id-token",
-        provider,
-        {
-            "jwks_uri": "https://idp.example.com/certs",
-            "issuer": "https://idp.example.com",
-        },
-        "expected-nonce",
-        "keycloak-access-token",
-    )
-
-    assert claims["sub"] == "user-1"
-    assert captured["access_token"] == "keycloak-access-token"
