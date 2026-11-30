@@ -55,9 +55,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
           pip install -e .
-          pip install pylint
 
       - name: Lint (pylint)
         run: pylint app --fail-under=5.0
@@ -134,9 +133,9 @@ jobs:
         # coverage is pinned: each lane writes a data file that a later job
         # combines, and combining requires the same data format everywhere.
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
           pip install -e .
-          pip install pytest pytest-cov "coverage==7.15.4"
+          pip install pytest-cov "coverage==7.15.4"
 
       - name: Run tests (${{ matrix.lane }})
         # --tb=short is also in pytest.ini addopts; kept here so the CI command is
