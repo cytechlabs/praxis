@@ -491,61 +491,100 @@ func liveMembersOf(state groupState) (alive bool, ok bool) {
 // parseExecParams pulls validated values out of the JSON params map.
 // On failure, sets rejected to the op_complete reason and returns.
 func parseExecParams(raw map[string]any) execParams {
-	var p execParams
+	reject := execParams{rejected: "invalid_params"}
 	cmd, _ := raw["cmd"].(string)
 	if cmd == "" {
-		p.rejected = "invalid_params"
-		return p
+		return reject
 	}
-	// cmd is taken verbatim: exec.Command treats names without "/"
-	// as PATH-resolvable and absolute/relative paths as literal.
-	p.cmd = cmd
-	if a, ok := raw["args"].([]any); ok {
-		for _, v := range a {
-			s, ok := v.(string)
-			if !ok {
-				p.rejected = "invalid_params"
-				return p
-			}
-			p.args = append(p.args, s)
-		}
+	args, ok := parseExecArgs(raw["args"])
+	if !ok {
+		return reject
 	}
-	if cwd, ok := raw["cwd"].(string); ok && cwd != "" {
-		if !strings.HasPrefix(cwd, "/") {
-			p.rejected = "invalid_params"
-			return p
-		}
-		p.cwd = cwd
+	cwd, ok := parseExecCwd(raw["cwd"])
+	if !ok {
+		return reject
 	}
-	if envM, ok := raw["env"].(map[string]any); ok {
-		havePATH := false
-		for k, v := range envM {
-			s, ok := v.(string)
-			if !ok {
-				p.rejected = "invalid_params"
-				return p
-			}
-			if k == "PATH" {
-				havePATH = true
-			}
-			p.env = append(p.env, k+"="+s)
-		}
-		if !havePATH {
-			p.env = append(p.env, "PATH="+safeDefaultPath)
-		}
-	} else {
-		// No env supplied: minimal safe default — PATH (from agent
-		// if set, else /etc/login.defs minimum) + LANG=C.UTF-8.
-		path := os.Getenv("PATH")
-		if path == "" {
-			path = safeDefaultPath
-		}
-		p.env = []string{"PATH=" + path, "LANG=C.UTF-8"}
+	env, ok := parseExecEnv(raw["env"])
+	if !ok {
+		return reject
 	}
-	if t, ok := raw["timeout_s"].(float64); ok && t > 0 {
-		p.timeout = time.Duration(t * float64(time.Second))
+	return execParams{
+		// cmd is taken verbatim: exec.Command treats names without "/"
+		// as PATH-resolvable and absolute/relative paths as literal.
+		cmd:     cmd,
+		args:    args,
+		cwd:     cwd,
+		env:     env,
+		timeout: parseExecTimeout(raw["timeout_s"]),
 	}
-	return p
+}
+
+// parseExecArgs accepts a JSON array of strings. A missing or non-array
+// value means no arguments; any non-string element is refused.
+func parseExecArgs(v any) (args []string, ok bool) {
+	list, _ := v.([]any)
+	for _, item := range list {
+		s, isString := item.(string)
+		if !isString {
+			return nil, false
+		}
+		args = append(args, s)
+	}
+	return args, true
+}
+
+// parseExecCwd accepts an absolute path. A missing, empty or non-string
+// value means the agent's working directory; a relative path is refused.
+func parseExecCwd(v any) (cwd string, ok bool) {
+	cwd, _ = v.(string)
+	if cwd != "" && !strings.HasPrefix(cwd, "/") {
+		return "", false
+	}
+	return cwd, true
+}
+
+// parseExecEnv accepts a JSON object of string values and always leaves the
+// child a PATH. Without an object, it falls back to the agent's default env.
+func parseExecEnv(v any) (env []string, ok bool) {
+	envM, isMap := v.(map[string]any)
+	if !isMap {
+		return defaultExecEnv(), true
+	}
+	havePATH := false
+	for k, val := range envM {
+		s, isString := val.(string)
+		if !isString {
+			return nil, false
+		}
+		if k == "PATH" {
+			havePATH = true
+		}
+		env = append(env, k+"="+s)
+	}
+	if !havePATH {
+		env = append(env, "PATH="+safeDefaultPath)
+	}
+	return env, true
+}
+
+// defaultExecEnv is the minimal safe environment used when the caller
+// supplied none: PATH (from the agent if set, else the /etc/login.defs
+// minimum) and LANG=C.UTF-8.
+func defaultExecEnv() []string {
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = safeDefaultPath
+	}
+	return []string{"PATH=" + path, "LANG=C.UTF-8"}
+}
+
+// parseExecTimeout converts a positive JSON number of seconds to a
+// duration. Anything else means no timeout.
+func parseExecTimeout(v any) time.Duration {
+	if t, ok := v.(float64); ok && t > 0 {
+		return time.Duration(t * float64(time.Second))
+	}
+	return 0
 }
 
 // pumpPipe reads from a child pipe and writes Data frames on the
