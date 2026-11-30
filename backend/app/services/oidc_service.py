@@ -2,14 +2,19 @@
 OIDC service for generic OpenID Connect provider integration.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import math
 import secrets
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 from urllib.parse import urlencode
 
-from jose import JWTError, jwt
+import jwt
+from jwt.algorithms import RSAAlgorithm
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import Session
 
@@ -25,12 +30,62 @@ logger = logging.getLogger(__name__)
 # in-memory dict only worked for a single-process deployment.
 OIDC_STATE_TTL_SECONDS = 600  # 10 min authorize->callback window
 
+# ID tokens are accepted only when signed with RS256. No other algorithm,
+# including ``none`` and the HMAC family, is ever offered to the verifier.
+ID_TOKEN_ALGORITHMS = ["RS256"]
+
+# Claims every ID token must carry. A token missing any of them is rejected
+# rather than validated against whatever it happens to include.
+ID_TOKEN_REQUIRED_CLAIMS = ["exp", "iss", "aud"]
+
 # Internal Praxis role names an external IdP claim is ever allowed to resolve to.
 # An external role value only grants one of these when the provider's
 # ``role_mapping`` allowlist maps it there (PRA-243): the IdP can never hand us a
 # Praxis role name directly.
 VALID_PRAXIS_ROLES = frozenset({"admin", "maintainer", "auditor", "viewer"})
 DEFAULT_OIDC_ROLE = "auditor"
+
+
+def _id_token_failure(category: str) -> str:
+    return f"ID token validation failed: {category}"
+
+
+def _is_finite_number(value: Any) -> bool:
+    """True for a JSON number that is not NaN or infinite.
+
+    An int is always finite; testing it with ``math.isfinite`` would convert it
+    to a float and overflow for a value beyond the float range.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+# Verifier exceptions carry token content (claim values, header fields), so the
+# message is never forwarded. Each failure maps to one fixed category instead.
+# Order matters: subclasses precede the classes they extend.
+_VERIFIER_FAILURE_CATEGORIES = (
+    (jwt.ExpiredSignatureError, "token expired"),
+    (jwt.ImmatureSignatureError, "token not yet valid"),
+    (jwt.InvalidIssuerError, "issuer mismatch"),
+    (jwt.InvalidAudienceError, "audience mismatch"),
+    (jwt.MissingRequiredClaimError, "required claim missing"),
+    (jwt.InvalidAlgorithmError, "algorithm not allowed"),
+    (jwt.InvalidSignatureError, "signature invalid"),
+    (jwt.DecodeError, "token malformed"),
+    (jwt.InvalidKeyError, "signing key invalid"),
+)
+
+
+def _verifier_failure_category(exc: Exception) -> str:
+    if isinstance(exc, OverflowError):
+        return "date claim invalid"
+    for exc_type, category in _VERIFIER_FAILURE_CATEGORIES:
+        if isinstance(exc, exc_type):
+            return category
+    return "token rejected"
 
 
 class OIDCError(Exception):
@@ -254,16 +309,37 @@ class OIDCService:
             )
         except outbound_http_guard.SsrfBlocked as exc:
             raise OIDCError(f"jwks_uri not allowed: {exc}") from exc
-        jwks = jwks_response.json()
+        try:
+            jwks = jwks_response.json()
+        except ValueError:
+            raise OIDCError("JWKS document is malformed") from None
+
+        issuer = discovery_doc.get("issuer")
+        if not isinstance(issuer, str) or not issuer:
+            raise OIDCError("Discovery document has no issuer")
+
+        keys = jwks.get("keys") if isinstance(jwks, dict) else None
+        if not isinstance(keys, list):
+            raise OIDCError("JWKS document is malformed")
+
+        # A compact JWS is ASCII by construction. Anything else is refused
+        # before it reaches the verifier, whose text codecs it would trip.
+        if not isinstance(id_token, str) or not id_token.isascii():
+            raise OIDCError(_id_token_failure("token malformed"))
+        if access_token is not None and not isinstance(access_token, str):
+            raise OIDCError(_id_token_failure("access token malformed"))
 
         # Get the token header to find the key ID
-        header = jwt.get_unverified_header(id_token)
+        try:
+            header = jwt.get_unverified_header(id_token)
+        except jwt.PyJWTError as e:
+            raise OIDCError(_id_token_failure(_verifier_failure_category(e))) from None
         kid = header.get("kid")
 
         # Find the matching key
         rsa_key = None
-        for key in jwks.get("keys", []):
-            if key.get("kid") == kid:
+        for key in keys:
+            if isinstance(key, dict) and key.get("kid") == kid:
                 rsa_key = key
                 break
 
@@ -271,22 +347,71 @@ class OIDCService:
             raise OIDCError("Unable to find matching key in JWKS")
 
         try:
+            public_key = RSAAlgorithm.from_jwk(json.dumps(rsa_key))
+        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
+            raise OIDCError(_id_token_failure("signing key invalid")) from None
+
+        try:
             claims = jwt.decode(
                 id_token,
-                rsa_key,
-                algorithms=["RS256"],
+                public_key,
+                algorithms=ID_TOKEN_ALGORITHMS,
                 audience=provider.client_id,
-                issuer=discovery_doc.get("issuer"),
-                access_token=access_token,
+                issuer=issuer,
+                options={
+                    "require": ID_TOKEN_REQUIRED_CLAIMS,
+                    # exp and nbf are enforced with no leeway. iat is checked
+                    # below for shape only: it is never compared to the local
+                    # clock, so a provider whose clock runs slightly ahead is
+                    # not locked out.
+                    "verify_iat": False,
+                },
             )
-        except JWTError as e:
-            raise OIDCError(f"ID token validation failed: {str(e)}") from e
+        except (
+            jwt.PyJWTError,
+            KeyError,
+            OverflowError,
+            TypeError,
+            ValueError,
+        ) as e:
+            raise OIDCError(_id_token_failure(_verifier_failure_category(e))) from None
+
+        # Dates must be JSON numbers. The verifier coerces other types (a bool
+        # or a numeric string) rather than refusing them.
+        for date_claim in ("exp", "nbf", "iat"):
+            if date_claim in claims and not _is_finite_number(claims[date_claim]):
+                raise OIDCError(_id_token_failure("date claim invalid"))
+
+        self._verify_at_hash(claims, access_token)
 
         # Verify nonce
         if claims.get("nonce") != nonce:
             raise OIDCError("Nonce mismatch")
 
         return claims
+
+    @staticmethod
+    def _verify_at_hash(claims: Dict[str, Any], access_token: Optional[str]) -> None:
+        """Check the ``at_hash`` claim against the access token.
+
+        RS256 binds the claim to SHA-256: base64url of the left half of the
+        digest of the access token. A token that carries ``at_hash`` is
+        rejected when no access token is available to compare against, and a
+        claim or access token that is not plain ASCII text never matches.
+        """
+        if "at_hash" not in claims:
+            return
+        if not access_token:
+            raise OIDCError(_id_token_failure("at_hash without access token"))
+        presented = claims["at_hash"]
+        try:
+            presented_bytes = presented.encode("ascii")
+            digest = hashlib.sha256(access_token.encode("ascii")).digest()
+        except (AttributeError, UnicodeEncodeError):
+            raise OIDCError(_id_token_failure("at_hash mismatch")) from None
+        expected = base64.urlsafe_b64encode(digest[: len(digest) // 2]).rstrip(b"=")
+        if not hmac.compare_digest(presented_bytes, expected):
+            raise OIDCError(_id_token_failure("at_hash mismatch"))
 
     def map_roles(self, provider: OIDCProvider, claims: Dict) -> list:
         """Resolve Praxis roles from OIDC claims through the provider's explicit
