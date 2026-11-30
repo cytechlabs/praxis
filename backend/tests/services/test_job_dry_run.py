@@ -18,14 +18,7 @@ import pytest
 
 from app.db.access_models import AccessGrant, FleetRole
 from app.db.base import Base
-from app.db.models import (
-    Credential,
-    Group,
-    Job,
-    Package,
-    PackageUpdate,
-    System,
-)
+from app.db.models import Credential, Group, Job, Package, PackageUpdate, System
 from app.services.access_authorization_service import scoped_system_ids
 from app.services.job_service import JobNotFound, JobService
 from app.services.package_service import PackageService
