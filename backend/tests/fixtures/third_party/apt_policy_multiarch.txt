@@ -1,0 +1,27 @@
+vendorapp:
+  Installed: 1.0.0-1
+  Candidate: 1.0.4-1
+  Version table:
+     1.0.4-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+ *** 1.0.0-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+        100 /var/lib/dpkg/status
+vendorlib:
+  Installed: 1.0.0-1
+  Candidate: 1.0.4-1
+  Version table:
+     1.0.4-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+ *** 1.0.0-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+        100 /var/lib/dpkg/status
+vendorlib:i386:
+  Installed: 1.0.0-1
+  Candidate: 1.0.4-1
+  Version table:
+     1.0.4-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+ *** 1.0.0-1 500
+        500 http://127.0.0.1:8001 ./ Packages
+        100 /var/lib/dpkg/status

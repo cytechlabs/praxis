@@ -83,6 +83,7 @@ from .system_patch_ring import router as system_patch_ring_router
 from .system_status import router as system_status_router
 from .systems import router as systems_router
 from .tags import router as tags_router
+from .third_party_updates import router as third_party_updates_router
 from .totp import router as totp_router
 from .users import router as users_router
 from .vault import router as vault_router
@@ -148,6 +149,7 @@ __all__ = [
     "patch_policies_router",
     "patch_rings_router",
     "patch_update_plans_router",
+    "third_party_updates_router",
     "reports_router",
     "repos_router",
     "file_transfer_router",

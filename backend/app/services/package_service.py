@@ -24,6 +24,15 @@ from .security_scan_status_service import (
     STATE_PARTIAL,
 )
 from .ssh_service import SSHConnectionError, SSHService
+from .update_origin_service import (
+    apt_policy_entry,
+    apt_policy_identity,
+    apt_policy_plan,
+    distinct_sources,
+    normalize_rpm_repo_id,
+    parse_apt_policy,
+    rpm_identity,
+)
 
 # PRA-322: per-host single-flight for expensive SSH/package-manager work. Repeated
 # scan clicks, poller/scheduler overlap, or API retries must not run concurrent
@@ -63,6 +72,7 @@ logger = logging.getLogger(__name__)
 # Upper bound on package names echoed back in a scan summary, so a host with a
 # large unusable result set cannot return an unbounded payload.
 MAX_REPORTED_PACKAGES = 10
+
 
 # Package manager commands by distro family
 PKG_COMMANDS = {
@@ -915,6 +925,9 @@ class PackageService:
             system_id, packages, pkg_manager, scanned_at=scanned_at
         )
 
+        if pkg_manager in ("yum", "dnf"):
+            self._record_install_origins(system_id)
+
         is_apt = pkg_manager == "apt"
         apt_state = apt_detail = ""
         refresh_clipped = False
@@ -1049,6 +1062,8 @@ class PackageService:
             updates = self._parse_available_updates_detailed(
                 update_result["stdout"], pkg_manager
             )
+            if is_apt:
+                self._attach_apt_origins(system_id, updates)
             updates_found = self._upsert_updates(
                 system_id,
                 updates,
@@ -1232,6 +1247,7 @@ class PackageService:
                 if match:
                     name = match.group(1)
                     update_type = "security" if "security" in line.lower() else "normal"
+                    suite = line.split()[0].split("/", 1)[1].split(",")[0]
                     updates.append(
                         {
                             "name": name,
@@ -1240,6 +1256,7 @@ class PackageService:
                             "type": update_type,
                             "arch": match.group(3),
                             "epoch": None,
+                            "suite": suite or None,
                         }
                     )
             elif pkg_manager in ("yum", "dnf"):
@@ -1264,6 +1281,21 @@ class PackageService:
                             "type": "normal",
                             "arch": arch or None,
                             "epoch": epoch,
+                            # The third column names the repository the
+                            # candidate comes from.
+                            "origin_repo": (
+                                normalize_rpm_repo_id(parts[2])
+                                if len(parts) >= 3
+                                else None
+                            ),
+                            # A repository id that is present but unreadable is
+                            # an origin we could not establish, not an absent one.
+                            "origin_sources_complete": (
+                                False
+                                if len(parts) >= 3
+                                and normalize_rpm_repo_id(parts[2]) is None
+                                else None
+                            ),
                         }
                     )
 
@@ -1390,6 +1422,11 @@ class PackageService:
                     pkg.installed_version = pkg_data["version"]
                     pkg.updated_at = scanned_at
                     updated += 1
+                    # A record of where the old revision came from says nothing
+                    # about the new one.
+                    pkg.install_origin_repo = None
+                    pkg.install_origin_evidence = None
+                    pkg.install_origin_identity = None
                 # Observed this scan - refresh freshness whether or not the version
                 # changed, but do NOT inflate the updated count for a mere refresh.
                 pkg.last_audited = scanned_at
@@ -1451,6 +1488,126 @@ class PackageService:
             return legacy[0] if len(legacy) == 1 else None
         return rows[0] if len(rows) == 1 else None
 
+    def _record_install_origins(self, system_id: int) -> None:
+        """Record, for each installed RPM, the repository DNF's own history says
+        that exact installed identity came from.
+
+        The record is bound to the epoch, version, release and architecture DNF
+        reports, and kept only while that is still the installed identity. A
+        failed, clipped or incomplete query, and a package the answer omits or
+        names with a different identity, leave the origin unknown: the last
+        answer is never reused for a host that could not be asked again.
+        """
+        rows = self.db.query(Package).filter(Package.system_id == system_id).all()
+        origin_of: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
+        try:
+            result = self.ssh_service.execute_command(
+                system_id,
+                "dnf -q repoquery --installed --qf "
+                "'%{name}\\t%{arch}\\t%{epoch}:%{version}-%{release}\\t%{from_repo}\\n' "
+                "2>/dev/null",
+                timeout=120,
+            )
+            ok = (
+                isinstance(result, dict)
+                and self._ssh_result_ok(result)
+                and self._exited_cleanly(result)
+                and not result.get("truncated")
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("install origin lookup failed for system %s", system_id)
+            ok = False
+            result = {}
+        if ok:
+            for line in result.get("stdout", "").splitlines():
+                parts = line.rstrip("\r").split("\t")
+                if len(parts) < 3 or not parts[0]:
+                    continue
+                repo = normalize_rpm_repo_id(parts[3]) if len(parts) > 3 else None
+                origin_of[(parts[0], parts[1])] = (parts[2], repo)
+        for row in rows:
+            identity = rpm_identity(row.epoch, row.installed_version, row.architecture)
+            answer = origin_of.get((row.name, row.architecture or ""))
+            repo = None
+            if (
+                answer is not None
+                and identity is not None
+                and f"{answer[0]}.{row.architecture}" == identity
+            ):
+                repo = answer[1]
+            row.install_origin_repo = repo
+            row.install_origin_evidence = "dnf_from_repo" if repo else None
+            row.install_origin_identity = identity if repo else None
+        self.db.commit()
+
+    def _attach_apt_origins(
+        self, system_id: int, updates: List[Dict[str, Any]]
+    ) -> None:
+        """Add the repository, channel and effective priority APT would install
+        each candidate from, and every instance that offers the exact version.
+
+        Evidence is never silently shortened. A candidate whose origin could not
+        be established in full (more instances than are kept, a source line not
+        read in full, a lookup clipped or never made because of the caps) is
+        recorded with ``origin_sources_complete`` false, which keeps it off the
+        ordinary path. A lookup that fails outright collects nothing, which is a
+        different, not collected, state. The scan itself is unaffected.
+        """
+        policy: Dict[str, Any] = {}
+        batches, unqueried = apt_policy_plan(
+            (u["name"], u.get("arch")) for u in updates
+        )
+        incomplete = set(unqueried)
+        for command, identities in batches:
+            try:
+                result = self.ssh_service.execute_command(
+                    system_id, command, timeout=60
+                )
+            except Exception:  # pylint: disable=broad-except
+                logger.warning("origin lookup failed for system %s", system_id)
+                continue
+            if not (isinstance(result, dict) and self._ssh_result_ok(result)):
+                continue
+            output = result.get("stdout", "")
+            if not self._exited_cleanly(result):
+                # A nonzero exit, a warning status included, with some output is a
+                # partial answer: it never establishes completeness, whatever it
+                # looks like. With no output it is a failed lookup.
+                if output.strip():
+                    incomplete.update(identities)
+                continue
+            if result.get("truncated") or (output and not output.endswith("\n")):
+                incomplete.update(identities)
+                continue
+            policy.update(parse_apt_policy(output))
+        for upd in updates:
+            identity = apt_policy_identity(upd["name"], upd.get("arch"))
+            entry = apt_policy_entry(policy, upd["name"], upd.get("arch"))
+            row = entry.versions.get(upd["available_version"]) if entry else None
+            if row is not None:
+                # The answer names this exact version, so whatever it says is
+                # recorded, even a version with no readable source: that is an
+                # invalid observation, never "no origin".
+                kept, distinct, complete = distinct_sources(row)
+                if row.sources:
+                    primary = row.sources[0]
+                    upd["origin_repo"] = primary.repo
+                    upd["origin_channel"] = primary.channel
+                upd["origin_priority"] = row.priority
+                upd["origin_instances"] = distinct
+                upd["origin_sources"] = [
+                    {"repo": src.repo, "channel": src.channel, "priority": src.priority}
+                    for src in kept
+                ]
+                upd["origin_sources_complete"] = complete
+                continue
+            if entry is not None or identity is None or identity in incomplete:
+                # Answered for the package but not for this version, or never
+                # answered in full: not an absent origin.
+                upd["origin_sources_complete"] = False
+            if upd.get("suite"):
+                upd["origin_channel"] = upd["suite"]
+
     def _upsert_updates(
         self,
         system_id: int,
@@ -1488,6 +1645,12 @@ class PackageService:
                 observed_at=stamp,
                 listing_state=listing_state,
                 source=source,
+                origin_repo=upd.get("origin_repo"),
+                origin_channel=upd.get("origin_channel"),
+                origin_priority=upd.get("origin_priority"),
+                origin_instances=upd.get("origin_instances"),
+                origin_sources=upd.get("origin_sources"),
+                origin_sources_complete=upd.get("origin_sources_complete"),
                 update_type=upd.get("type", "normal"),
                 discovered_on=datetime.utcnow(),
             )

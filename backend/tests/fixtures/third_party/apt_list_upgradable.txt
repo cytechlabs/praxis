@@ -1,0 +1,12 @@
+Listing...
+libpam-modules-bin/oldstable-security 1.5.2-6+deb12u3 amd64 [upgradable from: 1.5.2-6+deb12u2]
+libpam-modules/oldstable-security 1.5.2-6+deb12u3 amd64 [upgradable from: 1.5.2-6+deb12u2]
+libpam-runtime/oldstable-security,oldstable-security 1.5.2-6+deb12u3 all [upgradable from: 1.5.2-6+deb12u2]
+libpam0g/oldstable-security 1.5.2-6+deb12u3 amd64 [upgradable from: 1.5.2-6+deb12u2]
+libpcre2-8-0/oldstable-security 10.42-1+deb12u2 amd64 [upgradable from: 10.42-1]
+libzstd1/oldstable-security 1.5.4+dfsg2-5+deb12u1 amd64 [upgradable from: 1.5.4+dfsg2-5]
+tzdata/oldstable-security,oldstable-security 2026f-0+deb12u1 all [upgradable from: 2026b-0+deb12u1]
+vendorapp/unknown 1.0.4-1 amd64 [upgradable from: 1.0.0-1]
+vendorlib/unknown 1.0.4-1 amd64 [upgradable from: 1.0.0-1]
+vendorlib/unknown 1.0.4-1 i386 [upgradable from: 1.0.0-1]
+zlib1g/oldstable-security 1:1.2.13.dfsg-1+deb12u1 amd64 [upgradable from: 1:1.2.13.dfsg-1]

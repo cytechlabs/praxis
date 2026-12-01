@@ -212,6 +212,18 @@ Publisher advisory feed configuration and refresh outcomes. `target.kind` is `pa
 
 A manual refresh carries the requesting operator as `actor`; scheduled refreshes and the freshness watchdog have no actor. See [advisory feeds](advisory-feeds.md).
 
+### Third-party update discovery
+
+Administrator changes to the repositories trusted as sources of package updates. `target.kind` is `update_origin_trust` and `target.id` is the entry id. The stored origin never carries credentials, queries or fragments.
+
+| Action | `outcome` | `context` keys |
+|---|---|---|
+| `update_origin_trust.created` | `success` | `package_manager`, `origin`, `label`, `enabled`, `allow_installed_origin_change`, `channels` |
+| `update_origin_trust.updated` | `success` | The same keys plus `changes`, a map of each changed field to its old and new value (`notes` is recorded as `true`). A request that changes nothing is not recorded |
+| `update_origin_trust.deleted` | `success` | `package_manager`, `origin`, `label`, `enabled`, `allow_installed_origin_change`, `channels` |
+
+A patch plan host whose selected candidates no longer qualify when it is dispatched records `patch_update_execution.host_failed` with `error_code` `candidate_revalidation_failed` and a `failures` list. Each failure names the `package`, the `version` and its `blockers`, each with a stable `code` (`held`, `untrusted_origin`, `unknown_origin`, `stale_metadata`, `unverified_metadata`, `missing_metadata`, `capability_unsupported`, `not_qualified`, `candidate_changed`, `candidate_not_offered`, `origin_changed`, `installed_changed`, `installed_origin_unknown`, `installed_origin_differs`, `installed_origin_changed`, `downgrade`, `same_version`, `version_unreadable`, `epoch_unknown`, `pin_changed`, `ambiguous_origin`, `incomplete_origin_evidence`, `ambiguous_architecture`, `identity_incomplete`, `probe_failed`) and a `message`.
+
 ### Airgap signing keys and import trust
 
 Airgap bundle signing-key and import trust-pin lifecycle events carry only public

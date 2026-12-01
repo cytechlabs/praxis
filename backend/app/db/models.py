@@ -402,6 +402,16 @@ class Package(Base):  # pylint: disable=too-few-public-methods
     architecture = Column(String(32), nullable=True)
     source_name = Column(String(255), nullable=True)
     source_version = Column(String(255), nullable=True)
+    # Where the installed revision came from, only when the package manager
+    # itself recorded it (``dnf_from_repo``). A revision that merely also
+    # appears in a repository says nothing about how it was installed, so APT
+    # hosts, which keep no such record, leave both columns NULL (unknown).
+    install_origin_repo = Column(String(500), nullable=True)
+    install_origin_evidence = Column(String(32), nullable=True)
+    # The exact package identity (epoch, version-release and architecture) the
+    # record was made for. A record is used only while it still names the
+    # installed identity, so an upgrade invalidates it.
+    install_origin_identity = Column(String(300), nullable=True)
     installation_date = Column(DateTime)
     package_type = Column(String(50))
     is_security_critical = Column(Boolean, default=False)
@@ -440,6 +450,26 @@ class PackageUpdate(Base):  # pylint: disable=too-few-public-methods
     observed_at = Column(DateTime, nullable=True)
     listing_state = Column(String(20), nullable=True)
     source = Column(String(16), nullable=True)
+    # Where the candidate comes from, as the host's package manager reported it:
+    # the repository (an APT source URL without credentials, or an RPM
+    # repository id), the channel (an APT ``suite/component``) and the APT pin
+    # priority. NULL means the origin was not collected, never "no origin".
+    origin_repo = Column(String(500), nullable=True)
+    origin_channel = Column(String(255), nullable=True)
+    origin_priority = Column(Integer, nullable=True)
+    # How many distinct repository and channel instances offer exactly this
+    # version. More than one is ambiguous whatever their priorities are.
+    origin_instances = Column(Integer, nullable=True)
+    # Every repository and channel instance that offers exactly this version,
+    # highest priority first: ``[{"repo", "channel", "priority"}]``. The columns
+    # above describe the first; this keeps the others, so what names the
+    # candidate does not depend on which source happens to be listed first.
+    origin_sources = Column(JSONB, nullable=True)
+    # Whether ``origin_sources`` is the full set. False means the scan could not
+    # establish every offering instance (more than the cap, a source line it could
+    # not read, a lookup it cut short or never made), so no listed subset may
+    # stand for the whole. NULL means the origin was not collected.
+    origin_sources_complete = Column(Boolean, nullable=True)
     update_type = Column(String(50), nullable=False)  # security, normal
     discovered_on = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -448,6 +478,51 @@ class PackageUpdate(Base):  # pylint: disable=too-few-public-methods
     # Relationships
     package = relationship("Package", back_populates="updates")
     system = relationship("System", back_populates="package_updates")
+
+
+class UpdateOriginTrust(Base):  # pylint: disable=too-few-public-methods
+    """A repository an operator trusts as a source of package updates.
+
+    Trust is only ever granted here, by an administrator. Application mappings
+    and observed hosts can suggest an origin but never create or enable an
+    entry. ``origin`` is an APT repository URL prefix (no credentials, query or
+    fragment) or an RPM repository id; ``channels`` optionally limits an APT
+    entry to named suites.
+    """
+
+    __tablename__ = "update_origin_trusts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    label = Column(String(120), nullable=False)
+    package_manager = Column(String(8), nullable=False)
+    origin = Column(String(500), nullable=False)
+    channels = Column(JSONB, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Review of the installed origin. When false (the default), a candidate from
+    # this repository is selected only if the installed package is recorded as
+    # coming from the same repository. When true, an administrator has reviewed
+    # the repository and accepts candidates whose installed origin is unknown
+    # or different.
+    allow_installed_origin_change = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    notes = Column(String(500), nullable=True)
+    created_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    updated_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "package_manager", "origin", name="uq_update_origin_trusts_origin"
+        ),
+        CheckConstraint(
+            "package_manager IN ('apt', 'rpm')",
+            name="update_origin_trusts_manager_vocab",
+        ),
+    )
 
 
 class PackageHistory(Base):  # pylint: disable=too-few-public-methods
