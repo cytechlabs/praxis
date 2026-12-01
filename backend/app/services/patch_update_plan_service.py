@@ -91,6 +91,14 @@ from .content_profile_service import ContentProfileService
 from .patch_advisory_service import build_host_evidence
 from .patch_policy_service import RESOLUTION_NO_POLICY, EffectivePolicyConflict
 from .patch_ring_service import STATUS_CONFLICT, STATUS_NO_RING, STATUS_RESOLVED
+from .third_party_update_service import (
+    POLICY_OPERATOR_IMPORT,
+    POLICY_ORDINARY,
+    POLICY_REPOSITORY,
+    assess_candidate,
+    candidate_snapshot,
+)
+from .update_origin_service import list_trusts as list_origin_trusts
 
 logger = logging.getLogger(__name__)
 
@@ -1023,6 +1031,101 @@ def _compute_host_selection(
             "needs an explicit branch for every scope vocabulary value"
         )
 
+    return _apply_candidate_guards(db, rows, update_rows)
+
+
+def _apply_candidate_guards(
+    db: Session,
+    rows: List[Dict[str, Any]],
+    update_rows: Sequence[Tuple[PackageUpdate, Package]],
+) -> List[Dict[str, Any]]:
+    """Choose each selected candidate's policy path and apply it.
+
+    A candidate an operator trusted-origin entry or an application mapping names
+    is on the *repository* path: it must be a real upgrade, not held, from an
+    enabled trusted origin and a verified recent listing, offered by one source,
+    with an acceptable installed origin and a qualifying mapping. A held-back
+    row becomes ``unresolvable`` with the reasons. Any other update is on the
+    *ordinary* path and keeps the behaviour it always had, and a finding the
+    operator imported by hand that nothing governs keeps its own established
+    rule (``operator_import``).
+
+    The chosen path and the complete approved identities (every architecture
+    with its installed and offered revision and origin) are recorded on the row.
+    Dispatch compares the inventory with them and never makes new ones, and the
+    recorded path is never downgraded by later changes to trust.
+    """
+    pairs_by_name: Dict[str, List[Tuple[PackageUpdate, Package]]] = {}
+    hosts: Dict[int, System] = {}
+    for upd, pkg in update_rows:
+        pairs_by_name.setdefault(pkg.name, []).append((upd, pkg))
+        if pkg.system_id not in hosts:
+            host = db.query(System).filter(System.id == pkg.system_id).first()
+            if host is not None:
+                hosts[pkg.system_id] = host
+    entries = list_origin_trusts(db)
+    now = datetime.utcnow()
+    for row in rows:
+        if (
+            row["state"] != SELECTION_STATE_SELECTED
+            or row["selection_reason"] == SELECTION_REASON_INVENTORY_MISSING
+        ):
+            continue
+        pairs = pairs_by_name.get(row["package_name"])
+        if not pairs:
+            continue
+        details = dict(row.get("details") or {})
+        views = [
+            assess_candidate(
+                entries, pkg, upd, system=hosts.get(pkg.system_id), now=now
+            )
+            for upd, pkg in pairs
+        ]
+        if any(v["governed"] for v in views):
+            path = POLICY_REPOSITORY
+        elif details.get("advisory_origin") == "manual":
+            path = POLICY_OPERATOR_IMPORT
+        else:
+            path = POLICY_ORDINARY
+        details["policy_path"] = path
+        # A package is patched by name, which reaches every installed
+        # architecture, so every architecture must qualify and each keeps its own
+        # evidence: one architecture's origin is never read for another.
+        details["candidates"] = [candidate_snapshot(v, path) for v in views]
+        blockers: List[Dict[str, str]] = []
+        if path == POLICY_REPOSITORY:
+            for view in views:
+                for blocker in view["strict_blockers"]:
+                    if blocker not in blockers:
+                        blockers.append(blocker)
+            # A row names one version for the package, which its preflight and
+            # its install carry for every architecture. Architectures that are
+            # offered different revisions cannot be approved as one row, so
+            # they are refused here, before approval, with the revisions named.
+            offered = {(v["offered_version"], v["offered_epoch"]) for v in views}
+            if len(offered) > 1:
+                blockers.append(
+                    {
+                        "code": "architecture_versions_differ",
+                        "message": (
+                            "the architectures are offered different revisions ("
+                            + ", ".join(
+                                f"{v['architecture'] or 'unnamed'}: {v['offered_version']}"
+                                for v in views
+                            )
+                            + "), and a plan row carries one version"
+                        ),
+                    }
+                )
+        if blockers:
+            row["state"] = SELECTION_STATE_UNRESOLVABLE
+            row["selection_reason"] = SELECTION_REASON_NO_AVAILABLE_UPDATE
+            details["blockers"] = blockers
+            details["message"] = (
+                f"candidate for {row['package_name']!r} is not selected: "
+                + "; ".join(b["message"] for b in blockers)
+            )
+        row["details"] = details
     return rows
 
 
@@ -1168,6 +1271,9 @@ def _select_security_only(
 
         details: Dict[str, Any] = {
             "scope_kind": "security_only",
+            # Whether the operator imported the finding by hand decides which
+            # candidate policy path may apply to it.
+            "advisory_origin": advisory.origin,
             "advisory": {
                 "id": advisory.id,
                 "source_kind": advisory.source_kind,

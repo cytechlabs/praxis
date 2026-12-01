@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "id": "gitlab",
+  "product": "GitLab",
+  "vendor": "GitLab Inc.",
+  "editions": [
+    {
+      "id": "ce",
+      "name": "Community Edition",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "gitlab-ce"
+        },
+        {
+          "manager": "rpm",
+          "name": "gitlab-ce"
+        }
+      ]
+    },
+    {
+      "id": "ee",
+      "name": "Enterprise Edition",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "gitlab-ee"
+        },
+        {
+          "manager": "rpm",
+          "name": "gitlab-ee"
+        }
+      ]
+    }
+  ],
+  "installation_types": {
+    "supported": [
+      "package"
+    ],
+    "unsupported": [
+      "container",
+      "source",
+      "helm"
+    ]
+  },
+  "trusted_origins": [
+    {
+      "manager": "apt",
+      "origin": "https://packages.gitlab.com/gitlab/gitlab-ce",
+      "note": "Linux package repository for Community Edition, one path per distribution"
+    },
+    {
+      "manager": "apt",
+      "origin": "https://packages.gitlab.com/gitlab/gitlab-ee",
+      "note": "Linux package repository for Enterprise Edition, one path per distribution"
+    },
+    {
+      "manager": "rpm",
+      "origin": "gitlab_gitlab-ce",
+      "note": "Repository id written by the vendor's repository setup script"
+    },
+    {
+      "manager": "rpm",
+      "origin": "gitlab_gitlab-ee",
+      "note": "Repository id written by the vendor's repository setup script"
+    }
+  ],
+  "version": {
+    "scheme": "dotted-numeric",
+    "upstream_pattern": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)",
+    "supported_range": {
+      "min": "17.0.0",
+      "max_exclusive": "20.0.0"
+    }
+  },
+  "fix_sources": [
+    {
+      "kind": "shared_intake",
+      "name": "Vendor CVE records imported through Patch Advisories",
+      "description": "A candidate from a trusted vendor repository is shown as an update with no claimed CVE fix. A fix claim is made only from a vendor-authored record in the shared advisory intake; the intake accepts Debian, Ubuntu and Red Hat sources only, so none applies to this product yet."
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab patch release announcements",
+      "url": "https://about.gitlab.com/releases/categories/releases/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Patch releases are announced on a regular schedule, with out-of-band releases for critical fixes.",
+      "ingested": false
+    }
+  ],
+  "upgrade_constraints": {
+    "downgrade": "forbidden",
+    "major_upgrade": "guided_only",
+    "cross_series": "guided_only",
+    "required_stops": [
+      {
+        "series": "17.1",
+        "patch": 8,
+        "conditional": true
+      },
+      {
+        "series": "17.3",
+        "patch": 7
+      },
+      {
+        "series": "17.5",
+        "patch": 5
+      },
+      {
+        "series": "17.8",
+        "patch": 7
+      },
+      {
+        "series": "17.11",
+        "patch": 7
+      },
+      {
+        "series": "18.2"
+      },
+      {
+        "series": "18.5"
+      },
+      {
+        "series": "18.8"
+      },
+      {
+        "series": "18.11"
+      },
+      {
+        "series": "19.2"
+      },
+      {
+        "series": "19.5"
+      },
+      {
+        "series": "19.8"
+      },
+      {
+        "series": "19.11"
+      }
+    ],
+    "reference": "https://docs.gitlab.com/update/upgrade_paths/"
+  },
+  "running_version_evidence": [
+    {
+      "id": "package_inventory",
+      "kind": "package_inventory",
+      "collected": true,
+      "description": "Installed package version from the host inventory"
+    },
+    {
+      "id": "version_manifest",
+      "kind": "host_file",
+      "collected": false,
+      "description": "The version manifest the Linux package installs under /opt/gitlab shows the build that was configured. Declared for operators; the core does not read it."
+    }
+  ],
+  "capabilities": {
+    "detection": {
+      "status": "supported"
+    },
+    "guided_upgrade": {
+      "status": "partial",
+      "reason": "The required stops with their minimum patch levels are listed, but the steps are performed by the operator and migration completion is not checked."
+    },
+    "package_update": {
+      "status": "partial",
+      "reason": "Only patch and packaging revision updates inside one release series are qualified. Moving to another series is guided: background migrations must finish at each required stop and Praxis cannot observe them."
+    },
+    "verification": {
+      "status": "partial",
+      "reason": "Verification compares the installed package version after the update. The running version and completed background migrations are not read."
+    }
+  }
+}

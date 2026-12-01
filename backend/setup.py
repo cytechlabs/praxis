@@ -11,6 +11,7 @@ setup(
     package_data={
         "app.api.routes": ["_assets/*.sh"],
         "app.services": ["_assets/*.sh"],
+        "app.application_mappings": ["*.json"],
     },
     install_requires=[
         "fastapi==0.137.0",
@@ -33,6 +34,8 @@ setup(
             # backend image. ``python -m app.cli.airgap`` keeps
             # working as a fallback.
             "praxis-airgap=app.cli.airgap:main",
+            # Contributor tooling for application mappings; no database access.
+            "praxis-mappings=app.cli.mappings:main",
         ],
     },
 )

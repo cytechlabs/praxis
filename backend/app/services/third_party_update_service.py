@@ -1,0 +1,1112 @@
+"""Repository-based update discovery and explicit candidate validation.
+
+Discovery reads what the inventory already holds: the installed package, the
+candidate the host's repositories offered, and where each came from. It adds the
+operator's repository trust, the package hold, the freshness of the listing, the
+native version ordering and any application mapping.
+
+Two paths exist and a plan row records, when it is approved, which one selected
+it. The *repository* path applies to an identifiable third-party candidate: one
+whose repository an operator trusted-origin entry names (enabled or not) or
+whose package an application mapping lists. It fails closed: the candidate must
+be a real upgrade, must not be held, must come from an enabled trusted origin
+and a verified recent listing, must not be offered by several sources of one
+version, must have an acceptable installed origin, and must satisfy its mapping.
+The *ordinary* path is every other update, a distribution package from a
+repository nobody has configured, and it keeps the behaviour it always had. A
+finding the operator imported by hand and that nothing governs is the
+*operator import* path. The recorded path is never downgraded, so withdrawing
+trust cannot turn a repository row into an ordinary or legacy one.
+
+The origin of the installed revision is kept apart from the offered origin. It is
+known only when the package manager recorded it for the exact installed
+identity, never inferred from a repository carrying the same version.
+
+Nothing here connects to a host. The pre-dispatch probe only builds the
+read-only commands and judges their output; the dispatcher runs them.
+"""
+
+from __future__ import annotations
+
+import shlex
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from sqlalchemy.orm import Session
+
+from ..db.models import Package, PackageUpdate, System, UpdateOriginTrust
+from . import application_mapping_service as mappings
+from . import package_version_compare as native
+from . import update_origin_service as origins
+
+# How old a listing may be before a governed candidate stops being selectable.
+# Matches the age the advisory evidence applies to repository observations.
+LISTING_MAX_AGE = timedelta(hours=72)
+
+METADATA_FRESH = "fresh"
+METADATA_STALE = "stale"
+METADATA_UNVERIFIED = "unverified"
+METADATA_MISSING = "missing"
+
+BLOCK_HELD = "held"
+BLOCK_UNTRUSTED = "untrusted_origin"
+BLOCK_UNKNOWN_ORIGIN = "unknown_origin"
+BLOCK_STALE = "stale_metadata"
+BLOCK_UNVERIFIED = "unverified_metadata"
+BLOCK_MISSING = "missing_metadata"
+BLOCK_CAPABILITY = "capability_unsupported"
+BLOCK_NOT_QUALIFIED = "not_qualified"
+BLOCK_NOT_OFFERED = "candidate_not_offered"
+BLOCK_CHANGED = "candidate_changed"
+BLOCK_ORIGIN_CHANGED = "origin_changed"
+BLOCK_PROBE_FAILED = "probe_failed"
+BLOCK_INSTALLED_CHANGED = "installed_changed"
+BLOCK_PIN_CHANGED = "pin_changed"
+BLOCK_AMBIGUOUS_ORIGIN = "ambiguous_origin"
+BLOCK_AMBIGUOUS_ARCH = "ambiguous_architecture"
+BLOCK_IDENTITY = "identity_incomplete"
+BLOCK_DOWNGRADE = "downgrade"
+BLOCK_SAME_VERSION = "same_version"
+BLOCK_VERSION_UNREADABLE = "version_unreadable"
+BLOCK_EPOCH_UNKNOWN = "epoch_unknown"
+BLOCK_INSTALLED_ORIGIN_UNKNOWN = "installed_origin_unknown"
+BLOCK_INSTALLED_ORIGIN_DIFFERS = "installed_origin_differs"
+BLOCK_INSTALLED_ORIGIN_CHANGED = "installed_origin_changed"
+
+POLICY_REPOSITORY = "repository"
+POLICY_OPERATOR_IMPORT = "operator_import"
+POLICY_ORDINARY = "ordinary"
+BLOCK_IDENTITY_ADDED = "identity_added"
+BLOCK_IDENTITY_MISSING = "identity_missing"
+BLOCK_NOT_APPROVED = "identity_not_approved"
+BLOCK_INCOMPLETE_ORIGIN = "incomplete_origin_evidence"
+BLOCK_GOVERNANCE_CHANGED = "governance_changed"
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    return value.isoformat() + "Z" if value is not None else None
+
+
+def metadata_state(
+    observed_at: Optional[datetime],
+    listing_state: Optional[str],
+    now: datetime,
+    system: Optional[System] = None,
+) -> Tuple[str, str]:
+    """``(state, detail)`` for the listing a candidate came from.
+
+    The host's latest listing attempt overrides what a retained candidate row
+    says about itself: a failed, partial or cached listing leaves earlier rows in
+    place as last-known data, and those rows must not keep vouching for a
+    candidate the latest check could not confirm.
+    """
+    latest = system.update_listing_state if system is not None else None
+    if latest is not None and latest != "fresh":
+        return (
+            METADATA_UNVERIFIED,
+            f"the host's latest update listing was {latest}, so this candidate is last-known data",
+        )
+    if observed_at is None or listing_state is None:
+        return (
+            METADATA_MISSING,
+            "no listing observation was recorded for this candidate",
+        )
+    if listing_state != "fresh":
+        return METADATA_UNVERIFIED, f"the listing was {listing_state}, not verified"
+    if now - observed_at > LISTING_MAX_AGE:
+        hours = int(LISTING_MAX_AGE.total_seconds() // 3600)
+        return METADATA_STALE, f"the listing is older than {hours} hours"
+    return METADATA_FRESH, ""
+
+
+def _application(
+    manager: Optional[str], pkg: Package, upd: PackageUpdate
+) -> Optional[Dict[str, Any]]:
+    found = mappings.find_mapping_for_package(manager, pkg.name)
+    if found is None:
+        return None
+    doc, edition = found
+    capabilities = {
+        cap: doc["capabilities"][cap]["status"] for cap in mappings.CAPABILITIES
+    }
+    qualification = mappings.qualify_update(
+        doc,
+        manager or "",
+        pkg.installed_version,
+        upd.available_version,
+        installed_epoch=pkg.epoch,
+        candidate_epoch=upd.available_epoch,
+    )
+    return {
+        "mapping_id": doc["id"],
+        "product": doc["product"],
+        "edition": edition["name"],
+        "capabilities": capabilities,
+        "qualification": qualification,
+    }
+
+
+_SCHEME = {
+    origins.MANAGER_APT: native.SCHEME_DEB,
+    origins.MANAGER_RPM: native.SCHEME_RPM,
+}
+
+
+def native_order_blocker(
+    manager: Optional[str],
+    installed_version: str,
+    installed_epoch: Optional[int],
+    offered_version: str,
+    offered_epoch: Optional[int],
+) -> Optional[Dict[str, str]]:
+    """A blocker unless the offered revision is newer than the installed one
+    under the package manager's own ordering, epochs and packaging revisions
+    included. An RPM epoch must be recorded on both sides: it is never assumed."""
+    scheme = _SCHEME.get(manager or "")
+    if scheme is None:
+        return {
+            "code": BLOCK_VERSION_UNREADABLE,
+            "message": "the package manager is not supported for version ordering",
+        }
+    if manager == origins.MANAGER_RPM:
+        if installed_epoch is None or offered_epoch is None:
+            return {
+                "code": BLOCK_EPOCH_UNKNOWN,
+                "message": "the epoch of the installed or offered package is not recorded; scan the host again",
+            }
+        left, right = (
+            f"{installed_epoch}:{installed_version}",
+            f"{offered_epoch}:{offered_version}",
+        )
+    else:
+        left, right = installed_version, offered_version
+    try:
+        order = native.compare_versions(scheme, right, left)
+    except native.InvalidPackageVersion:
+        return {
+            "code": BLOCK_VERSION_UNREADABLE,
+            "message": "the installed or offered version is not valid for the package manager",
+        }
+    if order < 0:
+        return {
+            "code": BLOCK_DOWNGRADE,
+            "message": f"{offered_version} is older than the installed {installed_version}",
+        }
+    if order == 0:
+        return {
+            "code": BLOCK_SAME_VERSION,
+            "message": "the offered revision is the installed one",
+        }
+    return None
+
+
+def installed_origin_view(pkg: Package, offered_repo: Optional[str]) -> Dict[str, Any]:
+    """Where the installed revision came from, kept apart from the offered
+    origin. Known only when the package manager recorded it for exactly the
+    identity installed now; a version that merely also appears in a repository,
+    or a record made for an earlier revision, is not evidence."""
+    repo = pkg.install_origin_repo
+    identity = origins.rpm_identity(pkg.epoch, pkg.installed_version, pkg.architecture)
+    if not repo or identity is None or pkg.install_origin_identity != identity:
+        repo = None
+    if not repo:
+        state = "unknown"
+    elif offered_repo and repo == offered_repo:
+        state = "same"
+    else:
+        state = "different"
+    return {
+        "repository": repo,
+        "evidence": pkg.install_origin_evidence if repo else None,
+        "state": state,
+    }
+
+
+def offered_instances(upd: PackageUpdate) -> List[Tuple[str, Optional[str]]]:
+    """Every ``(repository, channel)`` instance that offers exactly this
+    candidate. A row recorded before the full set was kept has only its first."""
+    sources = [
+        (item.get("repo"), item.get("channel"))
+        for item in (upd.origin_sources or [])
+        if isinstance(item, dict) and item.get("repo")
+    ]
+    if sources:
+        return sources
+    return [(upd.origin_repo, upd.origin_channel)] if upd.origin_repo else []
+
+
+def assess_candidate(
+    entries: Sequence[UpdateOriginTrust],
+    pkg: Package,
+    upd: PackageUpdate,
+    *,
+    system: Optional[System] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """The discovery view of one candidate.
+
+    ``governed`` says whether an operator trusted-origin entry or an
+    application mapping names the candidate, which puts it on the repository
+    path: only then do ``blockers`` apply and ``eligible`` depend on them.
+    ``strict_blockers`` is what the repository path says about any candidate,
+    and is what explicit validation and dispatch of a repository row use.
+    """
+    now = now or datetime.utcnow()
+    manager = origins.package_manager_for_type(pkg.package_type)
+    trust, entry, trust_reason = origins.evaluate_trust(
+        entries, manager, upd.origin_repo, upd.origin_channel
+    )
+    application = _application(manager, pkg, upd)
+    # Every offering instance counts: a candidate is on the repository path if
+    # any of them is named by a trusted-origin entry, whichever is listed first.
+    instance_trust = [
+        (repo, origins.evaluate_trust(entries, manager, repo, channel))
+        for repo, channel in offered_instances(upd)
+    ]
+    # Origin evidence that could not be established in full never lets a
+    # candidate fall to the ordinary path: a trusted instance may be the one
+    # that was not seen, or trust may be configured after the scan.
+    incomplete_origin = upd.origin_sources_complete is False
+    governed = (
+        entry is not None
+        or application is not None
+        or incomplete_origin
+        or any(result[1] is not None for _repo, result in instance_trust)
+    )
+    meta_state, meta_detail = metadata_state(
+        upd.observed_at, upd.listing_state, now, system
+    )
+    installed_origin = installed_origin_view(pkg, upd.origin_repo)
+
+    blockers: List[Dict[str, str]] = []
+    if pkg.is_held:
+        blockers.append({"code": BLOCK_HELD, "message": "the package is held"})
+    order = native_order_blocker(
+        manager,
+        pkg.installed_version,
+        pkg.epoch,
+        upd.available_version,
+        upd.available_epoch,
+    )
+    if order is not None:
+        blockers.append(order)
+    if incomplete_origin:
+        blockers.append(
+            {
+                "code": BLOCK_INCOMPLETE_ORIGIN,
+                "message": (
+                    "the repositories that offer this version could not all be "
+                    "established (too many sources, an unreadable source or a "
+                    "lookup cut short), so it cannot be treated as an ordinary "
+                    "update or approved; scan the host again"
+                ),
+            }
+        )
+    if upd.origin_instances is not None and upd.origin_instances > 1:
+        blockers.append(
+            {
+                "code": BLOCK_AMBIGUOUS_ORIGIN,
+                "message": (
+                    "this exact version is offered by more than one repository or "
+                    "channel, so the source it would be installed from is ambiguous"
+                ),
+            }
+        )
+    if trust == origins.TRUST_UNKNOWN:
+        blockers.append({"code": BLOCK_UNKNOWN_ORIGIN, "message": trust_reason})
+    elif trust != origins.TRUST_TRUSTED:
+        blockers.append({"code": BLOCK_UNTRUSTED, "message": trust_reason})
+    elif installed_origin["state"] != "same" and not (
+        entry is not None and entry.allow_installed_origin_change
+    ):
+        if installed_origin["state"] == "unknown":
+            blockers.append(
+                {
+                    "code": BLOCK_INSTALLED_ORIGIN_UNKNOWN,
+                    "message": (
+                        "the package manager did not record where the installed "
+                        "revision came from; an administrator must review this "
+                        "repository before it can replace it"
+                    ),
+                }
+            )
+        else:
+            blockers.append(
+                {
+                    "code": BLOCK_INSTALLED_ORIGIN_DIFFERS,
+                    "message": (
+                        f"the installed revision came from {installed_origin['repository']}, "
+                        "not this repository; an administrator must review the change"
+                    ),
+                }
+            )
+    for repo, (instance_state, _entry, instance_reason) in instance_trust[1:]:
+        if instance_state != origins.TRUST_TRUSTED:
+            blockers.append(
+                {
+                    "code": BLOCK_UNTRUSTED,
+                    "message": f"also offered by {repo}: {instance_reason}",
+                }
+            )
+    if meta_state == METADATA_STALE:
+        blockers.append({"code": BLOCK_STALE, "message": meta_detail})
+    elif meta_state == METADATA_UNVERIFIED:
+        blockers.append({"code": BLOCK_UNVERIFIED, "message": meta_detail})
+    elif meta_state == METADATA_MISSING:
+        blockers.append({"code": BLOCK_MISSING, "message": meta_detail})
+    if application is not None:
+        if application["capabilities"]["package_update"] == "unsupported":
+            blockers.append(
+                {
+                    "code": BLOCK_CAPABILITY,
+                    "message": "the application mapping does not support package updates",
+                }
+            )
+        elif not application["qualification"]["qualified"]:
+            blockers.append(
+                {
+                    "code": BLOCK_NOT_QUALIFIED,
+                    "message": application["qualification"]["reason"],
+                }
+            )
+
+    return {
+        "system_id": pkg.system_id,
+        "package_id": pkg.id,
+        "name": pkg.name,
+        "architecture": pkg.architecture,
+        "package_manager": manager,
+        "installed_version": pkg.installed_version,
+        "installed_epoch": pkg.epoch,
+        "installed_origin": installed_origin,
+        "offered_version": upd.available_version,
+        "offered_epoch": upd.available_epoch,
+        "offered_architecture": upd.available_arch,
+        "update_type": upd.update_type,
+        "origin": {
+            "repository": upd.origin_repo,
+            "channel": upd.origin_channel,
+            "priority": upd.origin_priority,
+            "sources": [
+                {"repo": repo, "channel": channel}
+                for repo, channel in offered_instances(upd)
+            ],
+            "sources_complete": upd.origin_sources_complete,
+            "trust": trust,
+            "trust_id": entry.id if entry is not None else None,
+            "trust_label": entry.label if entry is not None else None,
+            "trust_reason": trust_reason or None,
+            "accepts_installed_origin_change": bool(
+                entry is not None and entry.allow_installed_origin_change
+            ),
+        },
+        "observed_at": _iso(upd.observed_at),
+        "listing_state": upd.listing_state,
+        "metadata": {"state": meta_state, "detail": meta_detail or None},
+        "held": bool(pkg.is_held),
+        # An APT pin priority of 1000 or more can force a version regardless of
+        # the candidate ordering. It is shown, not treated as a block.
+        "pinned": upd.origin_priority is not None and upd.origin_priority >= 1000,
+        "application": application,
+        "fix_claim": {
+            "claimed": False,
+            "basis": "update_availability_only",
+        },
+        "governed": governed,
+        "path": POLICY_REPOSITORY if governed else POLICY_ORDINARY,
+        # The repository path's reasons. An ordinary update keeps its established
+        # behaviour, so they are information for it, not blockers.
+        "strict_blockers": blockers,
+        "eligible": not (blockers if governed else []),
+        "blockers": blockers if governed else [],
+    }
+
+
+def list_candidates(
+    db: Session,
+    *,
+    system_ids: Optional[Set[int]] = None,
+    system_id: Optional[int] = None,
+    governed_only: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Candidates within the caller's fleet scope.
+
+    ``system_ids`` is the fleet scope: ``None`` is tenant-wide and an empty set
+    yields nothing. Every candidate is listed, with the reasons it is blocked;
+    ``governed_only`` narrows the list to candidates a trusted-origin entry or
+    an application mapping names.
+    """
+    now = now or datetime.utcnow()
+    if system_ids is not None and not system_ids:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset}
+    query = (
+        db.query(PackageUpdate, Package, System)
+        .join(Package, Package.id == PackageUpdate.package_id)
+        .join(System, System.id == PackageUpdate.system_id)
+        .filter(Package.system_id == PackageUpdate.system_id)
+    )
+    if system_id is not None:
+        query = query.filter(PackageUpdate.system_id == system_id)
+    if system_ids is not None:
+        query = query.filter(PackageUpdate.system_id.in_(system_ids))
+    entries = origins.list_trusts(db)
+    items: List[Dict[str, Any]] = []
+    for upd, pkg, host in query.order_by(
+        PackageUpdate.system_id, Package.name, Package.architecture
+    ):
+        view = assess_candidate(entries, pkg, upd, system=host, now=now)
+        if governed_only and not view["governed"]:
+            continue
+        view["hostname"] = host.hostname
+        items.append(view)
+    total = len(items)
+    return {
+        "items": items[offset : offset + limit],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def observed_origins(
+    db: Session, *, system_ids: Optional[Set[int]] = None
+) -> List[Dict[str, Any]]:
+    """Repositories the fleet's candidates come from, with their trust state and
+    whether an application mapping suggests them. Suggestion never trusts."""
+    if system_ids is not None and not system_ids:
+        return []
+    query = (
+        db.query(PackageUpdate, Package)
+        .join(Package, Package.id == PackageUpdate.package_id)
+        .filter(
+            Package.system_id == PackageUpdate.system_id,
+            PackageUpdate.origin_repo.isnot(None),
+        )
+    )
+    if system_ids is not None:
+        query = query.filter(PackageUpdate.system_id.in_(system_ids))
+    entries = origins.list_trusts(db)
+    suggestions: Dict[Tuple[str, str], str] = {}
+    for doc in mappings.list_mappings():
+        for item in doc["trusted_origins"]:
+            suggestions[(item["manager"], item["origin"])] = doc["id"]
+    groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for upd, pkg in query:
+        manager = origins.package_manager_for_type(pkg.package_type)
+        if manager is None:
+            continue
+        # Every instance that offers the candidate is a repository the fleet
+        # draws from, not only the one APT lists first.
+        for repo, channel in offered_instances(upd):
+            suite = (channel or "").split("/", 1)[0]
+            group = groups.setdefault(
+                (manager, repo, suite),
+                {
+                    "package_manager": manager,
+                    "repository": repo,
+                    "channel": suite or None,
+                    "systems": set(),
+                    "packages": set(),
+                },
+            )
+            group["systems"].add(upd.system_id)
+            group["packages"].add(pkg.name)
+    result = []
+    for (manager, repo, suite), group in sorted(groups.items()):
+        trust, entry, reason = origins.evaluate_trust(
+            entries, manager, repo, f"{suite}/" if suite else None
+        )
+        suggested_by = None
+        for (s_manager, s_origin), mapping_id in suggestions.items():
+            if s_manager == manager and (
+                repo == s_origin
+                or (manager == origins.MANAGER_APT and repo.startswith(s_origin + "/"))
+            ):
+                suggested_by = mapping_id
+        result.append(
+            {
+                "package_manager": manager,
+                "repository": repo,
+                "channel": group["channel"],
+                "system_count": len(group["systems"]),
+                "package_count": len(group["packages"]),
+                "trust": trust,
+                "trust_id": entry.id if entry is not None else None,
+                "trust_reason": reason or None,
+                "suggested_by_mapping": suggested_by,
+            }
+        )
+    return result
+
+
+def _find_candidate(
+    db: Session, system_id: int, name: str, architecture: Optional[str]
+) -> Tuple[Optional[Package], Optional[PackageUpdate], Optional[Dict[str, str]]]:
+    """The one installed row and its candidate, or the reason there is not one.
+
+    A package name installed for several architectures is ambiguous unless the
+    architecture is named; evidence of one row is never used for another.
+    """
+    query = db.query(Package).filter(
+        Package.system_id == system_id, Package.name == name
+    )
+    if architecture:
+        query = query.filter(Package.architecture == architecture)
+    pkgs = query.all()
+    if len(pkgs) > 1:
+        return (
+            None,
+            None,
+            {
+                "code": BLOCK_AMBIGUOUS_ARCH,
+                "message": f"{name} is installed for several architectures; name the one to update",
+            },
+        )
+    if not pkgs:
+        return None, None, None
+    upd = (
+        db.query(PackageUpdate)
+        .filter(
+            PackageUpdate.system_id == system_id,
+            PackageUpdate.package_id == pkgs[0].id,
+        )
+        .first()
+    )
+    return pkgs[0], upd, None
+
+
+def current_governance(
+    db: Session, system_id: int, name: str
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """``(governed, views)`` for ``name`` from the inventory as it is now: one
+    view per installed architecture that has a candidate. Used at dispatch, so a
+    transition since selection counts, and for plans made before candidate
+    evidence was recorded, which must not slip past trust, hold or mapping
+    rules."""
+    pkgs = (
+        db.query(Package)
+        .filter(Package.system_id == system_id, Package.name == name)
+        .order_by(Package.architecture)
+        .all()
+    )
+    if not pkgs:
+        return False, []
+    host = db.query(System).filter(System.id == system_id).first()
+    entries = origins.list_trusts(db)
+    views = []
+    mapped = False
+    for pkg in pkgs:
+        manager = origins.package_manager_for_type(pkg.package_type)
+        mapped = mapped or mappings.find_mapping_for_package(manager, name) is not None
+        upd = (
+            db.query(PackageUpdate)
+            .filter(
+                PackageUpdate.system_id == system_id,
+                PackageUpdate.package_id == pkg.id,
+            )
+            .first()
+        )
+        if upd is not None:
+            views.append(assess_candidate(entries, pkg, upd, system=host))
+    return mapped or any(v["governed"] for v in views), views
+
+
+def validate_candidate(
+    db: Session,
+    *,
+    system_id: int,
+    name: str,
+    version: str,
+    architecture: Optional[str] = None,
+    epoch: Optional[int] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Whether the explicit candidate ``name=version`` is still selectable.
+
+    The inventory must still offer exactly this version (and epoch and
+    architecture when given), the installed revision must be the one that was
+    reviewed, the package must not be held, and a governed candidate must still
+    pass trust, freshness and mapping checks. When a ``snapshot`` of the earlier
+    selection is given, the origin must be the one that was reviewed.
+    """
+    pkg, upd, ambiguous = _find_candidate(db, system_id, name, architecture)
+    if ambiguous is not None:
+        return {"valid": False, "candidate": None, "blockers": [ambiguous]}
+    if pkg is None or upd is None:
+        return {
+            "valid": False,
+            "candidate": None,
+            "blockers": [
+                {
+                    "code": BLOCK_NOT_OFFERED,
+                    "message": "the host's inventory no longer offers an update for this package",
+                }
+            ],
+        }
+    host = db.query(System).filter(System.id == system_id).first()
+    entries = origins.list_trusts(db)
+    view = assess_candidate(entries, pkg, upd, system=host, now=now)
+    # An explicit request is a request for the repository path, so the strict
+    # reasons apply whether or not anything names the candidate yet.
+    blockers: List[Dict[str, str]] = list(view["strict_blockers"])
+    if upd.available_version != version or (
+        epoch is not None and upd.available_epoch not in (None, epoch)
+    ):
+        blockers.append(
+            {
+                "code": BLOCK_CHANGED,
+                "message": f"the inventory now offers {upd.available_version}, not {version}",
+            }
+        )
+    if architecture and upd.available_arch not in (None, architecture):
+        blockers.append(
+            {
+                "code": BLOCK_CHANGED,
+                "message": "the offered architecture differs from the selected one",
+            }
+        )
+    if snapshot:
+        reviewed_installed = snapshot.get("installed_version")
+        if reviewed_installed and reviewed_installed != pkg.installed_version:
+            blockers.append(
+                {
+                    "code": BLOCK_INSTALLED_CHANGED,
+                    "message": "the installed revision changed since the candidate was selected",
+                }
+            )
+        if (
+            "installed_origin_repo" in snapshot
+            and snapshot["installed_origin_repo"]
+            != view["installed_origin"]["repository"]
+        ):
+            blockers.append(
+                {
+                    "code": BLOCK_INSTALLED_ORIGIN_CHANGED,
+                    "message": "the recorded origin of the installed revision changed since the candidate was selected",
+                }
+            )
+        if snapshot.get("origin_repo") and upd.origin_repo != snapshot["origin_repo"]:
+            blockers.append(
+                {
+                    "code": BLOCK_ORIGIN_CHANGED,
+                    "message": "the candidate no longer comes from the repository that was selected",
+                }
+            )
+        if (
+            "origin_sources_complete" in snapshot
+            and snapshot["origin_sources_complete"] != upd.origin_sources_complete
+        ):
+            blockers.append(
+                {
+                    "code": BLOCK_ORIGIN_CHANGED,
+                    "message": "how completely the offering repositories were established changed since approval",
+                }
+            )
+        if "origin_sources" in snapshot and {
+            (x.get("repo"), x.get("channel")) for x in snapshot["origin_sources"]
+        } != set(offered_instances(upd)):
+            blockers.append(
+                {
+                    "code": BLOCK_ORIGIN_CHANGED,
+                    "message": "the set of repositories offering the candidate changed since it was approved",
+                }
+            )
+        if snapshot.get("offered_version") and (
+            upd.available_version != snapshot["offered_version"]
+            or upd.available_epoch != snapshot.get("offered_epoch")
+        ):
+            blockers.append(
+                {
+                    "code": BLOCK_CHANGED,
+                    "message": "the offered revision differs from the approved one",
+                }
+            )
+        if (
+            snapshot.get("origin_priority") is not None
+            and upd.origin_priority != snapshot["origin_priority"]
+        ):
+            blockers.append(
+                {
+                    "code": BLOCK_PIN_CHANGED,
+                    "message": "the repository priority changed since the candidate was selected",
+                }
+            )
+    seen: Set[Tuple[str, str]] = set()
+    unique = []
+    for blocker in blockers:
+        key = (blocker["code"], blocker["message"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(blocker)
+    return {"valid": not unique, "candidate": view, "blockers": unique}
+
+
+def candidate_snapshot(
+    view: Dict[str, Any], policy: str = POLICY_REPOSITORY
+) -> Dict[str, Any]:
+    """The evidence recorded on a selected plan row so it can be checked again.
+    ``policy`` records which rule selected it."""
+    origin = view["origin"]
+    app = view["application"]
+    return {
+        "policy": policy,
+        "installed_origin_repo": view["installed_origin"]["repository"],
+        "installed_origin_evidence": view["installed_origin"]["evidence"],
+        "package_manager": view["package_manager"],
+        "package_architecture": view["architecture"],
+        "installed_version": view["installed_version"],
+        "installed_epoch": view["installed_epoch"],
+        "offered_version": view["offered_version"],
+        "offered_epoch": view["offered_epoch"],
+        "offered_architecture": view["offered_architecture"],
+        "origin_repo": origin["repository"],
+        "origin_channel": origin["channel"],
+        "origin_priority": origin["priority"],
+        "origin_sources": origin["sources"],
+        "origin_sources_complete": origin["sources_complete"],
+        "trust": origin["trust"],
+        "trust_id": origin["trust_id"],
+        "governed": view["governed"],
+        "observed_at": view["observed_at"],
+        "listing_state": view["listing_state"],
+        "held": view["held"],
+        "pinned": view["pinned"],
+        "mapping_id": app["mapping_id"] if app else None,
+        "fix_claim": view["fix_claim"],
+    }
+
+
+# -- pre-dispatch probe ------------------------------------------------------
+
+
+def _probe_arch(snapshot: Dict[str, Any]) -> Optional[str]:
+    return snapshot.get("package_architecture") or snapshot.get("offered_architecture")
+
+
+def probe_argvs(
+    manager: str, name: str, snapshot: Dict[str, Any]
+) -> Optional[List[List[str]]]:
+    """Read-only argvs that ask the host about exactly this package identity.
+
+    APT answers installed revision, Candidate, every repository and priority for
+    ``name:arch`` in one command. RPM needs the installed identity and the
+    offered NEVRA with its repository id.
+    """
+    arch = _probe_arch(snapshot)
+    if not arch:
+        return None
+    if manager == origins.MANAGER_APT:
+        identity = origins.apt_policy_identity(name, arch)
+        return [["apt-cache", "policy", "--", identity]] if identity else None
+    if manager == origins.MANAGER_RPM:
+        if not origins.apt_policy_identity(name, arch):
+            return None
+        return [
+            [
+                "rpm",
+                "-q",
+                "--qf",
+                "%{name}\t%{arch}\t%{epoch}\t%{version}-%{release}\n",
+                f"{name}.{arch}",
+            ],
+            [
+                "dnf",
+                "-q",
+                "repoquery",
+                "--installed",
+                "--arch",
+                arch,
+                "--qf",
+                "%{name}\t%{arch}\t%{epoch}:%{version}-%{release}\t%{from_repo}\n",
+                name,
+            ],
+            [
+                "dnf",
+                "-q",
+                "repoquery",
+                "--upgrades",
+                "--arch",
+                arch,
+                "--qf",
+                "%{name}\t%{arch}\t%{epoch}:%{version}-%{release}\t%{repoid}\n",
+                name,
+            ],
+        ]
+    return None
+
+
+def probe_command_text(argv: Sequence[str]) -> str:
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def install_spec(
+    manager: str, name: str, version: str, snapshot: Dict[str, Any]
+) -> Optional[Tuple[str, str]]:
+    """The ``(name, version)`` spec that installs exactly the verified identity:
+    ``name:arch=version`` for APT and ``name-epoch:version-release.arch`` for
+    RPM. None when the identity is incomplete."""
+    arch = _probe_arch(snapshot)
+    if not arch:
+        return None
+    if manager == origins.MANAGER_APT:
+        return f"{name}:{arch}", version
+    if manager == origins.MANAGER_RPM:
+        epoch = snapshot.get("offered_epoch")
+        if epoch is None:
+            return None
+        return name, f"{epoch}:{version}.{arch}"
+    return None
+
+
+def _blocker(code: str, message: str) -> Dict[str, str]:
+    return {"code": code, "message": message}
+
+
+def _evaluate_apt(
+    entries: Sequence[UpdateOriginTrust],
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    stdout: str,
+) -> List[Dict[str, str]]:
+    arch = _probe_arch(snapshot)
+    policy = origins.parse_apt_policy(stdout)
+    entry = origins.apt_policy_entry(policy, name, arch)
+    if entry is None:
+        return [
+            _blocker(BLOCK_NOT_OFFERED, f"the host reports no package {name}:{arch}")
+        ]
+    blockers: List[Dict[str, str]] = []
+    reviewed_installed = snapshot.get("installed_version")
+    if not reviewed_installed or entry.installed != reviewed_installed:
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_CHANGED,
+                f"the host has {entry.installed or 'nothing'} installed, not the reviewed {reviewed_installed}",
+            )
+        )
+    if entry.candidate != version:
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED,
+                f"APT's Candidate is {entry.candidate}, not the selected {version}",
+            )
+        )
+    row = entry.versions.get(version)
+    if (row is not None and not row.complete) or (stdout and not stdout.endswith("\n")):
+        blockers.append(
+            _blocker(
+                BLOCK_INCOMPLETE_ORIGIN,
+                "the host's answer about the sources of this version could not be read in full",
+            )
+        )
+    if row is None or not row.sources:
+        blockers.append(
+            _blocker(BLOCK_NOT_OFFERED, f"no repository offers {name} {version}")
+        )
+        return blockers
+    # Priorities say which instance APT prefers today, not which one a later
+    # pin or a new source will prefer, and Praxis cannot bind the install to
+    # one instance. A version offered by more than one source or channel is
+    # therefore ambiguous whatever their priorities are.
+    instances = {(s.repo, s.channel) for s in row.sources}
+    if len(instances) > 1:
+        blockers.append(
+            _blocker(
+                BLOCK_AMBIGUOUS_ORIGIN,
+                "this exact version is offered by more than one repository or channel, "
+                "so the source it would be installed from is ambiguous",
+            )
+        )
+    for source in row.sources:
+        trust, _entry, reason = origins.evaluate_trust(
+            entries, origins.MANAGER_APT, source.repo, source.channel
+        )
+        if trust != origins.TRUST_TRUSTED:
+            blockers.append(
+                _blocker(
+                    BLOCK_UNTRUSTED,
+                    f"{name} {version} is offered by {source.repo}: {reason}",
+                )
+            )
+    primary = row.sources[0]
+    if snapshot.get("origin_repo") and primary.repo != snapshot["origin_repo"]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "APT would install the candidate from a different repository than the one selected",
+            )
+        )
+    if snapshot.get("origin_channel") and primary.channel != snapshot["origin_channel"]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "APT would install the candidate from a different channel than the one selected",
+            )
+        )
+    if (
+        snapshot.get("origin_priority") is not None
+        and row.priority != snapshot["origin_priority"]
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_PIN_CHANGED,
+                f"the priority of this version is {row.priority}, not the reviewed {snapshot['origin_priority']}",
+            )
+        )
+    return blockers
+
+
+def _rows(stdout: str, width: int) -> List[List[str]]:
+    rows = []
+    for line in (stdout or "").splitlines():
+        parts = line.rstrip("\r").split("\t")
+        if len(parts) >= width and parts[0]:
+            rows.append(parts)
+    return rows
+
+
+def _evaluate_rpm(
+    entries: Sequence[UpdateOriginTrust],
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    outputs: Sequence[str],
+) -> List[Dict[str, str]]:
+    arch = _probe_arch(snapshot)
+    epoch = snapshot.get("offered_epoch")
+    if not arch or epoch is None:
+        return [
+            _blocker(
+                BLOCK_IDENTITY,
+                "the epoch or architecture of the candidate is not recorded; scan the host again",
+            )
+        ]
+    blockers: List[Dict[str, str]] = []
+    installed_rows = [
+        r
+        for r in _rows(outputs[0] if outputs else "", 4)
+        if r[0] == name and r[1] == arch
+    ]
+    reviewed = snapshot.get("installed_version")
+    reviewed_epoch = snapshot.get("installed_epoch")
+    if len(installed_rows) != 1:
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_CHANGED,
+                f"the host does not report exactly one installed {name}.{arch}",
+            )
+        )
+    else:
+        _n, _a, raw_epoch, evr = installed_rows[0][:4]
+        # An installed package without an Epoch tag has epoch 0 in RPM semantics;
+        # anything else must be a number.
+        live_epoch = (
+            0
+            if raw_epoch == "(none)"
+            else (int(raw_epoch) if raw_epoch.isdigit() else None)
+        )
+        if evr != reviewed or live_epoch is None or live_epoch != reviewed_epoch:
+            blockers.append(
+                _blocker(
+                    BLOCK_INSTALLED_CHANGED,
+                    "the installed revision or epoch changed since the candidate was selected",
+                )
+            )
+    # DNF's own record of where the installed revision came from, bound to the
+    # exact identity it names. An answer for another identity, a missing
+    # answer and an empty one are all an unknown origin, which must still be
+    # the origin that was reviewed.
+    live_origin: Optional[str] = None
+    origin_rows = []
+    for line in (outputs[1] if len(outputs) > 1 else "").splitlines():
+        parts = line.rstrip("\r").split("\t")
+        if len(parts) >= 3 and parts[0] == name and parts[1] == arch:
+            origin_rows.append(parts)
+    if len(origin_rows) == 1:
+        row = origin_rows[0]
+        expected = f"{reviewed_epoch}:{reviewed}"
+        if row[2] == expected and len(row) > 3:
+            live_origin = origins.normalize_rpm_repo_id(row[3])
+    if len(origin_rows) > 1 or live_origin != snapshot.get("installed_origin_repo"):
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_ORIGIN_CHANGED,
+                "the recorded origin of the installed revision is not the one that was reviewed",
+            )
+        )
+    offered = []
+    for row in _rows(outputs[2] if len(outputs) > 2 else "", 4):
+        if row[0] != name or row[1] != arch:
+            continue
+        raw_epoch, _, evr = row[2].partition(":")
+        if not raw_epoch.isdigit() or evr != version or int(raw_epoch) != epoch:
+            continue
+        repo = origins.normalize_rpm_repo_id(row[3])
+        if repo is not None:
+            offered.append(repo)
+    if not offered:
+        blockers.append(
+            _blocker(
+                BLOCK_NOT_OFFERED,
+                f"the host no longer offers {name}-{epoch}:{version}.{arch} from any repository",
+            )
+        )
+        return blockers
+    repos = sorted(set(offered))
+    if len(repos) > 1:
+        blockers.append(
+            _blocker(
+                BLOCK_AMBIGUOUS_ORIGIN,
+                "several repositories offer this exact revision, so the source is ambiguous",
+            )
+        )
+    for repo in repos:
+        trust, _entry, reason = origins.evaluate_trust(
+            entries, origins.MANAGER_RPM, repo, None
+        )
+        if trust != origins.TRUST_TRUSTED:
+            blockers.append(
+                _blocker(
+                    BLOCK_UNTRUSTED,
+                    f"{name} {version} is offered by {repo}: {reason}",
+                )
+            )
+    reviewed_repo = snapshot.get("origin_repo")
+    if reviewed_repo and repos != [reviewed_repo]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "the host offers the candidate from a different repository than the one selected",
+            )
+        )
+    return blockers
+
+
+def evaluate_probe(
+    entries: Sequence[UpdateOriginTrust],
+    *,
+    manager: str,
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    outputs: Sequence[str],
+) -> List[Dict[str, str]]:
+    """Blockers found in the probe output, empty only when the host confirms the
+    reviewed installed revision, the exact candidate identity, one reviewed
+    trusted origin and an unchanged priority. Anything else fails closed."""
+    if manager == origins.MANAGER_APT:
+        return _evaluate_apt(
+            entries, name, version, snapshot, outputs[0] if outputs else ""
+        )
+    if manager == origins.MANAGER_RPM:
+        return _evaluate_rpm(entries, name, version, snapshot, outputs)
+    return [
+        _blocker(
+            BLOCK_PROBE_FAILED, "no repository check exists for this package manager"
+        )
+    ]

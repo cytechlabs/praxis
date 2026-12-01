@@ -72,6 +72,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from sqlalchemy.orm import Session
 
 from ..db.models import (
+    PatchAdvisory,
     PatchUpdateExecution,
     PatchUpdateExecutionHost,
     PatchUpdateExecutionHostPackage,
@@ -81,6 +82,7 @@ from ..db.models import (
     User,
 )
 from . import patch_scope
+from . import third_party_update_service as candidates
 from .audit_event_service import safe_emit
 from .patch_execution_service import (  # noqa: F401  (re-export friendliness)
     AUDIT_EXECUTION_PAUSED,
@@ -104,6 +106,7 @@ from .patch_update_plan_service import (
     SELECTION_REASON_INVENTORY_MISSING,
     SELECTION_STATE_SELECTED,
 )
+from .update_origin_service import list_trusts as list_origin_trusts
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,7 @@ ERROR_CODE_TRANSPORT_UNAVAILABLE = "transport_unavailable"
 ERROR_CODE_TRANSPORT_ERROR = "transport_error"
 ERROR_CODE_PACKAGE_MANAGER_FAILED = "package_manager_failed"
 ERROR_CODE_NO_SELECTED_PACKAGES = "no_selected_packages"
+ERROR_CODE_CANDIDATE_REVALIDATION = "candidate_revalidation_failed"
 
 
 # Cap stored stdout/stderr size so the result table doesn't grow
@@ -1036,6 +1040,210 @@ def _preflight_versions_for_host(
     return {pkg: ver for pkg, ver in rows}
 
 
+def _policy_path(db: Session, sp: PatchUpdatePlanSelectedPackage) -> str:
+    """The policy path recorded when the row was approved.
+
+    It is read from the row and never recomputed from today's trust, so
+    withdrawing trust cannot downgrade a repository row. A row made before
+    paths were recorded is classified from what it kept: a security-only row
+    backed by a hand-imported advisory is an operator import, anything else is
+    ordinary."""
+    details = sp.details or {}
+    recorded = details.get("policy_path")
+    if recorded in (
+        candidates.POLICY_REPOSITORY,
+        candidates.POLICY_OPERATOR_IMPORT,
+        candidates.POLICY_ORDINARY,
+    ):
+        return recorded
+    advisory_id = (details.get("advisory") or {}).get("id")
+    if details.get("scope_kind") == "security_only" and advisory_id is not None:
+        origin = (
+            db.query(PatchAdvisory.origin)
+            .filter(PatchAdvisory.id == advisory_id)
+            .scalar()
+        )
+        if origin == "manual":
+            return candidates.POLICY_OPERATOR_IMPORT
+    return candidates.POLICY_ORDINARY
+
+
+def _revalidate_candidates(
+    db: Session,
+    *,
+    system: System,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    dispatch_callable: DispatchCallable,
+) -> Tuple[List[Dict[str, Any]], Dict[int, List[Tuple[str, str]]]]:
+    """Check the selected candidates again immediately before dispatch.
+
+    Returns ``(failures, specs)``: one failure per package that no longer
+    qualifies, and for every repository row the install specs built from the
+    identity the host just confirmed, one per architecture. Empty failures mean
+    dispatch may proceed.
+
+    The row's recorded policy path decides what applies, and it is never
+    downgraded:
+
+    * ``repository`` rows always get the strict check, even if trust was
+      withdrawn since. The inventory must hold exactly the identities that were
+      approved, every architecture with the same installed and offered
+      revision: an identity that has appeared or gone is refused. Each is
+      checked against the host, read-only, for its installed revision and
+      recorded origin, the exact candidate, every offering repository and any
+      pin. No approval is created here; a row without recorded identities is
+      refused.
+    * ``operator_import`` rows keep the established rule only while nothing
+      governs the package now. A row approved under repository trust is a
+      ``repository`` row and never gets this exception.
+    * ``ordinary`` rows are untouched unless a trusted repository or mapping
+      names the package now, in which case the strict check applies against what
+      was approved.
+    """
+    failures: List[Dict[str, Any]] = []
+    specs: Dict[int, List[Tuple[str, str]]] = {}
+    entries = None
+    for sp in selected_packages:
+        version = sp.available_version_snapshot
+        path = _policy_path(db, sp)
+        governed_now, views = candidates.current_governance(
+            db, system.id, sp.package_name
+        )
+        if path != candidates.POLICY_REPOSITORY and not governed_now:
+            continue
+        blockers: List[Dict[str, str]] = []
+        approved = (sp.details or {}).get("candidates") or []
+        approved_by_arch = {a.get("package_architecture"): a for a in approved}
+        current_by_arch = {v["architecture"]: v for v in views}
+        if not approved or not version:
+            blockers.append(
+                {
+                    "code": candidates.BLOCK_NOT_APPROVED,
+                    "message": "no approved candidate identity is recorded for this package",
+                }
+            )
+        else:
+            for arch in sorted(set(current_by_arch) - set(approved_by_arch), key=str):
+                blockers.append(
+                    {
+                        "code": candidates.BLOCK_IDENTITY_ADDED,
+                        "message": f"the inventory now offers an update for {arch or 'an unnamed architecture'} that was not approved",
+                    }
+                )
+            for arch in sorted(set(approved_by_arch) - set(current_by_arch), key=str):
+                blockers.append(
+                    {
+                        "code": candidates.BLOCK_IDENTITY_MISSING,
+                        "message": f"the approved update for {arch or 'an unnamed architecture'} is no longer offered",
+                    }
+                )
+            if not blockers and not current_by_arch:
+                blockers.append(
+                    {
+                        "code": candidates.BLOCK_NOT_OFFERED,
+                        "message": "the inventory offers no candidate for this package",
+                    }
+                )
+        for arch, snapshot in approved_by_arch.items():
+            view = current_by_arch.get(arch)
+            if view is None or not version or blockers:
+                continue
+            if snapshot.get("offered_version") != version:
+                blockers.append(
+                    {
+                        "code": candidates.BLOCK_CHANGED,
+                        "message": "the approved revision is not the one selected for this row",
+                    }
+                )
+                continue
+            verdict = candidates.validate_candidate(
+                db,
+                system_id=system.id,
+                name=sp.package_name,
+                version=version,
+                epoch=snapshot.get("offered_epoch"),
+                architecture=arch,
+                snapshot=snapshot,
+            )
+            found = list(verdict["blockers"])
+            if not found:
+                if entries is None:
+                    entries = list_origin_trusts(db)
+                found.extend(
+                    _probe_candidate(
+                        system, sp, snapshot, version, entries, dispatch_callable
+                    )
+                )
+                spec = candidates.install_spec(
+                    snapshot.get("package_manager") or "",
+                    sp.package_name,
+                    version,
+                    snapshot,
+                )
+                if spec is None and not found:
+                    found.append(
+                        {
+                            "code": candidates.BLOCK_IDENTITY,
+                            "message": "the candidate's identity is incomplete",
+                        }
+                    )
+                elif spec is not None:
+                    specs.setdefault(sp.id, []).append(spec)
+            blockers.extend(b for b in found if b not in blockers)
+        if blockers:
+            failures.append(
+                {
+                    "package": sp.package_name,
+                    "version": version,
+                    "blockers": blockers,
+                }
+            )
+    return failures, specs
+
+
+def _probe_candidate(
+    system: System,
+    sp: PatchUpdatePlanSelectedPackage,
+    snapshot: Dict[str, Any],
+    version: str,
+    entries: List[Any],
+    dispatch_callable: DispatchCallable,
+) -> List[Dict[str, str]]:
+    manager = snapshot.get("package_manager")
+    argvs = (
+        candidates.probe_argvs(manager, sp.package_name, snapshot) if manager else None
+    )
+    if argvs is None:
+        return [
+            {
+                "code": candidates.BLOCK_PROBE_FAILED,
+                "message": "no repository check exists for this package identity",
+            }
+        ]
+    outputs: List[str] = []
+    for argv in argvs:
+        try:
+            result = dispatch_callable(system, argv)
+        except Exception:  # pylint: disable=broad-except
+            result = DispatchResult(exit_code=-1, error=ERROR_CODE_TRANSPORT_ERROR)
+        if result.error or result.exit_code != 0:
+            return [
+                {
+                    "code": candidates.BLOCK_PROBE_FAILED,
+                    "message": "the host could not confirm the candidate and its repositories",
+                }
+            ]
+        outputs.append(result.stdout or "")
+    return candidates.evaluate_probe(
+        entries,
+        manager=manager,
+        name=sp.package_name,
+        version=version,
+        snapshot=snapshot,
+        outputs=outputs,
+    )
+
+
 # PRA-180 PATCH-01: outcome sentinel returned by ``_process_host`` when it lost
 # the atomic claim race for a host (another concurrent dispatcher already flipped
 # it to ``running``). The dispatch loop skips these without counting or
@@ -1178,11 +1386,6 @@ def _process_host(
             "error_code": ERROR_CODE_UNSUPPORTED_FAMILY,
         }
 
-    package_specs: List[Tuple[str, Optional[str]]] = [
-        (sp.package_name, sp.available_version_snapshot) for sp in selected_packages
-    ]
-    cmd = build_command_for_family(package_family, package_specs)
-
     # Resolve the System ORM row for the dispatch call. Slice 1
     # tolerates `system_id_snapshot is None` (host was deleted) but
     # those rows land as `skipped` at materialization time, not
@@ -1228,6 +1431,58 @@ def _process_host(
             "outcome": "failed",
             "error_code": ERROR_CODE_TRANSPORT_UNAVAILABLE,
         }
+
+    failures, verified_specs = _revalidate_candidates(
+        db,
+        system=system,
+        selected_packages=selected_packages,
+        dispatch_callable=dispatch_callable,
+    )
+    if failures:
+        execution_host.state = EXECUTION_HOST_STATE_FAILED
+        execution_host.completed_at = datetime.utcnow()
+        execution_host.error_details = {
+            "code": ERROR_CODE_CANDIDATE_REVALIDATION,
+            "message": "a selected candidate no longer qualifies; nothing was installed",
+            "failures": failures,
+        }
+        _record_per_package_outcomes(
+            db,
+            execution_host=execution_host,
+            selected_packages=selected_packages,
+            package_family=package_family,
+            outcome=PACKAGE_OUTCOME_FAILED,
+            error_code=ERROR_CODE_CANDIDATE_REVALIDATION,
+            preflight_versions=_preflight_versions_for_host(db, plan_host_id),
+        )
+        db.flush()
+        _emit_host_audit(
+            action=AUDIT_EXECUTION_HOST_FAILED,
+            execution=execution,
+            execution_host=execution_host,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+            extra={
+                "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
+                "failures": failures,
+            },
+        )
+        return {
+            "execution_host_id": execution_host.id,
+            "system_id": execution_host.system_id_snapshot,
+            "outcome": "failed",
+            "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
+        }
+
+    package_specs: List[Tuple[str, Optional[str]]] = []
+    for sp in selected_packages:
+        package_specs.extend(
+            verified_specs.get(
+                sp.id, [(sp.package_name, sp.available_version_snapshot)]
+            )
+        )
+    cmd = build_command_for_family(package_family, package_specs)
 
     # Hand off to the adapter. Catch broad exceptions defensively so
     # one host's transport blowup cannot crash the rest of the batch.

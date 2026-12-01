@@ -111,6 +111,7 @@ from app.api.routes import (
     system_status_router,
     systems_router,
     tags_router,
+    third_party_updates_router,
     totp_router,
     users_router,
     vault_router,
@@ -493,6 +494,11 @@ def create_app() -> FastAPI:
     )
     app_instance.include_router(audit_router, prefix="/audit", tags=["audit"])
     app_instance.include_router(packages_router, prefix="/packages", tags=["packages"])
+    app_instance.include_router(
+        third_party_updates_router,
+        prefix="/third-party-updates",
+        tags=["third-party-updates"],
+    )
     app_instance.include_router(jobs_router, prefix="/jobs", tags=["jobs"])
     app_instance.include_router(
         notifications_router, prefix="/notifications", tags=["notifications"]

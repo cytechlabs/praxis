@@ -78,6 +78,7 @@ export const WORKSPACES: Workspace[] = [
     pages: [
       { id: 'package-inventory', label: 'Package Inventory', path: '/package-management/inventory', icon: <Box size={sz} /> },
       { id: 'available-updates', label: 'Available Updates', path: '/package-management/available-updates', icon: <Download size={sz} /> },
+      { id: 'third-party-updates', label: 'Repository Updates', path: '/package-management/third-party-updates', icon: <Package size={sz} />, keywords: 'third party vendor repository trust application' },
       { id: 'security-updates', label: 'Security Updates', path: '/package-management/security-updates', icon: <Shield size={sz} />, keywords: 'critical cve patch' },
       { id: 'update-history', label: 'Update History', path: '/package-management/update-history', icon: <History size={sz} /> },
       { id: 'repository-status', label: 'Repository Status', path: '/package-management/repository-status', icon: <Package size={sz} /> },

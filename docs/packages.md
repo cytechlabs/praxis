@@ -82,6 +82,10 @@ Those two fields are **absent** when nothing was changed: every package held, no
 
 Every package update Praxis runs (manual or scheduled) records a `package_history` row with `from_version`, `to_version`, `status`, `error_message`, and the triggering user or job. `Update > Update History` is a paginated audit trail across the fleet. Use it to answer "when did this system last patch `kernel-*`?" or to verify rollout after a scheduled job.
 
+## Third-party repository updates
+
+`Update > Repository Updates` shows the updates that trusted third-party repositories offer, where each comes from, and whether it can be selected for a patch plan. See [third-party repository updates](third-party-updates.md).
+
 ## Repository status
 
 `Update > Repository Status` lists the configured repositories on each system (sources.list, dnf `.repo` files) along with their reachability. Useful for catching a stale mirror or a typo in a repo URL before a scheduled job hits the failure.

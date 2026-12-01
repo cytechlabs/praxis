@@ -34,6 +34,7 @@ const pathLabels: Record<string, string> = {
   'inventory': 'Inventory',
   'available-updates': 'Available Updates',
   'security-updates': 'Security Updates',
+  'third-party-updates': 'Repository Updates',
   'update-history': 'Update History',
   'repository-status': 'Repository Status',
   'fleet-search': 'Fleet Search',

@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "id": "grafana",
+  "product": "Grafana",
+  "vendor": "Grafana Labs",
+  "editions": [
+    {
+      "id": "enterprise",
+      "name": "Grafana Enterprise",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "grafana-enterprise"
+        },
+        {
+          "manager": "rpm",
+          "name": "grafana-enterprise"
+        }
+      ]
+    },
+    {
+      "id": "oss",
+      "name": "Grafana OSS",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "grafana"
+        },
+        {
+          "manager": "rpm",
+          "name": "grafana"
+        }
+      ]
+    }
+  ],
+  "installation_types": {
+    "supported": [
+      "package"
+    ],
+    "unsupported": [
+      "container",
+      "binary_archive",
+      "helm"
+    ]
+  },
+  "trusted_origins": [
+    {
+      "manager": "apt",
+      "origin": "https://apt.grafana.com",
+      "note": "Vendor APT repository, suite stable, component main"
+    },
+    {
+      "manager": "rpm",
+      "origin": "grafana",
+      "note": "Repository id used by the vendor's documented repository file for https://rpm.grafana.com"
+    }
+  ],
+  "version": {
+    "scheme": "dotted-numeric",
+    "upstream_pattern": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)",
+    "supported_range": {
+      "min": "10.0.0",
+      "max_exclusive": "14.0.0"
+    }
+  },
+  "fix_sources": [
+    {
+      "kind": "shared_intake",
+      "name": "Vendor CVE records imported through Patch Advisories",
+      "description": "A candidate from a trusted vendor repository is shown as an update with no claimed CVE fix. A fix claim is made only from a vendor-authored record in the shared advisory intake; the intake accepts Debian, Ubuntu and Red Hat sources only, so none applies to this product yet."
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "Grafana security advisories",
+      "url": "https://grafana.com/security/security-advisories/",
+      "publisher": "Grafana Labs",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Published when a vulnerability is fixed, with no fixed schedule.",
+      "ingested": false
+    }
+  ],
+  "upgrade_constraints": {
+    "downgrade": "forbidden",
+    "major_upgrade": "guided_only",
+    "required_stops": [],
+    "reference": "https://grafana.com/docs/grafana/latest/upgrade-guide/",
+    "cross_series": "allow"
+  },
+  "running_version_evidence": [
+    {
+      "id": "package_inventory",
+      "kind": "package_inventory",
+      "collected": true,
+      "description": "Installed package version from the host inventory"
+    },
+    {
+      "id": "server_version",
+      "kind": "host_command",
+      "collected": false,
+      "description": "The grafana server binary reports its version. Declared for operators; the core does not run it."
+    }
+  ],
+  "capabilities": {
+    "detection": {
+      "status": "supported"
+    },
+    "guided_upgrade": {
+      "status": "partial",
+      "reason": "Major version upgrades are never qualified for an automated update and are left to the operator."
+    },
+    "package_update": {
+      "status": "supported"
+    },
+    "verification": {
+      "status": "partial",
+      "reason": "Verification compares the installed package version after the update. The running version is not read."
+    }
+  }
+}
