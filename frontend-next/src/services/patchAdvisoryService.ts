@@ -8,7 +8,7 @@
  *
  * All routes go through the `/api/backend/...` proxy prefix.
  */
-import { apiFetch } from '../utils/api';
+import { apiFetch, formatApiError } from '../utils/api';
 
 // ---------------------------------------------------------------------------
 // Locked vocabularies (mirror backend constants)
@@ -40,6 +40,16 @@ export type ApplicabilityState =
   | 'fixed'
   | 'not_applicable'
   | 'unknown';
+
+export type AdvisoryOrigin = 'manual' | 'feed';
+
+export type AdvisoryStatusFilter = 'active' | 'withdrawn' | 'all';
+
+export type FixedPackageKind = 'binary' | 'source';
+
+export type VendorState = 'fixed' | 'affected' | 'not_affected';
+
+export type BackportKind = 'vendor_backport' | 'upstream';
 
 export const ADVISORY_SOURCE_KIND_VALUES: AdvisorySourceKind[] = [
   'ubuntu_usn',
@@ -90,6 +100,12 @@ export interface PatchAdvisory {
   external_refs: string[] | null;
   raw: Record<string, unknown> | null;
   digest: string;
+  origin: AdvisoryOrigin;
+  source_revision: string | null;
+  withdrawn_at: string | null;
+  /** When the publisher statement was last committed; not the feed's freshness. */
+  vendor_observed_at?: string | null;
+  withdrawn_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -101,6 +117,14 @@ export interface PatchAdvisoryFixedPackage {
   distro_release: string;
   package_name: string;
   fixed_version: string | null;
+  package_kind: FixedPackageKind;
+  /** Empty string means the target applies to every architecture. */
+  arch: string;
+  /** RPM module stream (name:stream); empty for a non-modular package. */
+  module: string;
+  vendor_state: VendorState;
+  backport: BackportKind | null;
+  evidence: Record<string, unknown> | null;
   created_at: string;
   updated_at: string;
 }
@@ -115,12 +139,96 @@ export interface HostAdvisoryRow {
   advisory_id: number;
   fixed_package_id: number | null;
   package_name: string;
+  /** Architecture of the installed package this row is about, when recorded. */
+  package_arch?: string | null;
   installed_version: string | null;
   required_version: string | null;
   state: ApplicabilityState;
   reason: string | null;
   evaluated_at: string;
+  advisory_revision?: string | null;
+  /** Null on rows evaluated before evidence was recorded. */
+  evidence?: HostAdvisoryEvidence | null;
   advisory: PatchAdvisory;
+}
+
+export type RepositoryEvidenceState = 'candidate' | 'none' | 'unknown';
+
+export type AdvisoryEligibility =
+  | 'eligible'
+  | 'awaiting_vendor_fix'
+  | 'repository_behind'
+  | 'repository_unknown'
+  | 'not_needed'
+  | 'not_applicable'
+  | 'pending_reassessment'
+  | 'unknown';
+
+export interface HostAdvisoryEvidence {
+  host: {
+    distro_id: string | null;
+    release: string | null;
+    facts_collected_at: string | null;
+  };
+  vendor: {
+    source_kind: AdvisorySourceKind;
+    source_advisory_id: string;
+    source_revision: string | null;
+    /** When the vendor statement was last observed; not the revision. */
+    observed_at?: string | null;
+    /**
+     * True when the publisher has since corrected the advisory: revision, fix
+     * and observation time here are those of the statement the finding was
+     * evaluated against, not the one now published.
+     */
+    superseded?: boolean;
+    origin: AdvisoryOrigin;
+    distro_id: string;
+    release: string;
+    release_exact: boolean;
+    state: VendorState;
+    package_kind: FixedPackageKind;
+    package_name: string;
+    arch: string | null;
+    module?: string | null;
+    fixed_version: string | null;
+    backport: BackportKind | null;
+    publisher: string | null;
+    urgency: string | null;
+  } | null;
+  repository: {
+    state: RepositoryEvidenceState;
+    reason: string | null;
+    observed_at: string | null;
+    candidate_version: string | null;
+    /** The candidate's own epoch; null when the listing did not report one. */
+    candidate_epoch?: number | null;
+    candidate_arch?: string | null;
+    update_type: string | null;
+    source?: string | null;
+  };
+  installed: {
+    name: string;
+    version: string;
+    epoch: number | null;
+    architecture: string | null;
+    source_name: string | null;
+    source_version: string | null;
+    compared_revision: string | null;
+    distro_id: string | null;
+    release: string | null;
+    observed_at: string | null;
+  } | null;
+  eligibility: AdvisoryEligibility;
+  /** Present while the finding waits for its host to be reassessed. */
+  pending?: {
+    reason: string;
+    /** The statement now published, with its own revision and time. */
+    current: {
+      source_revision: string | null;
+      observed_at: string | null;
+    };
+  };
 }
 
 export interface HostAdvisoryCounts {
@@ -227,15 +335,10 @@ async function _expect(res: Response, label: string): Promise<void> {
   } catch {
     detail = await _bodyDetail(res);
   }
+  const fallback = `${label} (${res.status})`;
   const msg =
-    typeof detail === 'string'
-      ? detail
-      : (detail as { detail?: string } | null)?.detail ?? `${label} (${res.status})`;
-  throw new PatchAdvisoryApiError(
-    res.status,
-    typeof msg === 'string' ? msg : `${label} (${res.status})`,
-    detail,
-  );
+    typeof detail === 'string' && detail ? detail : formatApiError(detail, fallback);
+  throw new PatchAdvisoryApiError(res.status, msg || fallback, detail);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +350,8 @@ export interface ListAdvisoriesOpts {
   advisory_class?: AdvisoryClass;
   severity?: AdvisorySeverity;
   distro_family?: AdvisoryDistroFamily;
+  /** Defaults to active on the server. */
+  status?: AdvisoryStatusFilter;
   offset?: number;
   limit?: number;
 }
@@ -259,6 +364,7 @@ export async function listPatchAdvisories(
   if (opts.advisory_class) params.set('advisory_class', opts.advisory_class);
   if (opts.severity) params.set('severity', opts.severity);
   if (opts.distro_family) params.set('distro_family', opts.distro_family);
+  if (opts.status) params.set('status', opts.status);
   if (opts.offset !== undefined) params.set('offset', String(opts.offset));
   if (opts.limit !== undefined) params.set('limit', String(opts.limit));
   const qs = params.toString();
@@ -362,6 +468,197 @@ export async function importAdvisories(
 }
 
 // ---------------------------------------------------------------------------
+// Feed sources, runs, and fleet assessment
+// ---------------------------------------------------------------------------
+
+export type FeedFreshnessState = 'disabled' | 'never' | 'fresh' | 'stale';
+
+export type FeedRunStatus =
+  | 'success'
+  | 'unchanged'
+  | 'failed'
+  | 'interrupted'
+  | 'skipped_offline';
+
+export type FeedRunTrigger = 'scheduled' | 'manual';
+
+export interface FeedScope {
+  releases: string[];
+  options: Record<string, unknown>;
+}
+
+export interface FeedFreshness {
+  state: FeedFreshnessState;
+  stale_after_hours: number;
+  deadline_at: string | null;
+  overdue: boolean;
+  stale_since: string | null;
+  recovered_at: string | null;
+  changed_at: string | null;
+}
+
+export interface FeedSchedule {
+  expected_every_hours: number;
+  next_expected_at: string | null;
+  last_attempt_at: string | null;
+}
+
+export interface FeedSource {
+  source_kind: AdvisorySourceKind;
+  label: string;
+  publisher: string;
+  format: string;
+  enabled: boolean;
+  interval_hours: number;
+  scope: FeedScope;
+  offline: boolean;
+  freshness: FeedFreshness;
+  schedule: FeedSchedule;
+  last_success_at: string | null;
+  last_source_timestamp: string | null;
+  last_revision: string | null;
+  last_status: FeedRunStatus | null;
+  last_error: string | null;
+  counts: { advisories: number; withdrawn: number };
+  coverage: Record<string, unknown> | null;
+  backlog: number;
+  running_run_id: number | null;
+  last_run_id: number | null;
+}
+
+export interface FeedListResponse {
+  offline: boolean;
+  sources: FeedSource[];
+}
+
+export interface FeedUpdateBody {
+  enabled?: boolean;
+  /** 1 to 168 hours. */
+  interval_hours?: number;
+  scope?: { releases?: string[]; options?: Record<string, unknown> };
+}
+
+export interface FeedSyncResponse {
+  accepted: boolean;
+  already_running: boolean;
+  source_kind: string;
+  run_id: number | null;
+}
+
+export interface FeedRun {
+  id: number;
+  source_id: number;
+  source_kind: AdvisorySourceKind;
+  trigger: FeedRunTrigger;
+  status: FeedRunStatus | 'running';
+  started_at: string;
+  finished_at: string | null;
+  source_timestamp: string | null;
+  revision: string | null;
+  imported_count: number;
+  refreshed_count: number;
+  unchanged_count: number;
+  withdrawn_count: number;
+  error_count: number;
+  bytes_fetched: number;
+  error: string | null;
+  details: Record<string, unknown> | null;
+}
+
+export interface AssessmentFeedLine {
+  source_kind: AdvisorySourceKind;
+  label: string;
+  enabled: boolean;
+  freshness_state: FeedFreshnessState;
+  last_success_at: string | null;
+  next_expected_at: string | null;
+  offline: boolean;
+}
+
+export interface AssessmentSummary {
+  hosts_total: number;
+  hosts_assessed: number;
+  hosts_affected: number;
+  hosts_unknown: number;
+  findings: Record<ApplicabilityState, number>;
+  awaiting_vendor_fix: number;
+  coverage_ratio: number | null;
+  last_assessment_at: string | null;
+  feeds: AssessmentFeedLine[];
+}
+
+export const FEED_INTERVAL_MIN_HOURS = 1;
+export const FEED_INTERVAL_MAX_HOURS = 168;
+
+export async function listAdvisoryFeeds(): Promise<FeedListResponse> {
+  const res = await apiFetch('/api/backend/patch/advisories/feeds');
+  await _expect(res, 'list advisory feeds failed');
+  return res.json();
+}
+
+export async function getAdvisoryFeed(
+  sourceKind: AdvisorySourceKind,
+): Promise<FeedSource> {
+  const res = await apiFetch(
+    `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}`,
+  );
+  await _expect(res, `get advisory feed ${sourceKind} failed`);
+  return res.json();
+}
+
+/** Admin only: the server answers 403 for other roles and 422 with a reason for invalid config. */
+export async function updateAdvisoryFeed(
+  sourceKind: AdvisorySourceKind,
+  body: FeedUpdateBody,
+): Promise<FeedSource> {
+  const res = await apiFetch(
+    `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  await _expect(res, `update advisory feed ${sourceKind} failed`);
+  return res.json();
+}
+
+/**
+ * Request a background refresh. Admin or maintainer. The server answers 409
+ * when the feed is disabled or offline mode is on.
+ */
+export async function syncAdvisoryFeed(
+  sourceKind: AdvisorySourceKind,
+): Promise<FeedSyncResponse> {
+  const res = await apiFetch(
+    `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}/sync`,
+    { method: 'POST' },
+  );
+  await _expect(res, `sync advisory feed ${sourceKind} failed`);
+  return res.json();
+}
+
+export async function listAdvisoryFeedRuns(
+  opts: { source_kind?: AdvisorySourceKind; limit?: number } = {},
+): Promise<FeedRun[]> {
+  const params = new URLSearchParams();
+  if (opts.source_kind) params.set('source_kind', opts.source_kind);
+  if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  const res = await apiFetch(
+    `/api/backend/patch/advisories/feeds/runs${qs ? `?${qs}` : ''}`,
+  );
+  await _expect(res, 'list advisory feed runs failed');
+  return res.json();
+}
+
+export async function getAssessmentSummary(): Promise<AssessmentSummary> {
+  const res = await apiFetch('/api/backend/patch/advisories/assessment');
+  await _expect(res, 'fetch advisory assessment failed');
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
 // Display helpers
 // ---------------------------------------------------------------------------
 
@@ -417,3 +714,152 @@ export const APPLICABILITY_STATE_ACCENT: Record<ApplicabilityState, string> = {
   not_applicable: 'bg-gray-500',
   unknown: 'bg-yellow-500',
 };
+
+export const ORIGIN_LABELS: Record<AdvisoryOrigin, string> = {
+  feed: 'Feed',
+  manual: 'Imported',
+};
+
+export const STATUS_FILTER_LABELS: Record<AdvisoryStatusFilter, string> = {
+  active: 'Active',
+  withdrawn: 'Withdrawn',
+  all: 'All',
+};
+
+export const FEED_FRESHNESS_LABELS: Record<FeedFreshnessState, string> = {
+  fresh: 'Fresh',
+  stale: 'Stale',
+  never: 'Never refreshed',
+  disabled: 'Disabled',
+};
+
+export const FEED_FRESHNESS_ACCENT: Record<FeedFreshnessState, string> = {
+  fresh: 'bg-success',
+  stale: 'bg-warning',
+  never: 'bg-content-subtle',
+  disabled: 'bg-content-subtle',
+};
+
+export const FEED_RUN_STATUS_LABELS: Record<FeedRunStatus | 'running', string> = {
+  running: 'Running',
+  success: 'Success',
+  unchanged: 'Unchanged',
+  failed: 'Failed',
+  interrupted: 'Interrupted',
+  skipped_offline: 'Skipped (offline)',
+};
+
+export const FEED_RUN_STATUS_ACCENT: Record<FeedRunStatus | 'running', string> = {
+  running: 'bg-info',
+  success: 'bg-success',
+  unchanged: 'bg-content-subtle',
+  failed: 'bg-danger',
+  interrupted: 'bg-warning',
+  skipped_offline: 'bg-content-subtle',
+};
+
+export const ELIGIBILITY_LABELS: Record<AdvisoryEligibility, string> = {
+  eligible: 'Fix available to install',
+  awaiting_vendor_fix: 'Awaiting vendor fix',
+  repository_behind: 'Repository behind vendor fix',
+  repository_unknown: 'Repository candidate unknown',
+  not_needed: 'Already fixed',
+  not_applicable: 'Not applicable',
+  pending_reassessment: 'Pending reassessment',
+  unknown: 'Insufficient evidence',
+};
+
+export const ELIGIBILITY_ACCENT: Record<AdvisoryEligibility, string> = {
+  eligible: 'bg-warning',
+  awaiting_vendor_fix: 'bg-danger',
+  repository_behind: 'bg-warning',
+  repository_unknown: 'bg-warning',
+  not_needed: 'bg-success',
+  not_applicable: 'bg-content-subtle',
+  pending_reassessment: 'bg-warning',
+  unknown: 'bg-content-subtle',
+};
+
+export const VENDOR_STATE_LABELS: Record<VendorState, string> = {
+  fixed: 'Fixed',
+  affected: 'Affected, no fix published',
+  not_affected: 'Not affected',
+};
+
+export const VENDOR_STATE_ACCENT: Record<VendorState, string> = {
+  fixed: 'bg-success',
+  affected: 'bg-danger',
+  not_affected: 'bg-content-subtle',
+};
+
+export const BACKPORT_LABELS: Record<BackportKind, string> = {
+  vendor_backport: 'Vendor backport',
+  upstream: 'Upstream version',
+};
+
+export const FIXED_PACKAGE_KIND_LABELS: Record<FixedPackageKind, string> = {
+  binary: 'Binary package',
+  source: 'Source package',
+};
+
+export const REPOSITORY_STATE_LABELS: Record<RepositoryEvidenceState, string> = {
+  candidate: 'Candidate available',
+  none: 'No newer candidate',
+  unknown: 'Repository candidate unknown',
+};
+
+/** Badge tone names; they match the shared Badge variants. */
+export type AdvisoryTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
+
+export const FEED_FRESHNESS_TONE: Record<FeedFreshnessState, AdvisoryTone> = {
+  fresh: 'success',
+  stale: 'warning',
+  never: 'neutral',
+  disabled: 'neutral',
+};
+
+export const FEED_RUN_STATUS_TONE: Record<FeedRunStatus | 'running', AdvisoryTone> = {
+  running: 'info',
+  success: 'success',
+  unchanged: 'neutral',
+  failed: 'danger',
+  interrupted: 'warning',
+  skipped_offline: 'neutral',
+};
+
+export const ELIGIBILITY_TONE: Record<AdvisoryEligibility, AdvisoryTone> = {
+  eligible: 'warning',
+  awaiting_vendor_fix: 'danger',
+  repository_behind: 'warning',
+  repository_unknown: 'warning',
+  not_needed: 'success',
+  not_applicable: 'neutral',
+  pending_reassessment: 'warning',
+  unknown: 'neutral',
+};
+
+export const VENDOR_STATE_TONE: Record<VendorState, AdvisoryTone> = {
+  fixed: 'success',
+  affected: 'danger',
+  not_affected: 'neutral',
+};
+
+/**
+ * Operator-facing label and tone for a host applicability row.
+ *
+ * An applicable row with no required version means the vendor confirms the
+ * release is affected and has not published a fix yet. That reads differently
+ * from unknown (the evidence is insufficient) and from fixed.
+ */
+export function describeRowState(
+  state: ApplicabilityState,
+  requiredVersion: string | null,
+): { label: string; tone: AdvisoryTone } {
+  if (state === 'applicable' && requiredVersion === null) {
+    return { label: 'Affected, awaiting vendor fix', tone: 'danger' };
+  }
+  if (state === 'applicable') return { label: 'Applicable', tone: 'danger' };
+  if (state === 'fixed') return { label: 'Fixed', tone: 'success' };
+  if (state === 'unknown') return { label: 'Unknown', tone: 'warning' };
+  return { label: 'Not applicable', tone: 'neutral' };
+}

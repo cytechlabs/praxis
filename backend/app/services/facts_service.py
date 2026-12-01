@@ -693,6 +693,11 @@ def ingest(
     else:
         row = existing
 
+    previous_identity = (
+        (existing.distro_id_facts, existing.distro_release)
+        if existing is not None
+        else None
+    )
     row.schema_version = schema_version
     row.collected_at = collected_at
     row.source_transport = source_transport
@@ -737,6 +742,13 @@ def ingest(
     db.flush()
     db.commit()
     db.refresh(row)
+
+    if previous_identity != (row.distro_id_facts, row.distro_release):
+        # A new or changed distribution/release changes which vendor statements
+        # apply to the host. Best effort; the stored facts already committed.
+        from .patch_advisory_service import recompute_host_after_inventory_change
+
+        recompute_host_after_inventory_change(db, system_id)
 
     _emit(
         db,

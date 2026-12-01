@@ -369,6 +369,28 @@ class SchedulerService:
                 replace_existing=True,
             )
 
+            # Publisher advisory feeds: refresh each enabled feed when its
+            # interval has elapsed. Each source also takes its own advisory
+            # lock, so overlapping ticks never run a feed twice.
+            self.scheduler.add_job(
+                self._run_advisory_feed_due,
+                trigger=IntervalTrigger(minutes=5),
+                id="advisory_feed_due",
+                name="Advisory feed refresh sweep",
+                replace_existing=True,
+            )
+
+            # Freshness watchdog. Evaluates every feed's last successful
+            # refresh against its deadline, so a feed that stopped refreshing
+            # is flagged stale even when no refresh run records are produced.
+            self.scheduler.add_job(
+                self._run_advisory_feed_watchdog,
+                trigger=IntervalTrigger(minutes=10),
+                id="advisory_feed_watchdog",
+                name="Advisory feed freshness watchdog",
+                replace_existing=True,
+            )
+
             # PRA-157 slice #1: write the layout descriptor at the
             # mirror data root on first scheduler init. PRA-160's
             # airgap importer keys off this file. Idempotent — first
@@ -782,6 +804,47 @@ class SchedulerService:
                 )
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Report schedule sweep failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("advisory_feed_due")
+    def _run_advisory_feed_due(self):
+        """Refresh every enabled advisory feed whose next refresh is due.
+
+        Offline mode records a skipped attempt per source instead of making a
+        request. Each refresh failure is recorded on its run; one source's
+        failure never stops the others.
+        """
+        from .advisory_feeds import sync as feed_sync
+
+        db = SessionLocal()
+        try:
+            for kind in feed_sync.due_sources(db):
+                try:
+                    feed_sync.run_sync(db, kind, trigger="scheduled")
+                except Exception as e:  # pylint: disable=broad-except
+                    db.rollback()
+                    logger.error("Advisory feed %s refresh failed: %s", kind, e)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Advisory feed sweep failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("advisory_feed_watchdog")
+    def _run_advisory_feed_watchdog(self):
+        """Record stale/recovered transitions for every advisory feed and resume
+        queued host recomputation."""
+        from .advisory_feeds import sync as feed_sync
+        from .patch_advisory_service import drain_recompute_queue
+
+        db = SessionLocal()
+        try:
+            feed_sync.check_all_freshness(db)
+            # Resume host recomputation an earlier crash or interruption left
+            # queued, independently of any refresh run.
+            drain_recompute_queue(db, limit=500)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Advisory feed watchdog failed: %s", e)
         finally:
             db.close()
 

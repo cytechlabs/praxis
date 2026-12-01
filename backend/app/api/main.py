@@ -89,6 +89,7 @@ from app.api.routes import (
     package_reports_router,
     packages_router,
     patch_advisories_router,
+    patch_advisory_feeds_router,
     patch_executions_router,
     patch_policies_router,
     patch_rings_router,
@@ -583,6 +584,13 @@ def create_app() -> FastAPI:
         system_patch_ring_router,
         prefix="/systems",
         tags=["system-patch-ring"],
+    )
+    # Publisher advisory feed configuration and refresh. Included before the
+    # advisory router so "/feeds" is never parsed as an advisory id.
+    app_instance.include_router(
+        patch_advisory_feeds_router,
+        prefix="/patch/advisories/feeds",
+        tags=["patch-advisory-feeds"],
     )
     # PRA-163 slice 4: advisory list / detail / fleet-counts.
     app_instance.include_router(

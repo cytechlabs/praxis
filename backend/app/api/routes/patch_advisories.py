@@ -26,12 +26,13 @@ from __future__ import annotations
 import logging
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.schemas.patch_advisories import (
     AdvisoryImportRequest,
     AdvisoryImportResponse,
+    AssessmentSummaryRead,
     FleetAdvisoryCountsRead,
     PatchAdvisoryDetailRead,
     PatchAdvisoryImportRunRead,
@@ -53,11 +54,34 @@ from app.services.patch_advisory_service import (
     normalize_ubuntu_usn,
 )
 
+
+def _normalize_redhat(raw):
+    """Red Hat payloads are either the updateinfo-style dict or a CSAF 2.0
+    document downloaded from the publisher, so an offline install can import a
+    real advisory file."""
+    if isinstance(raw, dict) and "document" in raw and "product_tree" in raw:
+        from app.services.advisory_feeds import redhat_csaf
+        from app.services.advisory_feeds.common import FeedParseError
+
+        try:
+            payload = redhat_csaf.normalize_csaf(raw, redhat_csaf.default_scope())
+        except FeedParseError as exc:
+            raise PatchAdvisoryError(str(exc)) from exc
+        if payload is None:
+            raise PatchAdvisoryError(
+                "CSAF advisory has no standard RHEL package target for the "
+                "supported releases"
+            )
+        payload.origin = "manual"
+        return payload
+    return normalize_redhat_updateinfo(raw)
+
+
 # PRA-239: raw native payload -> canonical normalizer per source kind.
 _NORMALIZERS = {
     "ubuntu_usn": normalize_ubuntu_usn,
     "debian_security": normalize_debian_security,
-    "redhat_updateinfo": normalize_redhat_updateinfo,
+    "redhat_updateinfo": _normalize_redhat,
 }
 
 logger = logging.getLogger(__name__)
@@ -81,6 +105,11 @@ def _advisory_to_read(advisory: PatchAdvisory) -> dict:
         "external_refs": list(advisory.external_refs or []) or None,
         "raw": advisory.raw,
         "digest": advisory.digest,
+        "origin": advisory.origin,
+        "source_revision": advisory.source_revision,
+        "withdrawn_at": advisory.withdrawn_at,
+        "vendor_observed_at": advisory.vendor_observed_at,
+        "withdrawn_reason": advisory.withdrawn_reason,
         "created_at": advisory.created_at,
         "updated_at": advisory.updated_at,
     }
@@ -94,6 +123,11 @@ def _fixed_package_to_read(fp) -> dict:
         "distro_release": fp.distro_release,
         "package_name": fp.package_name,
         "fixed_version": fp.fixed_version,
+        "package_kind": fp.package_kind,
+        "arch": fp.arch,
+        "vendor_state": fp.vendor_state,
+        "backport": fp.backport,
+        "evidence": fp.evidence,
         "created_at": fp.created_at,
         "updated_at": fp.updated_at,
     }
@@ -144,9 +178,15 @@ def list_patch_advisories(
     advisory_class: Optional[str] = None,
     severity: Optional[str] = None,
     distro_family: Optional[str] = None,
+    advisory_status: str = Query("active", alias="status"),
     offset: int = 0,
     limit: int = 100,
 ) -> Any:
+    if advisory_status not in ("active", "withdrawn", "all"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="status must be one of active, withdrawn, all",
+        )
     if offset < 0:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -184,6 +224,7 @@ def list_patch_advisories(
         advisory_class=advisory_class,
         severity=severity,
         distro_family=distro_family,
+        status=advisory_status,
         limit=limit,
         offset=offset,
     )
@@ -207,6 +248,42 @@ def get_fleet_advisory_counts(
     return patch_advisory_service.count_fleet_applicable_by_severity(
         db, scope_system_ids=scoped_system_ids(db, current_user)
     )
+
+
+# ---------------------------------------------------------------------------
+# Assessment summary for the activity menu - declared BEFORE /{advisory_id}
+# ---------------------------------------------------------------------------
+
+
+@router.get("/assessment", response_model=AssessmentSummaryRead)
+def get_assessment_summary(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+) -> Any:
+    """Affected coverage (scoped to the caller's fleet scope) and the last
+    completed assessment, with each enabled feed's freshness so a stale
+    publisher is visible next to the numbers it feeds."""
+    from app.services.advisory_feeds import sync as feed_sync
+
+    summary = patch_advisory_service.assessment_summary(
+        db, scope_system_ids=scoped_system_ids(db, current_user)
+    )
+    feeds = []
+    for source in feed_sync.ensure_sources(db):
+        view = feed_sync.source_status(db, source)
+        feeds.append(
+            {
+                "source_kind": view["source_kind"],
+                "label": view["label"],
+                "enabled": view["enabled"],
+                "freshness_state": view["freshness"]["state"],
+                "last_success_at": view["last_success_at"],
+                "next_expected_at": view["schedule"]["next_expected_at"],
+                "offline": view["offline"],
+            }
+        )
+    summary["feeds"] = feeds
+    return summary
 
 
 # ---------------------------------------------------------------------------

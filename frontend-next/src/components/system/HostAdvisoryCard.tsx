@@ -12,13 +12,17 @@
  * existing `patch_advisory.applicable_recomputed` audit. No new
  * audit event was added.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
+import AdvisoryEvidence from '@/components/patch-advisories/AdvisoryEvidence';
 import {
   APPLICABILITY_STATE_LABELS,
+  describeRowState,
+  ELIGIBILITY_LABELS,
+  ELIGIBILITY_TONE,
   APPLICABILITY_STATE_VALUES,
   type ApplicabilityState,
   getHostAdvisoryCounts,
@@ -166,41 +170,85 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {rows!.map((r) => (
-                  <tr key={r.id} className="hover:bg-surface-overlay/40">
-                    <td className="px-3 py-1.5">
-                      <Link
-                        href={`/patch-advisories/${r.advisory_id}`}
-                        className="font-mono text-blue-400 hover:text-blue-300"
-                      >
-                        {r.advisory.source_advisory_id}
-                      </Link>
-                    </td>
-                    <td className="px-3 py-1.5 text-content">
-                      {SEVERITY_LABELS[r.advisory.severity]}
-                    </td>
-                    <td className="px-3 py-1.5 text-content">
-                      {r.advisory.advisory_class}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {r.package_name}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {r.installed_version ?? '-'}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {r.required_version ?? '-'}
-                    </td>
-                    <td className="px-3 py-1.5">
-                      <Badge variant={stateBadgeVariant(r.state)}>
-                        {APPLICABILITY_STATE_LABELS[r.state]}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-1.5 text-xs text-content-subtle">
-                      {r.reason ?? ''}
-                    </td>
-                  </tr>
-                ))}
+                {rows!.map((r) => {
+                  const rowState = describeRowState(
+                    r.state,
+                    r.required_version,
+                  );
+                  return (
+                    <Fragment key={r.id}>
+                      <tr className="hover:bg-surface-overlay/40">
+                        <td className="px-3 py-1.5">
+                          <Link
+                            href={`/patch-advisories/${r.advisory_id}`}
+                            className="font-mono text-link hover:text-link-hover"
+                          >
+                            {r.advisory.source_advisory_id}
+                          </Link>
+                        </td>
+                        <td className="px-3 py-1.5 text-content">
+                          {SEVERITY_LABELS[r.advisory.severity]}
+                        </td>
+                        <td className="px-3 py-1.5 text-content">
+                          {r.advisory.advisory_class}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono text-content">
+                          {r.package_name}
+                          {r.package_arch ? (
+                            <span className="ml-1 text-xs text-content-subtle">
+                              {r.package_arch}
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono text-content">
+                          {r.installed_version ?? '-'}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono text-content">
+                          {r.evidence?.eligibility === 'pending_reassessment' ? (
+                            <>
+                              <span className="line-through opacity-60">
+                                {r.required_version ?? '-'}
+                              </span>
+                              <span className="ml-1 text-xs text-content-subtle">
+                                superseded
+                              </span>
+                            </>
+                          ) : (
+                            (r.required_version ?? '-')
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <Badge variant={rowState.tone}>{rowState.label}</Badge>
+                          {r.evidence && (
+                            <div className="mt-1">
+                              <Badge variant={ELIGIBILITY_TONE[r.evidence.eligibility]}>
+                                {ELIGIBILITY_LABELS[r.evidence.eligibility]}
+                              </Badge>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5 text-xs text-content-subtle">
+                          {r.reason ?? ''}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td colSpan={8} className="px-3 pb-2 pt-0">
+                          <details>
+                            <summary className="cursor-pointer text-xs text-content-muted hover:text-content">
+                              Evidence for {r.advisory.source_advisory_id} /{' '}
+                              {r.package_name}
+                            </summary>
+                            <AdvisoryEvidence
+                              className="mt-2"
+                              evidence={r.evidence}
+                              advisoryRevision={r.advisory_revision}
+                            />
+                          </details>
+                        </td>
+                      </tr>
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -236,14 +284,5 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
     </Card>
   );
 };
-
-function stateBadgeVariant(
-  state: ApplicabilityState,
-): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (state === 'applicable') return 'danger';
-  if (state === 'fixed') return 'success';
-  if (state === 'unknown') return 'warning';
-  return 'neutral';
-}
 
 export default HostAdvisoryCard;

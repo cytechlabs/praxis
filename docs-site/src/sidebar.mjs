@@ -37,6 +37,7 @@ export const sidebar = [
       { slug: 'fleet-and-hosts' },
       { slug: 'packages' },
       { slug: 'patch-workflows' },
+      { slug: 'advisory-feeds' },
       { slug: 'jobs-and-scheduling' },
       { slug: 'ssh-and-security' },
       { slug: 'credentials-and-vault' },

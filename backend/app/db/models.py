@@ -251,6 +251,14 @@ class System(Base):  # pylint: disable=too-few-public-methods
     apt_metadata_refreshed_at = Column(DateTime, nullable=True)
     apt_metadata_checked_at = Column(DateTime, nullable=True)
     apt_metadata_detail = Column(String(500), nullable=True)
+    # Latest available-updates listing observation for any package manager.
+    # ``update_listing_state`` is ``fresh`` only when the listing succeeded
+    # against verified repository metadata; ``update_listing_observed_at`` is
+    # the last such fresh observation and only moves forward. NULL means no
+    # observation, so repository candidates for the host stay unknown.
+    update_listing_state = Column(String(20), nullable=True)
+    update_listing_observed_at = Column(DateTime, nullable=True)
+    update_listing_checked_at = Column(DateTime, nullable=True)
     status = Column(String(50), nullable=False)  # Active, Decommissioned
     group_id = Column(Integer, ForeignKey("groups.id"), nullable=False)
     credentials_id = Column(Integer, ForeignKey("credentials.id"), nullable=False)
@@ -386,6 +394,14 @@ class Package(Base):  # pylint: disable=too-few-public-methods
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     name = Column(String(255), nullable=False, index=True)
     installed_version = Column(String(50), nullable=False)
+    # Identity needed to map vendor advisories onto the installed revision:
+    # RPM epoch, package architecture, and the Debian source package (with the
+    # source version when it differs from the binary version). NULL means the
+    # inventory predates collection of the field, never "none".
+    epoch = Column(Integer, nullable=True)
+    architecture = Column(String(32), nullable=True)
+    source_name = Column(String(255), nullable=True)
+    source_version = Column(String(255), nullable=True)
     installation_date = Column(DateTime)
     package_type = Column(String(50))
     is_security_critical = Column(Boolean, default=False)
@@ -413,6 +429,17 @@ class PackageUpdate(Base):  # pylint: disable=too-few-public-methods
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False)
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     available_version = Column(String(50), nullable=False)
+    # Candidate identity and provenance as the listing reported it. The epoch and
+    # architecture are the candidate's own and are never inferred from the
+    # installed package. ``listing_state`` is the verification state of the
+    # listing that produced the row (``fresh`` only for a verified full listing);
+    # ``observed_at`` is when that listing ran; ``source`` is ``listing`` for a
+    # full available-updates listing and ``security_scan`` for the security scan.
+    available_epoch = Column(Integer, nullable=True)
+    available_arch = Column(String(32), nullable=True)
+    observed_at = Column(DateTime, nullable=True)
+    listing_state = Column(String(20), nullable=True)
+    source = Column(String(16), nullable=True)
     update_type = Column(String(50), nullable=False)  # security, normal
     discovered_on = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -1593,6 +1620,23 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
     external_refs = Column(JSONB, nullable=True)
     raw = Column(JSONB, nullable=True)
     digest = Column(String(64), nullable=False)
+    # ``manual`` rows come from operator JSON import; ``feed`` rows are owned by
+    # a publisher sync and are the only ones a sync may withdraw.
+    origin = Column(
+        String(16), nullable=False, default="manual", server_default="manual"
+    )
+    # Publisher revision identifier (CSAF tracking version, OVAL generator
+    # timestamp, tracker snapshot digest) at the time the row was last written.
+    source_revision = Column(String(128), nullable=True)
+    # Set when the publisher withdrew the advisory. A withdrawn advisory keeps
+    # its row for history but contributes no applicability.
+    withdrawn_at = Column(DateTime, nullable=True)
+    withdrawn_reason = Column(String(255), nullable=True)
+    # When this advisory's publisher statement was last committed by a refresh
+    # that read it. Per advisory, so a partial incremental run that failed later
+    # still dates the statements it did commit, and it is separate from the
+    # source-wide freshness (``PatchAdvisoryFeedSource.last_success_at``).
+    vendor_observed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -1627,6 +1671,10 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
             "distro_family IN ('debian', 'rhel')",
             name="patch_advisories_distro_family_vocab",
         ),
+        CheckConstraint(
+            "origin IN ('manual', 'feed')",
+            name="patch_advisories_origin_vocab",
+        ),
         Index(
             "ix_patch_advisories_source_kind_severity",
             "source_kind",
@@ -1634,6 +1682,7 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
         ),
         Index("ix_patch_advisories_advisory_class", "advisory_class"),
         Index("ix_patch_advisories_distro_family", "distro_family"),
+        Index("ix_patch_advisories_origin_kind", "origin", "source_kind"),
     )
 
 
@@ -1662,6 +1711,28 @@ class PatchAdvisoryFixedPackage(Base):  # pylint: disable=too-few-public-methods
     distro_release = Column(String(64), nullable=False)
     package_name = Column(String(255), nullable=False)
     fixed_version = Column(String(255), nullable=True)
+    # ``binary`` targets name an installable package; ``source`` targets name the
+    # source package the vendor tracks and are joined through the host's
+    # recorded source package. ``arch`` is empty when the vendor statement is
+    # not architecture specific.
+    package_kind = Column(
+        String(8), nullable=False, default="binary", server_default="binary"
+    )
+    arch = Column(String(32), nullable=False, default="", server_default="")
+    # RPM module stream the fix applies to (``name:stream``), empty for a
+    # non-modular package. A host's enabled module streams are not inventoried,
+    # so a modular target is never matched affirmatively.
+    module = Column(String(128), nullable=False, default="", server_default="")
+    # Vendor statement for this release: ``fixed`` (fixed_version published),
+    # ``affected`` (confirmed affected, no fix published) or ``not_affected``.
+    vendor_state = Column(
+        String(16), nullable=False, default="fixed", server_default="fixed"
+    )
+    # ``vendor_backport`` when the vendor's release fix differs from its
+    # upstream fix, ``upstream`` when it is the upstream fix, NULL when the
+    # vendor does not identify it.
+    backport = Column(String(16), nullable=True)
+    evidence = Column(JSONB, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -1675,7 +1746,22 @@ class PatchAdvisoryFixedPackage(Base):  # pylint: disable=too-few-public-methods
             "distro_id",
             "distro_release",
             "package_name",
+            "package_kind",
+            "arch",
+            "module",
             name="uq_patch_advisory_fixed_packages_target",
+        ),
+        CheckConstraint(
+            "package_kind IN ('binary', 'source')",
+            name="patch_advisory_fixed_packages_kind_vocab",
+        ),
+        CheckConstraint(
+            "vendor_state IN ('fixed', 'affected', 'not_affected')",
+            name="patch_advisory_fixed_packages_vendor_state_vocab",
+        ),
+        CheckConstraint(
+            "backport IS NULL OR backport IN ('vendor_backport', 'upstream')",
+            name="patch_advisory_fixed_packages_backport_vocab",
         ),
         Index(
             "ix_patch_advisory_fixed_packages_target",
@@ -1744,6 +1830,220 @@ class PatchAdvisoryImport(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+class PatchAdvisoryFeedSource(Base):  # pylint: disable=too-few-public-methods
+    """Operator configuration and observed state for one publisher feed.
+
+    One row per advisory ``source_kind``. ``enabled`` is off by default so a
+    fresh or air-gapped install never reaches out. ``last_success_at`` is the
+    only input to freshness: it moves only when a refresh completed and its
+    snapshot was applied, so a failed or interrupted refresh leaves the last
+    good snapshot and its age intact.
+
+    ``freshness_state`` is a persisted cache of the derived state (``never``,
+    ``fresh``, ``stale``, ``disabled``) so a transition can be recorded exactly
+    once; readers recompute it from the timestamps and never trust the cache
+    alone.
+    """
+
+    __tablename__ = "patch_advisory_feed_sources"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_kind = Column(String(32), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    interval_hours = Column(Integer, nullable=False, default=24, server_default="24")
+    # Publisher scope: ``{"releases": [...], "options": {...}}``.
+    scope = Column(JSONB, nullable=True)
+    # Bumped by every scope change. A refresh remembers the generation it read
+    # its scope under and discards its results, validators and cursor if the
+    # generation moved while it ran.
+    config_generation = Column(
+        BigInteger, nullable=False, default=1, server_default="1"
+    )
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime, nullable=True)
+    last_source_timestamp = Column(DateTime, nullable=True)
+    last_revision = Column(String(128), nullable=True)
+    last_status = Column(String(24), nullable=True)
+    last_error = Column(String(500), nullable=True)
+    last_run_id = Column(Integer, nullable=True)
+    # Resume position for sources that publish incrementally.
+    cursor = Column(JSONB, nullable=True)
+    # Conditional-request validators keyed by URL (ETag / Last-Modified).
+    validators = Column(JSONB, nullable=True)
+    advisory_count = Column(Integer, nullable=False, default=0, server_default="0")
+    withdrawn_count = Column(Integer, nullable=False, default=0, server_default="0")
+    coverage = Column(JSONB, nullable=True)
+    freshness_state = Column(
+        String(16), nullable=False, default="disabled", server_default="disabled"
+    )
+    freshness_changed_at = Column(DateTime, nullable=True)
+    # When the feed was last switched on. The freshness deadline of a feed that
+    # has never succeeded is anchored here, so it stays stale until a success.
+    enabled_at = Column(DateTime, nullable=True)
+    stale_since = Column(DateTime, nullable=True)
+    recovered_at = Column(DateTime, nullable=True)
+    next_due_at = Column(DateTime, nullable=True)
+    config_updated_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    config_updated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("source_kind", name="uq_patch_advisory_feed_sources_kind"),
+        CheckConstraint(
+            "source_kind IN ('ubuntu_usn', 'debian_security', 'redhat_updateinfo')",
+            name="patch_advisory_feed_sources_kind_vocab",
+        ),
+        CheckConstraint(
+            "interval_hours >= 1 AND interval_hours <= 168",
+            name="patch_advisory_feed_sources_interval_range",
+        ),
+        CheckConstraint(
+            "freshness_state IN ('disabled', 'never', 'fresh', 'stale')",
+            name="patch_advisory_feed_sources_freshness_vocab",
+        ),
+    )
+
+
+class PatchAdvisoryFeedRun(Base):  # pylint: disable=too-few-public-methods
+    """One refresh attempt for a publisher feed.
+
+    ``status`` ``running`` rows carry a heartbeat; a run whose heartbeat has
+    lapsed is closed as ``interrupted`` by the next claim so a crashed worker
+    never blocks the source. At most one run per source can be ``running``,
+    enforced by a partial unique index in addition to the advisory lock.
+    """
+
+    __tablename__ = "patch_advisory_feed_runs"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_id = Column(
+        Integer,
+        ForeignKey("patch_advisory_feed_sources.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    trigger = Column(String(16), nullable=False)
+    triggered_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    status = Column(String(24), nullable=False)
+    started_at = Column(DateTime, nullable=False)
+    heartbeat_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    source_timestamp = Column(DateTime, nullable=True)
+    revision = Column(String(128), nullable=True)
+    imported_count = Column(Integer, nullable=False, default=0, server_default="0")
+    refreshed_count = Column(Integer, nullable=False, default=0, server_default="0")
+    unchanged_count = Column(Integer, nullable=False, default=0, server_default="0")
+    withdrawn_count = Column(Integer, nullable=False, default=0, server_default="0")
+    error_count = Column(Integer, nullable=False, default=0, server_default="0")
+    bytes_fetched = Column(BigInteger, nullable=False, default=0, server_default="0")
+    error = Column(String(500), nullable=True)
+    details = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    source = relationship("PatchAdvisoryFeedSource", foreign_keys=[source_id])
+
+    __table_args__ = (
+        CheckConstraint(
+            "trigger IN ('scheduled', 'manual')",
+            name="patch_advisory_feed_runs_trigger_vocab",
+        ),
+        CheckConstraint(
+            "status IN ('running', 'success', 'unchanged', 'failed', "
+            "'interrupted', 'skipped_offline')",
+            name="patch_advisory_feed_runs_status_vocab",
+        ),
+        Index(
+            "ix_patch_advisory_feed_runs_source_started",
+            "source_id",
+            sa_text("started_at DESC"),
+        ),
+        Index(
+            "uq_patch_advisory_feed_runs_one_running",
+            "source_id",
+            unique=True,
+            postgresql_where=sa_text("status = 'running'"),
+        ),
+    )
+
+
+class PatchAdvisoryRecomputeQueue(Base):  # pylint: disable=too-few-public-methods
+    """Hosts whose advisory applicability must be recomputed.
+
+    A catalog change enqueues the affected hosts in the same transaction that
+    commits it, and a host leaves the queue in the transaction that commits its
+    recomputed rows, but only if no newer enqueue arrived meanwhile. A crash, or a worker that stops part way through a
+    multi-host fanout, therefore leaves exactly the unfinished hosts queued, and
+    the next refresh (even one that finds nothing new) drains them.
+    """
+
+    __tablename__ = "patch_advisory_recompute_queue"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    reason = Column(String(32), nullable=False, default="catalog")
+    # Bumped by every enqueue of an already queued host. A drain acknowledges
+    # (deletes) only the generation it read before computing, so work queued
+    # while a recompute was running stays queued.
+    generation = Column(BigInteger, nullable=False, default=1, server_default="1")
+    queued_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("system_id", name="uq_patch_advisory_recompute_queue_system"),
+    )
+
+
+class PatchAdvisoryHostAssessment(Base):  # pylint: disable=too-few-public-methods
+    """The latest completed advisory assessment of one host.
+
+    Written whenever the resolver finishes for a host, including a run that
+    produced no findings. ``covered`` is true only when the catalog holds at
+    least one active target for the host's distribution and release, so a host
+    whose release no publisher or import covers is not counted as assessed. A
+    host counts only if ``inventory_at`` shows a completed package inventory.
+    """
+
+    __tablename__ = "patch_advisory_host_assessments"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    assessed_at = Column(DateTime, nullable=False)
+    # ``systems.last_audited`` when the assessment ran: the completed package
+    # inventory it was made from. NULL means the host had never completed an
+    # inventory scan, so the assessment saw no package evidence at all.
+    inventory_at = Column(DateTime, nullable=True)
+    distro_id = Column(String(64), nullable=True)
+    release = Column(String(64), nullable=True)
+    covered = Column(Boolean, nullable=False, default=False, server_default="false")
+    counts = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("system_id", name="uq_patch_advisory_host_assessments_system"),
+    )
+
+
 class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-methods
     """Per-(host, advisory, package) materialized applicability state
     (PRA-163 slice 2).
@@ -1793,10 +2093,18 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
         nullable=True,
     )
     package_name = Column(String(255), nullable=False)
+    # Architecture of the installed package this row is about; empty when the
+    # inventory did not record one. A multilib host holds one row per arch.
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
     installed_version = Column(String(255), nullable=True)
     required_version = Column(String(255), nullable=True)
     state = Column(String(32), nullable=False)
     reason = Column(String(255), nullable=True)
+    # Separate vendor, repository and installed evidence behind ``state``,
+    # including distro/release/architecture and observation times.
+    evidence = Column(JSONB, nullable=True)
+    # Advisory ``source_revision`` this row was evaluated against.
+    advisory_revision = Column(String(128), nullable=True)
     evaluated_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
@@ -1814,6 +2122,7 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
             "system_id",
             "advisory_id",
             "package_name",
+            "package_arch",
             name="uq_patch_advisory_host_applicability_target",
         ),
         CheckConstraint(

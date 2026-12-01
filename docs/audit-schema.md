@@ -197,6 +197,21 @@ Verification context carries reason codes only. The transport and library text
 behind a failure is never recorded, so an audit row cannot leak a path, a key,
 or an internal hostname.
 
+### Advisory feeds
+
+Publisher advisory feed configuration and refresh outcomes. `target.kind` is `patch_advisory_feed` and `target.id` is the source kind (`debian_security`, `ubuntu_usn` or `redhat_updateinfo`). Context never carries response bodies, tokens or local paths; error text is redacted and bounded.
+
+| Action | `outcome` | When it fires | `context` keys |
+|---|---|---|---|
+| `patch_advisory_feed.configured` | `success` | An administrator changes a feed's enabled flag, interval or scope. A request that changes nothing is not recorded | `source_kind`, `changes` (map of changed field to its old and new value, or the new scope, and `withdrawn_for_scope` when narrowing the scope withdrew advisories) |
+| `patch_advisory_feed.refresh_completed` | `success` | A refresh finished with status `success` or `unchanged` | `source_kind`, `run_id`, `trigger` (`scheduled` / `manual`), `status`, `imported`, `refreshed`, `unchanged`, `withdrawn`, `errors`, `source_timestamp`, `revision`, `error` (always null) |
+| `patch_advisory_feed.refresh_failed` | `failure` | A refresh failed; the previous snapshot was retained | Same keys, with `status` `failed` and a redacted `error` |
+| `patch_advisory_feed.refresh_skipped` | `success` | A scheduled or manual refresh was skipped because offline mode is on | `source_kind`, `trigger`, `reason` (`offline`) |
+| `patch_advisory_feed.stale` | `failure` | A feed's last successful refresh passed its freshness deadline (twice the interval). Recorded once per transition | `source_kind`, `last_success_at`, `interval_hours`, `stale_after_hours`, `offline`, `at` |
+| `patch_advisory_feed.recovered` | `success` | A stale feed completed a successful refresh. Recorded once per transition | Same keys as `.stale` |
+
+A manual refresh carries the requesting operator as `actor`; scheduled refreshes and the freshness watchdog have no actor. See [advisory feeds](advisory-feeds.md).
+
 ### Airgap signing keys and import trust
 
 Airgap bundle signing-key and import trust-pin lifecycle events carry only public

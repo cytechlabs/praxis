@@ -1,0 +1,1257 @@
+"""Scheduled and on-demand publisher advisory refresh.
+
+Contract:
+
+* **Single flight.** A per-source session advisory lock plus a partial unique
+  index allow one running refresh per source across every worker. A second
+  caller gets ``already_running`` and does no work.
+* **Last good snapshot.** A full-catalog source (Debian tracker, Ubuntu OVAL)
+  is parsed completely and then applied, with its withdrawals, in one
+  transaction; any failure rolls back and leaves the previous snapshot and
+  ``last_success_at`` untouched. An incremental source (Red Hat CSAF) commits
+  per batch with a resume cursor, so each advisory is individually consistent
+  and an interrupted run continues where it stopped.
+* **Interruption.** A run whose heartbeat lapsed is closed as ``interrupted``
+  by the next claim, so a crashed worker never blocks a source.
+* **Offline mode.** ``ADVISORY_FEEDS_OFFLINE`` records a ``skipped_offline`` run
+  and makes no request. Manual JSON import is unaffected.
+* **Freshness.** Derived from ``last_success_at`` and the configured interval
+  at read time, and persisted by a watchdog that does not depend on refresh
+  runs existing, so a stopped scheduler is still detected.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import logging
+import re
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from sqlalchemy import update as sql_update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ...core.redaction import redact_text
+from ...db.models import (
+    PatchAdvisory,
+    PatchAdvisoryFeedRun,
+    PatchAdvisoryFeedSource,
+    PatchAdvisoryFixedPackage,
+)
+from ..audit_event_service import safe_emit
+from ..patch_advisory_service import (
+    SOURCE_KIND_DEBIAN_SECURITY,
+    SOURCE_KIND_REDHAT_UPDATEINFO,
+    SOURCE_KIND_UBUNTU_USN,
+    VALID_SOURCE_KINDS,
+    PatchAdvisoryError,
+    drain_recompute_queue,
+    enqueue_hosts_for_targets,
+    mark_vendor_observed,
+    upsert_payload,
+    withdraw_feed_advisories,
+)
+from ..scheduler_lock import claim_scheduler_job
+from . import debian_tracker, redhat_csaf, ubuntu_oval
+from .common import (
+    FeedError,
+    FeedParseError,
+    FeedPlan,
+    allow_private_targets,
+    is_offline_mode,
+    validate_base_url,
+)
+from .fetcher import Fetcher
+
+logger = logging.getLogger(__name__)
+
+# ASCII "AF" namespace for the per-source advisory lock key space.
+FEED_LOCK_NAMESPACE = 0x4146
+
+AUDIT_FEED_CONFIGURED = "patch_advisory_feed.configured"
+AUDIT_FEED_SYNC_REQUESTED = "patch_advisory_feed.sync_requested"
+AUDIT_FEED_REFRESHED = "patch_advisory_feed.refresh_completed"
+AUDIT_FEED_FAILED = "patch_advisory_feed.refresh_failed"
+AUDIT_FEED_SKIPPED = "patch_advisory_feed.refresh_skipped"
+AUDIT_FEED_STALE = "patch_advisory_feed.stale"
+AUDIT_FEED_RECOVERED = "patch_advisory_feed.recovered"
+
+# A source is stale once this many intervals pass without a successful refresh.
+FRESHNESS_GRACE_FACTOR = 2
+# A running refresh with no heartbeat for this long is considered dead.
+RUN_HEARTBEAT_TIMEOUT = timedelta(minutes=15)
+# After a failure the source is retried sooner than its normal interval.
+FAILURE_RETRY = timedelta(minutes=30)
+# A refresh that has more work queued continues shortly rather than waiting a
+# whole interval.
+BACKLOG_RETRY = timedelta(minutes=5)
+# A snapshot that shrinks below this fraction of the last good one is refused
+# rather than treated as the publisher withdrawing everything.
+SHRINK_GUARD_FRACTION = 0.5
+SHRINK_GUARD_MIN_EXISTING = 20
+
+FEED_LABELS: Dict[str, Dict[str, str]] = {
+    SOURCE_KIND_DEBIAN_SECURITY: {
+        "label": "Debian Security Tracker",
+        "publisher": "security-tracker.debian.org",
+        "format": "Security Tracker JSON",
+    },
+    SOURCE_KIND_UBUNTU_USN: {
+        "label": "Ubuntu USN OVAL",
+        "publisher": "security-metadata.canonical.com",
+        "format": "OVAL (bzip2 XML)",
+    },
+    SOURCE_KIND_REDHAT_UPDATEINFO: {
+        "label": "Red Hat CSAF advisories",
+        "publisher": "security.access.redhat.com",
+        "format": "CSAF 2.0",
+    },
+}
+DEFAULT_INTERVAL_HOURS = {
+    SOURCE_KIND_DEBIAN_SECURITY: 24,
+    SOURCE_KIND_UBUNTU_USN: 24,
+    SOURCE_KIND_REDHAT_UPDATEINFO: 12,
+}
+
+_RELEASE_TOKEN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+class FeedConfigError(ValueError):
+    """Invalid operator configuration for a feed."""
+
+
+class FeedBlocked(Exception):
+    """A manual refresh cannot start; ``code`` says why."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclasses.dataclass
+class RunResult:
+    status: str
+    run_id: Optional[int] = None
+    already_running: bool = False
+    imported: int = 0
+    refreshed: int = 0
+    unchanged: int = 0
+    withdrawn: int = 0
+    errors: int = 0
+    error: Optional[str] = None
+
+
+# -- configuration ----------------------------------------------------------
+
+
+def default_scope(kind: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    if kind == SOURCE_KIND_DEBIAN_SECURITY:
+        return debian_tracker.default_scope(now)
+    if kind == SOURCE_KIND_UBUNTU_USN:
+        return ubuntu_oval.default_scope()
+    return redhat_csaf.default_scope(now)
+
+
+def _check_int(value: Any, name: str, low: int, high: int) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not low <= value <= high
+    ):
+        raise FeedConfigError(f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
+    """Validate and normalize operator-supplied scope. Unknown keys are
+    rejected so a typo never silently changes what is fetched."""
+    if kind not in VALID_SOURCE_KINDS:
+        raise FeedConfigError("unknown source kind")
+    if not isinstance(scope, dict):
+        raise FeedConfigError("scope must be an object")
+    extra = set(scope) - {"releases", "options"}
+    if extra:
+        raise FeedConfigError(f"unknown scope field(s): {sorted(extra)}")
+    releases = scope.get("releases")
+    if releases is None:
+        releases = default_scope(kind)["releases"]
+    if not isinstance(releases, list) or not releases or len(releases) > 12:
+        raise FeedConfigError("releases must be a list of 1 to 12 release names")
+    cleaned: List[str] = []
+    for item in releases:
+        if not isinstance(item, str) or not _RELEASE_TOKEN.match(item):
+            raise FeedConfigError(
+                "release names may use letters, digits, '.', '_' and '-'"
+            )
+        if item not in cleaned:
+            cleaned.append(item)
+    options = scope.get("options") or {}
+    if not isinstance(options, dict):
+        raise FeedConfigError("options must be an object")
+    allowed = {
+        SOURCE_KIND_DEBIAN_SECURITY: {"resolved_since_year", "base_url"},
+        SOURCE_KIND_UBUNTU_USN: {"base_url"},
+        SOURCE_KIND_REDHAT_UPDATEINFO: {
+            "since_year",
+            "types",
+            "max_documents_per_run",
+            "requests_per_second",
+            "base_url",
+        },
+    }[kind]
+    unknown = set(options) - allowed
+    if unknown:
+        raise FeedConfigError(f"unknown option(s): {sorted(unknown)}")
+    out: Dict[str, Any] = {}
+    for key, value in options.items():
+        if key in ("resolved_since_year", "since_year"):
+            out[key] = _check_int(value, key, 1999, 2100)
+        elif key == "max_documents_per_run":
+            out[key] = _check_int(value, key, 1, redhat_csaf.HARD_MAX_DOCUMENTS)
+        elif key == "requests_per_second":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise FeedConfigError("requests_per_second must be a number")
+            if not 0.5 <= float(value) <= 20:
+                raise FeedConfigError("requests_per_second must be from 0.5 to 20")
+            out[key] = float(value)
+        elif key == "types":
+            if not isinstance(value, list) or not value:
+                raise FeedConfigError("types must be a non-empty list")
+            bad = [t for t in value if t not in ("rhsa", "rhba", "rhea")]
+            if bad:
+                raise FeedConfigError("types may only contain rhsa, rhba, rhea")
+            out[key] = sorted(set(value))
+        elif key == "base_url":
+            try:
+                out[key] = validate_base_url(value)
+            except ValueError as exc:
+                raise FeedConfigError(str(exc)) from exc
+    return {"releases": cleaned, "options": out}
+
+
+def ensure_sources(db: Session) -> List[PatchAdvisoryFeedSource]:
+    """The three source rows, created disabled on first use."""
+    rows = {r.source_kind: r for r in db.query(PatchAdvisoryFeedSource).all()}
+    created = False
+    for kind in sorted(VALID_SOURCE_KINDS):
+        if kind not in rows:
+            row = PatchAdvisoryFeedSource(
+                source_kind=kind,
+                enabled=False,
+                interval_hours=DEFAULT_INTERVAL_HOURS[kind],
+                freshness_state="disabled",
+            )
+            db.add(row)
+            rows[kind] = row
+            created = True
+    if created:
+        try:
+            db.commit()
+        except IntegrityError:
+            # Another worker created the rows first; use theirs.
+            db.rollback()
+            return ensure_sources(db)
+    return [rows[k] for k in sorted(rows)]
+
+
+def get_source(db: Session, kind: str) -> PatchAdvisoryFeedSource:
+    if kind not in VALID_SOURCE_KINDS:
+        raise FeedConfigError("unknown source kind")
+    ensure_sources(db)
+    return (
+        db.query(PatchAdvisoryFeedSource)
+        .filter(PatchAdvisoryFeedSource.source_kind == kind)
+        .one()
+    )
+
+
+def effective_scope(
+    source: PatchAdvisoryFeedSource, now: Optional[datetime] = None
+) -> Dict[str, Any]:
+    stored = source.scope or {}
+    base = default_scope(source.source_kind, now)
+    options = dict(base.get("options") or {})
+    options.update(stored.get("options") or {})
+    return {"releases": stored.get("releases") or base["releases"], "options": options}
+
+
+def _merge_scope(
+    source: PatchAdvisoryFeedSource, scope: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Apply a partial scope update over the stored one.
+
+    ``releases`` replaces the release list when supplied. ``options`` merges key
+    by key, so a change to the releases from an ordinary edit form leaves the
+    advanced options an operator set earlier alone; a key set to ``null`` removes
+    that option.
+    """
+    if not isinstance(scope, dict):
+        raise FeedConfigError("scope must be an object")
+    stored = source.scope or {}
+    merged_options = dict(stored.get("options") or {})
+    supplied = scope.get("options")
+    if supplied is not None:
+        if not isinstance(supplied, dict):
+            raise FeedConfigError("options must be an object")
+        for key, value in supplied.items():
+            if value is None:
+                merged_options.pop(key, None)
+            else:
+                merged_options[key] = value
+    extra = set(scope) - {"releases", "options"}
+    if extra:
+        raise FeedConfigError(f"unknown scope field(s): {sorted(extra)}")
+    return {
+        "releases": scope.get("releases", stored.get("releases")),
+        "options": merged_options,
+    }
+
+
+_ADVISORY_ID_RH = re.compile(r"^RH([SBE])A-(\d{4}):\d+$")
+
+
+def _withdraw_outside_scope(
+    db: Session,
+    kind: str,
+    scope: Dict[str, Any],
+    touched: Set[Tuple[str, str, str]],
+    now: datetime,
+) -> int:
+    """Remove what a narrowed scope no longer covers from the catalog.
+
+    Targets for releases outside the scope are deleted, and a feed advisory left
+    with no target, or outside a Red Hat year or type bound, is withdrawn with
+    its reason. Operator-imported advisories are never touched. The caller
+    commits this together with the configuration change.
+    """
+    allowed = set(scope["releases"])
+    if kind == SOURCE_KIND_REDHAT_UPDATEINFO:
+        allowed = {r.split(".", maxsplit=1)[0] for r in allowed}
+    options = scope.get("options") or {}
+    since_year = (
+        options.get("since_year") if kind == SOURCE_KIND_REDHAT_UPDATEINFO else None
+    )
+    types = (
+        {t.lower() for t in options.get("types") or ()}
+        if kind == SOURCE_KIND_REDHAT_UPDATEINFO
+        else set()
+    )
+    withdrawn = 0
+
+    advisories = (
+        db.query(PatchAdvisory)
+        .filter(
+            PatchAdvisory.source_kind == kind,
+            PatchAdvisory.origin == "feed",
+            PatchAdvisory.withdrawn_at.is_(None),
+        )
+        .all()
+    )
+    for advisory in advisories:
+        reason = None
+        if kind == SOURCE_KIND_REDHAT_UPDATEINFO:
+            match = _ADVISORY_ID_RH.match(advisory.source_advisory_id)
+            if match:
+                letter = {"S": "rhsa", "B": "rhba", "E": "rhea"}[match.group(1)]
+                if types and letter not in types:
+                    reason = "advisory type is outside the configured scope"
+                elif since_year is not None and int(match.group(2)) < int(since_year):
+                    reason = "advisory year is outside the configured scope"
+        targets = (
+            db.query(PatchAdvisoryFixedPackage)
+            .filter(PatchAdvisoryFixedPackage.advisory_id == advisory.id)
+            .all()
+        )
+        doomed = []
+        for target in targets:
+            key = (
+                target.distro_release.split(".", maxsplit=1)[0]
+                if kind == SOURCE_KIND_REDHAT_UPDATEINFO
+                else target.distro_release
+            )
+            if key not in allowed:
+                doomed.append(target)
+        for target in doomed:
+            touched.add((target.distro_id, target.distro_release, target.package_name))
+            db.delete(target)
+        if doomed or reason is not None:
+            # The stored copy no longer matches what the publisher serves, so
+            # the same bytes read again under a wider scope are a refresh that
+            # restores the removed targets, not an unchanged advisory.
+            advisory.digest = hashlib.sha256(
+                f"scope-narrowed:{advisory.digest}".encode()
+            ).hexdigest()
+        if reason is None and doomed and len(doomed) == len(targets):
+            reason = "no release of this advisory is inside the configured scope"
+        if reason is not None:
+            for target in targets:
+                touched.add(
+                    (target.distro_id, target.distro_release, target.package_name)
+                )
+            advisory.withdrawn_at = now
+            advisory.withdrawn_reason = reason
+            withdrawn += 1
+    return withdrawn
+
+
+def configure_source(
+    db: Session,
+    kind: str,
+    *,
+    enabled: Optional[bool] = None,
+    interval_hours: Optional[int] = None,
+    scope: Optional[Dict[str, Any]] = None,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> PatchAdvisoryFeedSource:
+    """Apply operator configuration and audit it.
+
+    ``scope`` is a partial update merged over the stored scope. Changing the
+    scope clears the resume cursor and validators so the next refresh re-reads
+    under the new scope, permits one snapshot that is smaller than the last, and
+    withdraws, in the same transaction, what the narrowed scope no longer covers;
+    the hosts that were affected are queued for recomputation.
+    """
+    now = now or datetime.utcnow()
+    source = get_source(db, kind)
+    # Serialize with refreshes and other edits, and read the stored scope after
+    # the lock so a concurrent edit is merged over, never overwritten.
+    db.query(PatchAdvisoryFeedSource).filter(
+        PatchAdvisoryFeedSource.id == source.id
+    ).with_for_update().one()
+    db.refresh(source)
+    changes: Dict[str, Any] = {}
+    touched: Set[Tuple[str, str, str]] = set()
+    if interval_hours is not None:
+        interval_hours = _check_int(interval_hours, "interval_hours", 1, 168)
+        if interval_hours != source.interval_hours:
+            changes["interval_hours"] = [source.interval_hours, interval_hours]
+            source.interval_hours = interval_hours
+    if scope is not None:
+        cleaned = validate_scope(kind, _merge_scope(source, scope))
+        previous = validate_scope(kind, source.scope) if source.scope else None
+        if cleaned != previous:
+            changes["scope"] = cleaned
+            source.scope = cleaned
+            source.config_generation = (source.config_generation or 1) + 1
+            source.validators = None
+            source.cursor = {"allow_shrink": True}
+            if source.enabled:
+                source.next_due_at = now
+            withdrawn = _withdraw_outside_scope(db, kind, cleaned, touched, now)
+            if withdrawn:
+                changes["withdrawn_for_scope"] = withdrawn
+    if enabled is not None and enabled != source.enabled:
+        changes["enabled"] = [source.enabled, enabled]
+        source.enabled = enabled
+        if enabled:
+            source.enabled_at = now
+            source.freshness_changed_at = now
+            source.next_due_at = now
+        else:
+            source.enabled_at = None
+            source.next_due_at = None
+    if not changes:
+        return source
+    source.config_updated_by = actor_user_id
+    source.config_updated_at = now
+    enqueue_hosts_for_targets(db, touched, "scope")
+    db.commit()
+    evaluate_freshness(db, source, now=now)
+    safe_emit(
+        action=AUDIT_FEED_CONFIGURED,
+        outcome="success",
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        actor_ip=actor_ip,
+        target_kind="patch_advisory_feed",
+        target_id=kind,
+        context={"source_kind": kind, "changes": changes},
+    )
+    return source
+
+
+# -- freshness --------------------------------------------------------------
+
+
+def stale_after(source: PatchAdvisoryFeedSource) -> timedelta:
+    return timedelta(hours=source.interval_hours * FRESHNESS_GRACE_FACTOR)
+
+
+def freshness_deadline(source: PatchAdvisoryFeedSource) -> Optional[datetime]:
+    """When the source becomes stale if no refresh succeeds first."""
+    if not source.enabled:
+        return None
+    # A feed that has never succeeded is anchored at the moment it was enabled.
+    # That anchor never moves (a state change must not restart the clock), so the
+    # feed stays stale from its first missed deadline until a refresh succeeds.
+    anchor = (
+        source.last_success_at
+        or source.enabled_at
+        or source.freshness_changed_at
+        or source.config_updated_at
+        or source.created_at
+    )
+    return anchor + stale_after(source) if anchor else None
+
+
+def derive_freshness(source: PatchAdvisoryFeedSource, now: datetime) -> str:
+    """``disabled``, ``never``, ``fresh`` or ``stale``. Pure: depends only on
+    configuration and ``last_success_at``, never on run records."""
+    if not source.enabled:
+        return "disabled"
+    deadline = freshness_deadline(source)
+    if deadline is not None and now > deadline:
+        return "stale"
+    return "fresh" if source.last_success_at else "never"
+
+
+def evaluate_freshness(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    *,
+    now: Optional[datetime] = None,
+    emit: bool = True,
+) -> str:
+    """Derive the freshness state and, when it changed, persist the transition
+    exactly once (compare-and-set) and audit stale/recovered edges."""
+    now = now or datetime.utcnow()
+    derived = derive_freshness(source, now)
+    previous = source.freshness_state
+    if derived == previous:
+        return derived
+    values: Dict[str, Any] = {"freshness_state": derived, "freshness_changed_at": now}
+    if derived == "stale":
+        values["stale_since"] = now
+    elif previous == "stale" and derived == "fresh":
+        values["recovered_at"] = now
+    result = db.execute(
+        sql_update(PatchAdvisoryFeedSource)
+        .where(
+            PatchAdvisoryFeedSource.id == source.id,
+            PatchAdvisoryFeedSource.freshness_state == previous,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    db.refresh(source)
+    if result.rowcount != 1:
+        return source.freshness_state  # another worker recorded the transition
+    if emit and derived == "stale":
+        _emit_transition(AUDIT_FEED_STALE, source, now)
+    elif emit and previous == "stale" and derived == "fresh":
+        _emit_transition(AUDIT_FEED_RECOVERED, source, now)
+    return derived
+
+
+def _emit_transition(
+    action: str, source: PatchAdvisoryFeedSource, now: datetime
+) -> None:
+    safe_emit(
+        action=action,
+        outcome="failure" if action == AUDIT_FEED_STALE else "success",
+        target_kind="patch_advisory_feed",
+        target_id=source.source_kind,
+        context={
+            "source_kind": source.source_kind,
+            "last_success_at": (
+                source.last_success_at.isoformat() if source.last_success_at else None
+            ),
+            "interval_hours": source.interval_hours,
+            "stale_after_hours": source.interval_hours * FRESHNESS_GRACE_FACTOR,
+            "offline": is_offline_mode(),
+            "at": now.isoformat(),
+        },
+    )
+
+
+def check_all_freshness(
+    db: Session, *, now: Optional[datetime] = None
+) -> Dict[str, str]:
+    """Watchdog body: evaluate every source. Independent of refresh runs."""
+    now = now or datetime.utcnow()
+    return {
+        s.source_kind: evaluate_freshness(db, s, now=now) for s in ensure_sources(db)
+    }
+
+
+# -- runs -------------------------------------------------------------------
+
+
+def tracked_open_ids(db: Session, kind: str) -> Set[str]:
+    """Active feed advisories that are followed: they hold a vendor-confirmed
+    affected target now, or were followed while open (``raw.tracked``) and have
+    since been fixed. Such an advisory is kept across every later snapshot while
+    the publisher still lists it, so a fix published later is received, and the
+    fix stays, even when the CVE is older than the history cutoff."""
+    base = db.query(PatchAdvisory.source_advisory_id).filter(
+        PatchAdvisory.source_kind == kind,
+        PatchAdvisory.origin == "feed",
+        PatchAdvisory.withdrawn_at.is_(None),
+    )
+    open_now = base.join(
+        PatchAdvisoryFixedPackage,
+        PatchAdvisoryFixedPackage.advisory_id == PatchAdvisory.id,
+    ).filter(PatchAdvisoryFixedPackage.vendor_state == "affected")
+    marked = base.filter(PatchAdvisory.raw["tracked"].astext == "true")
+    return {r[0] for r in open_now.union(marked)}
+
+
+class FeedConfigChanged(FeedError):
+    """The feed's configuration changed while a refresh was running."""
+
+
+_SUPERSEDED = (
+    "the feed configuration changed during the refresh; its results were discarded"
+)
+
+
+def _fence(db: Session, source: PatchAdvisoryFeedSource, generation: int) -> None:
+    """Lock the source row and refuse to continue under a stale configuration.
+
+    A refresh reads its scope under one ``config_generation``. Every scope edit
+    takes the same row lock and bumps the generation, so a batch either commits
+    before the edit (which then clears the cursor and validators and withdraws
+    what the new scope drops) or finds the generation moved and is discarded.
+    The lock is held until the caller commits.
+    """
+    db.query(PatchAdvisoryFeedSource).filter(
+        PatchAdvisoryFeedSource.id == source.id
+    ).with_for_update().one()
+    db.refresh(source)
+    if (source.config_generation or 1) != generation:
+        raise FeedConfigChanged(_SUPERSEDED)
+
+
+def _drain_pending(db: Session) -> None:
+    """Resume any interrupted catalog recomputation. Never raises: a host that
+    cannot be recomputed stays queued with its error."""
+    try:
+        drain_recompute_queue(db)
+    except Exception as exc:  # pylint: disable=broad-except
+        db.rollback()
+        logger.warning("resuming queued applicability recompute failed: %s", exc)
+
+
+def _adapter_plan(
+    db: Session,
+    kind: str,
+    fetcher: Fetcher,
+    source: PatchAdvisoryFeedSource,
+    scope: Dict[str, Any],
+) -> FeedPlan:
+    validators = dict(source.validators or {})
+    cursor = dict(source.cursor or {})
+    if kind == SOURCE_KIND_DEBIAN_SECURITY:
+        return debian_tracker.build_plan(
+            fetcher, scope, validators, tracked_open=tracked_open_ids(db, kind)
+        )
+    if kind == SOURCE_KIND_UBUNTU_USN:
+        return ubuntu_oval.build_plan(fetcher, scope, validators)
+    return redhat_csaf.build_plan(fetcher, scope, validators, cursor)
+
+
+def _build_fetcher(kind: str, scope: Dict[str, Any]) -> Fetcher:
+    options = scope.get("options") or {}
+    rps = options.get("requests_per_second")
+    interval = (1.0 / float(rps)) if rps else 0.5
+    return Fetcher(allow_private=allow_private_targets(), min_interval=interval)
+
+
+def _safe_error(exc: BaseException) -> str:
+    if isinstance(exc, FeedError):
+        text = str(exc)
+    else:
+        text = f"unexpected {type(exc).__name__}"
+    return redact_text(text)[:500]
+
+
+def _close_stale_runs(
+    db: Session, source: PatchAdvisoryFeedSource, now: datetime
+) -> None:
+    stale = (
+        db.query(PatchAdvisoryFeedRun)
+        .filter(
+            PatchAdvisoryFeedRun.source_id == source.id,
+            PatchAdvisoryFeedRun.status == "running",
+        )
+        .all()
+    )
+    for run in stale:
+        beat = run.heartbeat_at or run.started_at
+        if now - beat >= RUN_HEARTBEAT_TIMEOUT:
+            run.status = "interrupted"
+            run.finished_at = now
+            run.error = "refresh was interrupted before it finished"
+            source.last_status = "interrupted"
+            source.last_error = run.error
+    db.commit()
+
+
+def running_run(
+    db: Session, source: PatchAdvisoryFeedSource
+) -> Optional[PatchAdvisoryFeedRun]:
+    return (
+        db.query(PatchAdvisoryFeedRun)
+        .filter(
+            PatchAdvisoryFeedRun.source_id == source.id,
+            PatchAdvisoryFeedRun.status == "running",
+        )
+        .first()
+    )
+
+
+def precheck_manual(db: Session, kind: str) -> PatchAdvisoryFeedSource:
+    """Validate a manual refresh request. Raises ``FeedBlocked``."""
+    source = get_source(db, kind)
+    if not source.enabled:
+        raise FeedBlocked("disabled", "this feed is disabled; enable it before syncing")
+    if is_offline_mode():
+        raise FeedBlocked(
+            "offline", "offline mode is on; import advisories manually instead"
+        )
+    return source
+
+
+def run_sync(
+    db: Session,
+    kind: str,
+    *,
+    trigger: str,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    fetcher: Optional[Fetcher] = None,
+    now_fn: Callable[[], datetime] = datetime.utcnow,
+) -> RunResult:
+    """Refresh one feed. Never raises for publisher or parse failures; those
+    are recorded on the run and the source."""
+    source = get_source(db, kind)
+    # Recomputation an earlier run left unfinished resumes first, whatever this
+    # run finds: an unchanged publisher, offline mode or a disabled feed do not
+    # excuse hosts that were queued but never reassessed.
+    _drain_pending(db)
+    if trigger == "scheduled" and not source.enabled:
+        return RunResult(status="skipped_disabled")
+    now = now_fn()
+
+    if is_offline_mode():
+        run = PatchAdvisoryFeedRun(
+            source_id=source.id,
+            trigger=trigger,
+            triggered_by=actor_user_id,
+            status="skipped_offline",
+            started_at=now,
+            finished_at=now,
+            error="offline mode is on; no request was made",
+        )
+        db.add(run)
+        source.last_attempt_at = now
+        source.last_status = "skipped_offline"
+        source.last_error = run.error
+        source.last_run_id = None
+        source.next_due_at = now + timedelta(hours=source.interval_hours)
+        db.commit()
+        source.last_run_id = run.id
+        db.commit()
+        safe_emit(
+            action=AUDIT_FEED_SKIPPED,
+            outcome="success",
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+            target_kind="patch_advisory_feed",
+            target_id=kind,
+            context={"source_kind": kind, "trigger": trigger, "reason": "offline"},
+        )
+        evaluate_freshness(db, source, now=now)
+        return RunResult(status="skipped_offline", run_id=run.id)
+
+    with claim_scheduler_job(source.id, namespace=FEED_LOCK_NAMESPACE) as acquired:
+        if not acquired:
+            return RunResult(status="running", already_running=True)
+        _close_stale_runs(db, source, now)
+        if running_run(db, source) is not None:
+            return RunResult(status="running", already_running=True)
+        run = PatchAdvisoryFeedRun(
+            source_id=source.id,
+            trigger=trigger,
+            triggered_by=actor_user_id,
+            status="running",
+            started_at=now,
+            heartbeat_at=now,
+        )
+        db.add(run)
+        source.last_attempt_at = now
+        source.last_run_id = None
+        db.commit()
+        source.last_run_id = run.id
+        db.commit()
+        return _execute_run(
+            db,
+            source,
+            run,
+            fetcher=fetcher,
+            actor=(actor_user_id, actor_username, actor_ip),
+            now_fn=now_fn,
+        )
+
+
+def _execute_run(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    run: PatchAdvisoryFeedRun,
+    *,
+    fetcher: Optional[Fetcher],
+    actor: Tuple[Optional[int], Optional[str], Optional[str]],
+    now_fn: Callable[[], datetime],
+) -> RunResult:
+    kind = source.source_kind
+    # The scope and the generation it belongs to are read from one row state.
+    db.refresh(source)
+    generation = source.config_generation or 1
+    scope = effective_scope(source, now_fn())
+    result = RunResult(status="running", run_id=run.id)
+    plan: Optional[FeedPlan] = None
+    details: Dict[str, Any] = {}
+    try:
+        plan = _adapter_plan(
+            db, kind, fetcher or _build_fetcher(kind, scope), source, scope
+        )
+        run.bytes_fetched = plan.bytes_fetched
+        if plan.unchanged:
+            result.status = "unchanged"
+        else:
+            _apply_plan(db, source, run, plan, result, now_fn, details, generation)
+            run.bytes_fetched = plan.bytes_fetched
+            if not (result.imported or result.refreshed or result.withdrawn):
+                result.status = "unchanged"
+            elif result.errors and not (
+                result.imported or result.refreshed or result.unchanged
+            ):
+                result.status = "failed"
+            else:
+                result.status = "success"
+    except Exception as exc:  # pylint: disable=broad-except
+        db.rollback()
+        if not isinstance(exc, FeedError):
+            logger.exception("advisory feed %s refresh failed", kind)
+        result.status = "failed"
+        result.error = _safe_error(exc)
+
+    # Hosts affected by whatever was committed (including the batches of an
+    # incremental refresh that later failed) were queued with that commit; work
+    # not finished here stays queued and resumes on the next run.
+    try:
+        drain_recompute_queue(db)
+    except Exception as exc:  # pylint: disable=broad-except
+        db.rollback()
+        logger.warning("applicability recompute after %s refresh failed: %s", kind, exc)
+        details["recompute_error"] = _safe_error(exc)
+
+    _finish_run(db, source, run, plan, result, details, now_fn(), actor, generation)
+    return result
+
+
+def _tally(result: RunResult, actions: List[str]) -> None:
+    for action in actions:
+        if action == "imported":
+            result.imported += 1
+        elif action == "refreshed":
+            result.refreshed += 1
+        else:
+            result.unchanged += 1
+
+
+def _apply_plan(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    run: PatchAdvisoryFeedRun,
+    plan: FeedPlan,
+    result: RunResult,
+    now_fn: Callable[[], datetime],
+    details: Dict[str, Any],
+    generation: int,
+) -> None:
+    """Apply the plan's batches.
+
+    Every commit also queues the hosts its changes affect, so the catalog change
+    and the recomputation it requires are recorded together. Counts are added
+    only once their batch has committed (or, for a full snapshot, once the whole
+    snapshot is applied). Deletions and their cursor commit in one transaction
+    with the withdrawals they cause.
+    """
+    kind = source.source_kind
+    present: Set[str] = set()
+    skipped = 0
+    batch_errors: List[Dict[str, str]] = []
+    snapshot_actions: List[str] = []
+    snapshot_touched: Set[Tuple[str, str, str]] = set()
+    manual_collisions: List[str] = []
+
+    for batch in plan.batches or []:
+        skipped += batch.skipped
+        actions: List[str] = []
+        batch_touched: Set[Tuple[str, str, str]] = set()
+        for payload in batch.advisories:
+            action, _advisory, moved = upsert_payload(db, payload)
+            present.add(payload.source_advisory_id)
+            batch_touched |= moved
+            if action == "skipped_manual":
+                manual_collisions.append(payload.source_advisory_id)
+                continue
+            actions.append(action)
+        corrected_away = 0
+        if batch.withdraw_ids:
+            corrected_away, moved_out = withdraw_feed_advisories(
+                db,
+                source_kind=kind,
+                source_advisory_ids=[i for i in batch.withdraw_ids if i not in present],
+                reason="a corrected publisher document has no supported target",
+            )
+            batch_touched |= moved_out
+        errors = len(batch.errors)
+        batch_errors.extend(batch.errors[: max(0, 50 - len(batch_errors))])
+        if plan.complete:
+            snapshot_actions.extend(actions)
+            snapshot_touched |= batch_touched
+            result.errors += errors
+            continue
+        _fence(db, source, generation)
+        committed_at = now_fn()
+        # Only the documents this batch read are dated, with the time this batch
+        # commits: earlier batches keep theirs, and a document that fails later
+        # in the run is never dated at all.
+        mark_vendor_observed(
+            db,
+            source_kind=kind,
+            when=committed_at,
+            source_advisory_ids=[p.source_advisory_id for p in batch.advisories],
+        )
+        run.heartbeat_at = committed_at
+        if batch.cursor is not None:
+            merged = {**(source.cursor or {}), **batch.cursor}
+            merged.pop("allow_shrink", None)
+            source.cursor = merged
+        run.imported_count = result.imported + actions.count("imported")
+        run.refreshed_count = result.refreshed + actions.count("refreshed")
+        run.unchanged_count = result.unchanged + actions.count("unchanged")
+        run.error_count = result.errors + errors
+        enqueue_hosts_for_targets(db, batch_touched, "catalog")
+        db.commit()
+        _tally(result, actions)
+        result.withdrawn += corrected_away
+        result.errors += errors
+
+    _fence(db, source, generation)
+    if plan.complete:
+        _withdraw_absent(db, source, present, result, snapshot_touched, details)
+        # Whatever remains active was listed by the snapshot being committed.
+        mark_vendor_observed(db, source_kind=kind, when=now_fn())
+        enqueue_hosts_for_targets(db, snapshot_touched, "catalog")
+    elif plan.withdrawn_ids or plan.deletions_cursor is not None:
+        count, moved = withdraw_feed_advisories(
+            db,
+            source_kind=kind,
+            source_advisory_ids=plan.withdrawn_ids,
+            reason="withdrawn by the publisher",
+            now=now_fn(),
+        )
+        result.withdrawn += count
+        if plan.deletions_cursor is not None:
+            merged = {**(source.cursor or {}), **plan.deletions_cursor}
+            merged["deletions_backlog"] = plan.deletions_remaining
+            source.cursor = merged
+        if plan.withdrawn_ids:
+            details["withdrawn_ids"] = plan.withdrawn_ids[:25]
+        enqueue_hosts_for_targets(db, moved, "catalog")
+    db.commit()
+    _tally(result, snapshot_actions)
+    details["skipped"] = skipped
+    if manual_collisions:
+        details["skipped_manual"] = sorted(manual_collisions)[:50]
+    if batch_errors:
+        details["errors"] = batch_errors
+    if plan.remaining or plan.deletions_remaining:
+        details["remaining"] = plan.remaining
+        details["deletions_remaining"] = plan.deletions_remaining
+
+
+def _withdraw_absent(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    present: Set[str],
+    result: RunResult,
+    touched: Set[Tuple[str, str, str]],
+    details: Dict[str, Any],
+) -> None:
+    kind = source.source_kind
+    existing = {
+        row[0]
+        for row in db.query(PatchAdvisory.source_advisory_id).filter(
+            PatchAdvisory.source_kind == kind,
+            PatchAdvisory.origin == "feed",
+            PatchAdvisory.withdrawn_at.is_(None),
+        )
+    }
+    missing = sorted(existing - present)
+    allow = bool((source.cursor or {}).get("allow_shrink"))
+    if (
+        not allow
+        and len(existing) >= SHRINK_GUARD_MIN_EXISTING
+        and len(present) < len(existing) * SHRINK_GUARD_FRACTION
+    ):
+        raise FeedParseError(
+            "snapshot is less than half the size of the last good snapshot; "
+            "no advisories were withdrawn"
+        )
+    count, moved = withdraw_feed_advisories(
+        db,
+        source_kind=kind,
+        source_advisory_ids=missing,
+        reason="no longer present in the publisher snapshot",
+    )
+    result.withdrawn += count
+    touched |= moved
+    if count:
+        details["withdrawn_ids"] = missing[:25]
+    if allow:
+        source.cursor = None
+
+
+def _finish_run(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    run: PatchAdvisoryFeedRun,
+    plan: Optional[FeedPlan],
+    result: RunResult,
+    details: Dict[str, Any],
+    now: datetime,
+    actor: Tuple[Optional[int], Optional[str], Optional[str]],
+    generation: int,
+) -> None:
+    kind = source.source_kind
+    superseded = False
+    try:
+        _fence(db, source, generation)
+    except FeedConfigChanged:
+        superseded = True
+        if result.status in ("success", "unchanged"):
+            result.status = "failed"
+            result.error = _SUPERSEDED
+    run.status = result.status
+    run.finished_at = now
+    run.heartbeat_at = now
+    run.imported_count = result.imported
+    run.refreshed_count = result.refreshed
+    run.unchanged_count = result.unchanged
+    run.withdrawn_count = result.withdrawn
+    run.error_count = result.errors
+    run.error = result.error
+    source.last_status = result.status
+    source.last_error = result.error
+    ok = result.status in ("success", "unchanged")
+    if superseded:
+        plan = None  # nothing it fetched (validators, coverage, revision) is kept
+    if plan is not None:
+        run.source_timestamp = plan.source_timestamp
+        run.revision = plan.revision
+        run.bytes_fetched = plan.bytes_fetched
+        details["coverage"] = plan.coverage
+    if ok and plan is not None:
+        source.last_success_at = now
+        if plan.source_timestamp is not None:
+            source.last_source_timestamp = plan.source_timestamp
+        if plan.revision is not None:
+            source.last_revision = plan.revision
+        source.validators = plan.validators or source.validators
+        if plan.coverage:
+            source.coverage = plan.coverage
+        source.next_due_at = now + (
+            BACKLOG_RETRY
+            if (plan.remaining or plan.deletions_remaining)
+            else timedelta(hours=source.interval_hours)
+        )
+    elif superseded:
+        source.next_due_at = now  # re-read promptly under the new configuration
+    else:
+        source.next_due_at = now + min(
+            FAILURE_RETRY, timedelta(hours=source.interval_hours)
+        )
+    source.advisory_count = (
+        db.query(PatchAdvisory)
+        .filter(
+            PatchAdvisory.source_kind == kind,
+            PatchAdvisory.origin == "feed",
+            PatchAdvisory.withdrawn_at.is_(None),
+        )
+        .count()
+    )
+    source.withdrawn_count = (
+        db.query(PatchAdvisory)
+        .filter(
+            PatchAdvisory.source_kind == kind,
+            PatchAdvisory.origin == "feed",
+            PatchAdvisory.withdrawn_at.isnot(None),
+        )
+        .count()
+    )
+    run.details = details or None
+    db.commit()
+    evaluate_freshness(db, source, now=now)
+
+    safe_emit(
+        action=AUDIT_FEED_REFRESHED if ok else AUDIT_FEED_FAILED,
+        outcome="success" if ok else "failure",
+        actor_user_id=actor[0],
+        actor_username=actor[1],
+        actor_ip=actor[2],
+        target_kind="patch_advisory_feed",
+        target_id=kind,
+        context={
+            "source_kind": kind,
+            "run_id": run.id,
+            "trigger": run.trigger,
+            "status": result.status,
+            "imported": result.imported,
+            "refreshed": result.refreshed,
+            "unchanged": result.unchanged,
+            "withdrawn": result.withdrawn,
+            "errors": result.errors,
+            "source_timestamp": (
+                plan.source_timestamp.isoformat()
+                if plan and plan.source_timestamp
+                else None
+            ),
+            "revision": plan.revision if plan else None,
+            "error": result.error,
+        },
+    )
+
+
+def run_sync_in_background(
+    kind: str,
+    *,
+    trigger: str,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+) -> None:
+    """Entry point for a request background task or the scheduler: owns its
+    session and swallows nothing the run did not already record."""
+    from ...db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        run_sync(
+            db,
+            kind,
+            trigger=trigger,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+        )
+    except PatchAdvisoryError as exc:
+        logger.warning("advisory feed %s sync rejected: %s", kind, exc)
+    except Exception:  # pylint: disable=broad-except
+        logger.exception("advisory feed %s sync crashed", kind)
+    finally:
+        db.close()
+
+
+def due_sources(db: Session, *, now: Optional[datetime] = None) -> List[str]:
+    """Enabled sources whose next refresh is due."""
+    now = now or datetime.utcnow()
+    return [
+        s.source_kind
+        for s in ensure_sources(db)
+        if s.enabled and (s.next_due_at is None or s.next_due_at <= now)
+    ]
+
+
+# -- reporting --------------------------------------------------------------
+
+
+def source_status(
+    db: Session, source: PatchAdvisoryFeedSource, *, now: Optional[datetime] = None
+) -> Dict[str, Any]:
+    """Operator view of one source, derived live so a stopped scheduler still
+    reads as stale."""
+    now = now or datetime.utcnow()
+    # Run records are read first and the source row after them, so the source is
+    # never older than the runs it is reported with: a run that finishes in
+    # between shows as finished with its result, not as finished with a stale
+    # "never refreshed" source.
+    run = running_run(db, source)
+    last = (
+        db.query(PatchAdvisoryFeedRun)
+        .filter(PatchAdvisoryFeedRun.source_id == source.id)
+        .order_by(
+            PatchAdvisoryFeedRun.started_at.desc(), PatchAdvisoryFeedRun.id.desc()
+        )
+        .first()
+    )
+    if source in db and source not in db.dirty and source not in db.new:
+        db.refresh(source)
+    state = evaluate_freshness(db, source, now=now)
+    deadline = freshness_deadline(source)
+    meta = FEED_LABELS[source.source_kind]
+    return {
+        "source_kind": source.source_kind,
+        "label": meta["label"],
+        "publisher": meta["publisher"],
+        "format": meta["format"],
+        "enabled": source.enabled,
+        "interval_hours": source.interval_hours,
+        "scope": effective_scope(source, now),
+        "offline": is_offline_mode(),
+        "freshness": {
+            "state": state,
+            "stale_after_hours": source.interval_hours * FRESHNESS_GRACE_FACTOR,
+            "deadline_at": deadline,
+            "overdue": bool(deadline and now > deadline),
+            "stale_since": source.stale_since,
+            "recovered_at": source.recovered_at,
+            "changed_at": source.freshness_changed_at,
+        },
+        "schedule": {
+            "expected_every_hours": source.interval_hours,
+            "next_expected_at": source.next_due_at if source.enabled else None,
+            "last_attempt_at": source.last_attempt_at,
+        },
+        "last_success_at": source.last_success_at,
+        "last_source_timestamp": source.last_source_timestamp,
+        "last_revision": source.last_revision,
+        "last_status": source.last_status,
+        "last_error": source.last_error,
+        "counts": {
+            "advisories": source.advisory_count,
+            "withdrawn": source.withdrawn_count,
+        },
+        "coverage": source.coverage,
+        "backlog": int((source.cursor or {}).get("backlog") or 0)
+        + int((source.cursor or {}).get("deletions_backlog") or 0),
+        "running_run_id": run.id if run else None,
+        "last_run_id": last.id if last else None,
+    }
+
+
+def list_runs(
+    db: Session, kind: Optional[str] = None, limit: int = 50
+) -> List[PatchAdvisoryFeedRun]:
+    query = db.query(PatchAdvisoryFeedRun)
+    if kind is not None:
+        source = get_source(db, kind)
+        query = query.filter(PatchAdvisoryFeedRun.source_id == source.id)
+    return (
+        query.order_by(
+            PatchAdvisoryFeedRun.started_at.desc(), PatchAdvisoryFeedRun.id.desc()
+        )
+        .limit(limit)
+        .all()
+    )

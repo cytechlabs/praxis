@@ -1,0 +1,1869 @@
+{
+  "document": {
+    "aggregate_severity": {
+      "namespace": "https://access.redhat.com/security/updates/classification/",
+      "text": "Low"
+    },
+    "category": "csaf_security_advisory",
+    "csaf_version": "2.0",
+    "distribution": {
+      "text": "Copyright (c) Red Hat, Inc. All rights reserved.",
+      "tlp": {
+        "label": "WHITE",
+        "url": "https://www.first.org/tlp/"
+      }
+    },
+    "lang": "en",
+    "notes": [
+      {
+        "category": "summary",
+        "text": "An update for openssl is now available for Red Hat Enterprise Linux 8.\n\nRed Hat Product Security has rated this update as having a security impact of Low. A Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from the CVE link(s) in the References section.",
+        "title": "Topic"
+      },
+      {
+        "category": "general",
+        "text": "OpenSSL is a toolkit that implements the Secure Sockets Layer (SSL) and Transport Layer Security (TLS) protocols, as well as a full-strength general-purpose cryptography library.\n\nSecurity Fix(es):\n\n* openssl: Excessive time spent checking DH keys and parameters (CVE-2023-3446)\n\n* OpenSSL: Excessive time spent checking DH q parameter value (CVE-2023-3817)\n\n* openssl: Generating excessively long X9.42 DH keys or checking excessively long X9.42 DH keys or parameters may be very slow (CVE-2023-5678)\n\nFor more details about the security issue(s), including the impact, a CVSS score, acknowledgments, and other related information, refer to the CVE page(s) listed in the References section.",
+        "title": "Details"
+      },
+      {
+        "category": "legal_disclaimer",
+        "text": "This content is licensed under the Creative Commons Attribution 4.0 International License (https://creativecommons.org/licenses/by/4.0/). If you distribute this content, or a modified version of it, you must provide attribution to Red Hat Inc. and provide a link to the original.",
+        "title": "Terms of Use"
+      }
+    ],
+    "publisher": {
+      "category": "vendor",
+      "contact_details": "https://access.redhat.com/security/team/contact/",
+      "issuing_authority": "Red Hat Product Security is responsible for vulnerability handling across all Red Hat products and services.",
+      "name": "Red Hat Product Security",
+      "namespace": "https://www.redhat.com"
+    },
+    "references": [
+      {
+        "category": "self",
+        "summary": "https://access.redhat.com/errata/RHSA-2023:7877",
+        "url": "https://access.redhat.com/errata/RHSA-2023:7877"
+      },
+      {
+        "category": "external",
+        "summary": "https://access.redhat.com/security/updates/classification/#low",
+        "url": "https://access.redhat.com/security/updates/classification/#low"
+      },
+      {
+        "category": "external",
+        "summary": "2224962",
+        "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2224962"
+      },
+      {
+        "category": "external",
+        "summary": "2227852",
+        "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2227852"
+      },
+      {
+        "category": "external",
+        "summary": "2248616",
+        "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2248616"
+      },
+      {
+        "category": "self",
+        "summary": "Canonical URL",
+        "url": "https://security.access.redhat.com/data/csaf/v2/advisories/2023/rhsa-2023_7877.json"
+      }
+    ],
+    "title": "Red Hat Security Advisory: openssl security update",
+    "tracking": {
+      "current_release_date": "2026-11-27T01:33:36+00:00",
+      "generator": {
+        "date": "2026-11-27T01:33:36+00:00",
+        "engine": {
+          "name": "Red Hat SDEngine",
+          "version": "5.4.9"
+        }
+      },
+      "id": "RHSA-2023:7877",
+      "initial_release_date": "2023-12-19T09:57:28+00:00",
+      "revision_history": [
+        {
+          "date": "2023-12-19T09:57:28+00:00",
+          "number": "1",
+          "summary": "Initial version"
+        },
+        {
+          "date": "2023-12-19T09:57:28+00:00",
+          "number": "2",
+          "summary": "Last updated version"
+        },
+        {
+          "date": "2026-11-27T01:33:36+00:00",
+          "number": "3",
+          "summary": "Last generated version"
+        }
+      ],
+      "status": "final",
+      "version": "3"
+    }
+  },
+  "product_tree": {
+    "branches": [
+      {
+        "branches": [
+          {
+            "branches": [
+              {
+                "category": "product_name",
+                "name": "Red Hat Enterprise Linux BaseOS (v. 8)",
+                "product": {
+                  "name": "Red Hat Enterprise Linux BaseOS (v. 8)",
+                  "product_id": "BaseOS-8.9.0.Z.MAIN",
+                  "product_identification_helper": {
+                    "cpe": "cpe:/o:redhat:enterprise_linux:8::baseos"
+                  }
+                }
+              }
+            ],
+            "category": "product_family",
+            "name": "Red Hat Enterprise Linux"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-1:1.1.1k-12.el8_9.src",
+                "product": {
+                  "name": "openssl-1:1.1.1k-12.el8_9.src",
+                  "product_id": "openssl-1:1.1.1k-12.el8_9.src",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl@1.1.1k-12.el8_9?arch=src&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "src"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-devel@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-perl@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debugsource@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debuginfo@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                "product": {
+                  "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                  "product_id": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs-debuginfo@1.1.1k-12.el8_9?arch=aarch64&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "aarch64"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-devel@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-perl@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debugsource@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debuginfo@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                "product": {
+                  "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_id": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs-debuginfo@1.1.1k-12.el8_9?arch=ppc64le&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "ppc64le"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-devel@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-perl-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-perl-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-perl-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-perl@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debugsource@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debuginfo@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                "product": {
+                  "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                  "product_id": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs-debuginfo@1.1.1k-12.el8_9?arch=x86_64&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "x86_64"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-devel-1:1.1.1k-12.el8_9.i686",
+                "product": {
+                  "name": "openssl-devel-1:1.1.1k-12.el8_9.i686",
+                  "product_id": "openssl-devel-1:1.1.1k-12.el8_9.i686",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-devel@1.1.1k-12.el8_9?arch=i686&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-1:1.1.1k-12.el8_9.i686",
+                "product": {
+                  "name": "openssl-libs-1:1.1.1k-12.el8_9.i686",
+                  "product_id": "openssl-libs-1:1.1.1k-12.el8_9.i686",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs@1.1.1k-12.el8_9?arch=i686&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+                "product": {
+                  "name": "openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+                  "product_id": "openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debugsource@1.1.1k-12.el8_9?arch=i686&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+                "product": {
+                  "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+                  "product_id": "openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debuginfo@1.1.1k-12.el8_9?arch=i686&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+                "product": {
+                  "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+                  "product_id": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs-debuginfo@1.1.1k-12.el8_9?arch=i686&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "i686"
+          },
+          {
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "openssl-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-devel-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-devel-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-devel-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-devel@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-libs-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-libs-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-perl-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-perl-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-perl-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-perl@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debugsource@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-debuginfo@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                "product": {
+                  "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                  "product_id": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+                  "product_identification_helper": {
+                    "purl": "pkg:rpm/redhat/openssl-libs-debuginfo@1.1.1k-12.el8_9?arch=s390x&epoch=1"
+                  }
+                }
+              }
+            ],
+            "category": "architecture",
+            "name": "s390x"
+          }
+        ],
+        "category": "vendor",
+        "name": "Red Hat"
+      }
+    ],
+    "relationships": [
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-1:1.1.1k-12.el8_9.src as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src"
+        },
+        "product_reference": "openssl-1:1.1.1k-12.el8_9.src",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.i686 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686"
+        },
+        "product_reference": "openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debugsource-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debugsource-1:1.1.1k-12.el8_9.i686 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686"
+        },
+        "product_reference": "openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debugsource-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-debugsource-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-devel-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-devel-1:1.1.1k-12.el8_9.i686 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686"
+        },
+        "product_reference": "openssl-devel-1:1.1.1k-12.el8_9.i686",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-devel-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-devel-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-devel-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-devel-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-1:1.1.1k-12.el8_9.i686 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686"
+        },
+        "product_reference": "openssl-libs-1:1.1.1k-12.el8_9.i686",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-libs-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686"
+        },
+        "product_reference": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-perl-1:1.1.1k-12.el8_9.aarch64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64"
+        },
+        "product_reference": "openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-perl-1:1.1.1k-12.el8_9.ppc64le as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le"
+        },
+        "product_reference": "openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-perl-1:1.1.1k-12.el8_9.s390x as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x"
+        },
+        "product_reference": "openssl-perl-1:1.1.1k-12.el8_9.s390x",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      },
+      {
+        "category": "default_component_of",
+        "full_product_name": {
+          "name": "openssl-perl-1:1.1.1k-12.el8_9.x86_64 as a component of Red Hat Enterprise Linux BaseOS (v. 8)",
+          "product_id": "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+        },
+        "product_reference": "openssl-perl-1:1.1.1k-12.el8_9.x86_64",
+        "relates_to_product_reference": "BaseOS-8.9.0.Z.MAIN"
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "cve": "CVE-2023-3446",
+      "cwe": {
+        "id": "CWE-400",
+        "name": "Uncontrolled Resource Consumption"
+      },
+      "discovery_date": "2023-07-24T00:00:00+00:00",
+      "ids": [
+        {
+          "system_name": "Red Hat Bugzilla ID",
+          "text": "2224962"
+        }
+      ],
+      "notes": [
+        {
+          "category": "description",
+          "text": "A vulnerability was found in OpenSSL. This security flaw occurs because the applications that use the DH_check(), DH_check_ex(), or EVP_PKEY_param_check() functions to check a DH key or DH parameters may experience long delays. Where the key or parameters that are being checked have been obtained from an untrusted source may lead to a denial of service.",
+          "title": "Vulnerability description"
+        },
+        {
+          "category": "summary",
+          "text": "openssl: Excessive time spent checking DH keys and parameters",
+          "title": "Vulnerability summary"
+        },
+        {
+          "category": "other",
+          "text": "The CVE-2023-3446 vulnerability in OpenSSL has been classified as having a low impact due to several factors. Firstly, while the potential for a Denial of Service (DoS) attack exists, it requires specific conditions to be met, notably the use of DH_check(), DH_check_ex(), or EVP_PKEY_param_check() functions with DH keys or parameters obtained from untrusted sources. Secondly, the issue primarily affects the efficiency of key and parameter checks, rather than directly compromising the security or integrity of cryptographic operations. Given these considerations and the absence of widespread exploitation or significant consequences beyond performance degradation, the overall impact of this vulnerability is deemed low rather than moderate.",
+          "title": "Statement"
+        },
+        {
+          "category": "general",
+          "text": "The CVSS score(s) listed for this vulnerability do not reflect the associated product's status, and are included for informational purposes to better understand the severity of this vulnerability.",
+          "title": "CVSS score applicability"
+        }
+      ],
+      "product_status": {
+        "fixed": [
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+        ]
+      },
+      "references": [
+        {
+          "category": "self",
+          "summary": "Canonical URL",
+          "url": "https://access.redhat.com/security/cve/CVE-2023-3446"
+        },
+        {
+          "category": "external",
+          "summary": "RHBZ#2224962",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2224962"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.cve.org/CVERecord?id=CVE-2023-3446",
+          "url": "https://www.cve.org/CVERecord?id=CVE-2023-3446"
+        },
+        {
+          "category": "external",
+          "summary": "https://nvd.nist.gov/vuln/detail/CVE-2023-3446",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-3446"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.openssl.org/news/secadv/20230719.txt",
+          "url": "https://www.openssl.org/news/secadv/20230719.txt"
+        }
+      ],
+      "release_date": "2023-07-19T00:00:00+00:00",
+      "remediations": [
+        {
+          "category": "vendor_fix",
+          "date": "2023-12-19T09:57:28+00:00",
+          "details": "For details on how to apply this update, which includes the changes described in this advisory, refer to:\n\nhttps://access.redhat.com/articles/11258\n\nFor the update to take effect, all services linked to the OpenSSL library must be restarted, or the system rebooted.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ],
+          "restart_required": {
+            "category": "none"
+          },
+          "url": "https://access.redhat.com/errata/RHSA-2023:7877"
+        },
+        {
+          "category": "workaround",
+          "details": "Mitigation for this issue is either not available or the currently available options do not meet the Red Hat Product Security criteria comprising ease of use and deployment, applicability to widespread installation base or stability.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "scores": [
+        {
+          "cvss_v3": {
+            "attackComplexity": "LOW",
+            "attackVector": "NETWORK",
+            "availabilityImpact": "LOW",
+            "baseScore": 5.3,
+            "baseSeverity": "MEDIUM",
+            "confidentialityImpact": "NONE",
+            "integrityImpact": "NONE",
+            "privilegesRequired": "NONE",
+            "scope": "UNCHANGED",
+            "userInteraction": "NONE",
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+            "version": "3.1"
+          },
+          "products": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "threats": [
+        {
+          "category": "impact",
+          "details": "Low"
+        }
+      ],
+      "title": "openssl: Excessive time spent checking DH keys and parameters"
+    },
+    {
+      "cve": "CVE-2023-3817",
+      "discovery_date": "2023-07-31T00:00:00+00:00",
+      "ids": [
+        {
+          "system_name": "Red Hat Bugzilla ID",
+          "text": "2227852"
+        }
+      ],
+      "notes": [
+        {
+          "category": "description",
+          "text": "A vulnerability was found in OpenSSL. This security issue occurs because the applications that use the DH_check(), DH_check_ex(), or EVP_PKEY_param_check() functions to check a DH key or DH parameters may experience long delays. Where the key or parameters that are being checked have been obtained from an untrusted source may lead to a denial of service.",
+          "title": "Vulnerability description"
+        },
+        {
+          "category": "summary",
+          "text": "OpenSSL: Excessive time spent checking DH q parameter value",
+          "title": "Vulnerability summary"
+        },
+        {
+          "category": "other",
+          "text": "This vulnerability in OpenSSL is considered low severity primarily because it requires specific conditions to be exploited and has limited impact. While excessive computation time during DH parameter checks could potentially lead to denial of service (DoS) attacks, the likelihood of successful exploitation is relatively low. Additionally, the vulnerability mainly affects applications that use certain OpenSSL functions for DH parameter validation, rather than the broader SSL/TLS implementation.",
+          "title": "Statement"
+        },
+        {
+          "category": "general",
+          "text": "The CVSS score(s) listed for this vulnerability do not reflect the associated product's status, and are included for informational purposes to better understand the severity of this vulnerability.",
+          "title": "CVSS score applicability"
+        }
+      ],
+      "product_status": {
+        "fixed": [
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+        ]
+      },
+      "references": [
+        {
+          "category": "self",
+          "summary": "Canonical URL",
+          "url": "https://access.redhat.com/security/cve/CVE-2023-3817"
+        },
+        {
+          "category": "external",
+          "summary": "RHBZ#2227852",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2227852"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.cve.org/CVERecord?id=CVE-2023-3817",
+          "url": "https://www.cve.org/CVERecord?id=CVE-2023-3817"
+        },
+        {
+          "category": "external",
+          "summary": "https://nvd.nist.gov/vuln/detail/CVE-2023-3817",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-3817"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.openssl.org/news/secadv/20230731.txt",
+          "url": "https://www.openssl.org/news/secadv/20230731.txt"
+        }
+      ],
+      "release_date": "2023-07-31T00:00:00+00:00",
+      "remediations": [
+        {
+          "category": "vendor_fix",
+          "date": "2023-12-19T09:57:28+00:00",
+          "details": "For details on how to apply this update, which includes the changes described in this advisory, refer to:\n\nhttps://access.redhat.com/articles/11258\n\nFor the update to take effect, all services linked to the OpenSSL library must be restarted, or the system rebooted.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ],
+          "restart_required": {
+            "category": "none"
+          },
+          "url": "https://access.redhat.com/errata/RHSA-2023:7877"
+        },
+        {
+          "category": "workaround",
+          "details": "Mitigation for this issue is either not available or the currently available options do not meet the Red Hat Product Security criteria comprising ease of use and deployment, applicability to widespread installation base or stability.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "scores": [
+        {
+          "cvss_v3": {
+            "attackComplexity": "LOW",
+            "attackVector": "NETWORK",
+            "availabilityImpact": "LOW",
+            "baseScore": 5.3,
+            "baseSeverity": "MEDIUM",
+            "confidentialityImpact": "NONE",
+            "integrityImpact": "NONE",
+            "privilegesRequired": "NONE",
+            "scope": "UNCHANGED",
+            "userInteraction": "NONE",
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+            "version": "3.1"
+          },
+          "products": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "threats": [
+        {
+          "category": "impact",
+          "details": "Low"
+        }
+      ],
+      "title": "OpenSSL: Excessive time spent checking DH q parameter value"
+    },
+    {
+      "cve": "CVE-2023-5678",
+      "cwe": {
+        "id": "CWE-325",
+        "name": "Missing Cryptographic Step"
+      },
+      "discovery_date": "2023-11-07T00:00:00+00:00",
+      "ids": [
+        {
+          "system_name": "Red Hat Bugzilla ID",
+          "text": "2248616"
+        }
+      ],
+      "notes": [
+        {
+          "category": "description",
+          "text": "A flaw was found in OpenSSL, which caused the generation or checking of long X9.42 DH keys or parameters to be much slower than expected. This issue could lead to a denial of service.",
+          "title": "Vulnerability description"
+        },
+        {
+          "category": "summary",
+          "text": "openssl: Generating excessively long X9.42 DH keys or checking excessively long X9.42 DH keys or parameters may be very slow",
+          "title": "Vulnerability summary"
+        },
+        {
+          "category": "other",
+          "text": "This vulnerability in OpenSSL is categorized as a low severity issue primarily because it requires specific conditions to exploit and doesn't directly result in a full Denial of Service (DoS). While the excessive time spent in DH key generation or verification could potentially cause delays, the impact is mitigated by the fact that it requires untrusted sources supplying large Q parameter values. Additionally, the OpenSSL SSL/TLS implementation remains unaffected, limiting the scope of potential attacks. Moreover, there are inherent limits on key length, which further restrict the potential for exploitation.",
+          "title": "Statement"
+        },
+        {
+          "category": "general",
+          "text": "The CVSS score(s) listed for this vulnerability do not reflect the associated product's status, and are included for informational purposes to better understand the severity of this vulnerability.",
+          "title": "CVSS score applicability"
+        }
+      ],
+      "product_status": {
+        "fixed": [
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+        ]
+      },
+      "references": [
+        {
+          "category": "self",
+          "summary": "Canonical URL",
+          "url": "https://access.redhat.com/security/cve/CVE-2023-5678"
+        },
+        {
+          "category": "external",
+          "summary": "RHBZ#2248616",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2248616"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.cve.org/CVERecord?id=CVE-2023-5678",
+          "url": "https://www.cve.org/CVERecord?id=CVE-2023-5678"
+        },
+        {
+          "category": "external",
+          "summary": "https://nvd.nist.gov/vuln/detail/CVE-2023-5678",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-5678"
+        },
+        {
+          "category": "external",
+          "summary": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=34efaef6c103d636ab507a0cc34dca4d3aecc055",
+          "url": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=34efaef6c103d636ab507a0cc34dca4d3aecc055"
+        },
+        {
+          "category": "external",
+          "summary": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=710fee740904b6290fef0dd5536fbcedbc38ff0c",
+          "url": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=710fee740904b6290fef0dd5536fbcedbc38ff0c"
+        },
+        {
+          "category": "external",
+          "summary": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=db925ae2e65d0d925adef429afc37f75bd1c2017",
+          "url": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=db925ae2e65d0d925adef429afc37f75bd1c2017"
+        },
+        {
+          "category": "external",
+          "summary": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=ddeb4b6c6d527e54ce9a99cba785c0f7776e54b6",
+          "url": "https://git.openssl.org/gitweb/?p=openssl.git;a=commitdiff;h=ddeb4b6c6d527e54ce9a99cba785c0f7776e54b6"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.openssl.org/news/secadv/20231106.txt",
+          "url": "https://www.openssl.org/news/secadv/20231106.txt"
+        }
+      ],
+      "release_date": "2023-10-24T00:00:00+00:00",
+      "remediations": [
+        {
+          "category": "vendor_fix",
+          "date": "2023-12-19T09:57:28+00:00",
+          "details": "For details on how to apply this update, which includes the changes described in this advisory, refer to:\n\nhttps://access.redhat.com/articles/11258\n\nFor the update to take effect, all services linked to the OpenSSL library must be restarted, or the system rebooted.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ],
+          "restart_required": {
+            "category": "none"
+          },
+          "url": "https://access.redhat.com/errata/RHSA-2023:7877"
+        },
+        {
+          "category": "workaround",
+          "details": "Mitigation for this issue is either not available or the currently available options do not meet the Red Hat Product Security criteria comprising ease of use and deployment, applicability to widespread installation base or stability.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "scores": [
+        {
+          "cvss_v3": {
+            "attackComplexity": "LOW",
+            "attackVector": "NETWORK",
+            "availabilityImpact": "LOW",
+            "baseScore": 5.3,
+            "baseSeverity": "MEDIUM",
+            "confidentialityImpact": "NONE",
+            "integrityImpact": "NONE",
+            "privilegesRequired": "NONE",
+            "scope": "UNCHANGED",
+            "userInteraction": "NONE",
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+            "version": "3.1"
+          },
+          "products": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "threats": [
+        {
+          "category": "impact",
+          "details": "Low"
+        }
+      ],
+      "title": "openssl: Generating excessively long X9.42 DH keys or checking excessively long X9.42 DH keys or parameters may be very slow"
+    },
+    {
+      "cve": "CVE-2024-2408",
+      "cwe": {
+        "id": "CWE-385",
+        "name": "Covert Timing Channel"
+      },
+      "discovery_date": "2024-03-19T00:00:00+00:00",
+      "ids": [
+        {
+          "system_name": "Red Hat Bugzilla ID",
+          "text": "2270358"
+        }
+      ],
+      "notes": [
+        {
+          "category": "description",
+          "text": "The RSA decryption implementation using PKCS#1 v1.5 padding in OpenSSL is vulnerable to a timing side-channel attack known as the Marvin Attack. This vulnerability arises because the execution time of the openssl_private_decrypt() function in PHP with OpenSSL varies based on whether a valid message is returned. This flaw allows an attacker to use these timing differences to decrypt captured ciphertexts or forge signatures, compromising the security of the encrypted data. \r\n\r\nThe vulnerability has been demonstrated through statistical analysis of execution times, confirming the presence of a side channel that can be leveraged in a Bleichenbacher-style attack.",
+          "title": "Vulnerability description"
+        },
+        {
+          "category": "summary",
+          "text": "php: potential exposure to Marvin attack via unsafe implementation of RSA decryption API",
+          "title": "Vulnerability summary"
+        },
+        {
+          "category": "other",
+          "text": "The severity of this vulnerability is considered Moderate rather than Important due to the specific conditions required for exploitation and the complexity involved in executing the attack. While the timing side-channel can potentially be used to decrypt ciphertexts or forge signatures, it necessitates a high degree of precision and a large number of measurements to discern the timing differences accurately. Additionally, the attack requires the ability to send numerous crafted ciphertexts to the decryption function and accurately measure the response times, which might not be feasible in all environments. Therefore, while the vulnerability poses a real threat, its practical exploitation is significantly constrained by these technical challenges.",
+          "title": "Statement"
+        },
+        {
+          "category": "general",
+          "text": "The CVSS score(s) listed for this vulnerability do not reflect the associated product's status, and are included for informational purposes to better understand the severity of this vulnerability.",
+          "title": "CVSS score applicability"
+        }
+      ],
+      "product_status": {
+        "fixed": [
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+          "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+          "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+        ]
+      },
+      "references": [
+        {
+          "category": "self",
+          "summary": "Canonical URL",
+          "url": "https://access.redhat.com/security/cve/CVE-2024-2408"
+        },
+        {
+          "category": "external",
+          "summary": "RHBZ#2270358",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2270358"
+        },
+        {
+          "category": "external",
+          "summary": "https://www.cve.org/CVERecord?id=CVE-2024-2408",
+          "url": "https://www.cve.org/CVERecord?id=CVE-2024-2408"
+        },
+        {
+          "category": "external",
+          "summary": "https://nvd.nist.gov/vuln/detail/CVE-2024-2408",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-2408"
+        },
+        {
+          "category": "external",
+          "summary": "https://github.com/php/php-src/security/advisories/GHSA-hh26-4ppw-5864",
+          "url": "https://github.com/php/php-src/security/advisories/GHSA-hh26-4ppw-5864"
+        }
+      ],
+      "release_date": "2024-06-07T00:00:00+00:00",
+      "remediations": [
+        {
+          "category": "vendor_fix",
+          "date": "2023-12-19T09:57:28+00:00",
+          "details": "For details on how to apply this update, which includes the changes described in this advisory, refer to:\n\nhttps://access.redhat.com/articles/11258\n\nFor the update to take effect, all services linked to the OpenSSL library must be restarted, or the system rebooted.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ],
+          "restart_required": {
+            "category": "none"
+          },
+          "url": "https://access.redhat.com/errata/RHSA-2023:7877"
+        },
+        {
+          "category": "workaround",
+          "details": "Mitigation for this issue is either not available or the currently available options don't meet the Red Hat Product Security criteria comprising ease of use and deployment, applicability to widespread installation base or stability.",
+          "product_ids": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "scores": [
+        {
+          "cvss_v3": {
+            "attackComplexity": "HIGH",
+            "attackVector": "NETWORK",
+            "availabilityImpact": "NONE",
+            "baseScore": 5.9,
+            "baseSeverity": "MEDIUM",
+            "confidentialityImpact": "HIGH",
+            "integrityImpact": "NONE",
+            "privilegesRequired": "NONE",
+            "scope": "UNCHANGED",
+            "userInteraction": "NONE",
+            "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+            "version": "3.1"
+          },
+          "products": [
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.src",
+            "BaseOS-8.9.0.Z.MAIN:openssl-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-debugsource-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-devel-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.i686",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-libs-debuginfo-1:1.1.1k-12.el8_9.x86_64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.aarch64",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.ppc64le",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.s390x",
+            "BaseOS-8.9.0.Z.MAIN:openssl-perl-1:1.1.1k-12.el8_9.x86_64"
+          ]
+        }
+      ],
+      "threats": [
+        {
+          "category": "impact",
+          "details": "Moderate"
+        }
+      ],
+      "title": "php: potential exposure to Marvin attack via unsafe implementation of RSA decryption API"
+    }
+  ]
+}
