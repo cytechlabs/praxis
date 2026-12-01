@@ -67,7 +67,9 @@ MAX_REPORTED_PACKAGES = 10
 # Package manager commands by distro family
 PKG_COMMANDS = {
     "apt": {
-        "list_installed": "dpkg-query -W -f='${Package}\\t${Version}\\t${Status}\\n' | grep 'install ok installed'",
+        # Architecture and the source package are collected with each binary so
+        # vendor advisories keyed by source package can be mapped to it.
+        "list_installed": "dpkg-query -W -f='${Package}\\t${Version}\\t${Status}\\t${Architecture}\\t${Source}\\n' | grep 'install ok installed'",
         # The parsed commands run in the C locale: the refresh and listing
         # parsers read apt's untranslated progress, error and "upgradable from"
         # text, which a host's configured language would otherwise rewrite.
@@ -90,8 +92,10 @@ PKG_COMMANDS = {
         "install_version": "DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades {packages}",
     },
     "yum": {
-        "list_installed": "rpm -qa --queryformat '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{INSTALLTIME:date}\\n'",
-        "check_updates": "yum check-update 2>/dev/null || true",
+        "list_installed": "rpm -qa --queryformat '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{INSTALLTIME:date}\\t%{EPOCH}\\t%{ARCH}\\t%{SOURCERPM}\\n'",
+        # check-update exits 100 when updates exist; that is success. Any other
+        # nonzero exit is a failed listing and is reported as one.
+        "check_updates": 'yum check-update 2>/dev/null; rc=$?; [ "$rc" -eq 100 ] && rc=0; exit "$rc"',
         "check_security": "yum updateinfo list security 2>/dev/null || true",
         "apply_update": "yum update -y {packages}",
         "apply_all": "yum update -y",
@@ -102,8 +106,8 @@ PKG_COMMANDS = {
         "install_version": "yum downgrade -y {packages}",
     },
     "dnf": {
-        "list_installed": "rpm -qa --queryformat '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{INSTALLTIME:date}\\n'",
-        "check_updates": "dnf check-update 2>/dev/null || true",
+        "list_installed": "rpm -qa --queryformat '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{INSTALLTIME:date}\\t%{EPOCH}\\t%{ARCH}\\t%{SOURCERPM}\\n'",
+        "check_updates": 'dnf check-update 2>/dev/null; rc=$?; [ "$rc" -eq 100 ] && rc=0; exit "$rc"',
         "check_security": "dnf updateinfo list security 2>/dev/null || true",
         "apply_update": "dnf update -y {packages}",
         "apply_all": "dnf update -y",
@@ -705,6 +709,64 @@ class PackageService:
         self.db.commit()
         return self.get_apt_metadata(system_id)
 
+    @staticmethod
+    def _update_listing_state(
+        pkg_manager: str,
+        update_result: Dict[str, Any],
+        listing_ok: bool,
+        apt_state: str,
+    ) -> str:
+        """Whether the available-updates listing can vouch for the host's
+        repository candidates: ``fresh`` only when it succeeded against verified
+        metadata, ``unverified`` when it ran on cached or partial APT lists, and
+        ``failed`` otherwise."""
+        if pkg_manager == "apt":
+            if apt_state == APT_FRESH and listing_ok:
+                return "fresh"
+            return (
+                "failed" if apt_state == APT_FAILED or not listing_ok else "unverified"
+            )
+        clean = (
+            listing_ok
+            and PackageService._exited_cleanly(update_result)
+            and not update_result.get("truncated")
+        )
+        return "fresh" if clean else "failed"
+
+    def _record_update_listing(
+        self, system_id: int, observed_at: datetime, state: str
+    ) -> None:
+        """Persist the latest listing observation, ordered by observation time
+        like the APT metadata record: only a ``fresh`` observation advances
+        ``update_listing_observed_at``, and older evidence never overwrites a
+        newer check."""
+        self.db.execute(
+            sql_update(System)
+            .where(
+                System.id == system_id,
+                or_(
+                    System.update_listing_checked_at.is_(None),
+                    System.update_listing_checked_at <= observed_at,
+                ),
+            )
+            .values(update_listing_state=state, update_listing_checked_at=observed_at)
+            .execution_options(synchronize_session=False)
+        )
+        if state == "fresh":
+            self.db.execute(
+                sql_update(System)
+                .where(
+                    System.id == system_id,
+                    or_(
+                        System.update_listing_observed_at.is_(None),
+                        System.update_listing_observed_at < observed_at,
+                    ),
+                )
+                .values(update_listing_observed_at=observed_at)
+                .execution_options(synchronize_session=False)
+            )
+        self.db.commit()
+
     def get_apt_metadata(self, system_id: int) -> Dict[str, Any]:
         """Latest stored APT metadata observation for one host."""
         row = (
@@ -869,6 +931,13 @@ class PackageService:
         updates_found, listing_ok, apt_state, apt_detail = self._reconcile_updates(
             system_id, pkg_manager, update_result, apt_state, apt_detail
         )
+        self._record_update_listing(
+            system_id,
+            observed_at,
+            self._update_listing_state(
+                pkg_manager, update_result, listing_ok, apt_state
+            ),
+        )
 
         apt_metadata = None
         if is_apt:
@@ -880,6 +949,12 @@ class PackageService:
         # timestamp the package rows were stamped with above.
         system.last_audited = scanned_at
         self.db.commit()
+
+        # Inventory changed: re-evaluate the host against stored advisories.
+        # Best effort and isolated, so a failure never fails the scan.
+        from .patch_advisory_service import recompute_host_after_inventory_change
+
+        recompute_host_after_inventory_change(self.db, system_id)
 
         unverified = is_apt and apt_state != APT_FRESH
         self._notify_package_scan(system, len(packages), updates_found, unverified)
@@ -955,7 +1030,11 @@ class PackageService:
         listing_ok = (
             self._apt_list_ok(update_result)
             if is_apt
-            else self._ssh_result_ok(update_result)
+            else (
+                self._ssh_result_ok(update_result)
+                and self._exited_cleanly(update_result)
+                and not update_result.get("truncated")
+            )
         )
         if listing_ok and is_apt and apt_state != APT_FRESH:
             # The listing came from lists no refresh vouched for, so it cannot
@@ -967,10 +1046,17 @@ class PackageService:
                 .count()
             )
         elif listing_ok:
-            updates = self._parse_available_updates(
+            updates = self._parse_available_updates_detailed(
                 update_result["stdout"], pkg_manager
             )
-            updates_found = self._upsert_updates(system_id, updates, pkg_manager)
+            updates_found = self._upsert_updates(
+                system_id,
+                updates,
+                pkg_manager,
+                observed_at=datetime.utcnow(),
+                listing_state="fresh",
+                source="listing",
+            )
         else:
             updates_found = 0
             # The previous candidate rows are left in place as last-known data.
@@ -1009,6 +1095,54 @@ class PackageService:
             severity="warning" if unverified else "info",
         )
 
+    @staticmethod
+    def _deb_identity(
+        name: str, version: str, arch: Optional[str], source: Optional[str]
+    ) -> Dict[str, Any]:
+        """Architecture and source package for a dpkg row.
+
+        ``${Source}`` is empty when the source package shares the binary's name
+        and version, and ``name (version)`` when the version differs (a binNMU).
+        Fields the host did not report stay ``None`` so the stored value means
+        "not collected", never a guess.
+        """
+        out: Dict[str, Any] = {"architecture": (arch or "").strip() or None}
+        if source is None:
+            out["source_name"] = None
+            out["source_version"] = None
+            return out
+        text = source.strip()
+        match = re.match(r"^(\S+)(?:\s+\(([^)]+)\))?$", text) if text else None
+        if match:
+            out["source_name"] = match.group(1)
+            out["source_version"] = match.group(2) or version
+        else:
+            out["source_name"] = name
+            out["source_version"] = version
+        return out
+
+    @staticmethod
+    def _rpm_identity(
+        epoch: Optional[str], arch: Optional[str], srpm: Optional[str]
+    ) -> Dict[str, Any]:
+        """Epoch, architecture and source RPM name for an rpm row."""
+        out: Dict[str, Any] = {
+            "architecture": (arch or "").strip() or None,
+            "epoch": None,
+            "source_name": None,
+            "source_version": None,
+        }
+        text = (epoch or "").strip()
+        if text == "(none)":
+            out["epoch"] = 0
+        elif text.isdigit():
+            out["epoch"] = int(text)
+        source = (srpm or "").strip()
+        match = re.match(r"^(.+)-[^-]+-[^-]+\.src\.rpm$", source)
+        if match:
+            out["source_name"] = match.group(1)
+        return out
+
     def _parse_installed_packages(
         self, output: str, pkg_manager: str
     ) -> List[Dict[str, str]]:
@@ -1020,27 +1154,47 @@ class PackageService:
                 continue
 
             if pkg_manager == "apt":
-                # Format: name\tversion\tinstall ok installed
+                # Format: name\tversion\tstatus\tarchitecture\tsource
                 parts = line.split("\t")
                 if len(parts) >= 2:
-                    packages.append(
-                        {
-                            "name": parts[0].strip(),
-                            "version": parts[1].strip(),
-                            "type": "deb",
-                        }
+                    entry = {
+                        "name": parts[0].strip(),
+                        "version": parts[1].strip(),
+                        "type": "deb",
+                    }
+                    entry.update(
+                        self._deb_identity(
+                            entry["name"],
+                            entry["version"],
+                            parts[3] if len(parts) > 3 else None,
+                            # A trailing empty ${Source} is stripped with the
+                            # output's trailing whitespace; it was reported,
+                            # as empty, whenever the architecture was.
+                            (
+                                parts[4]
+                                if len(parts) > 4
+                                else ("" if len(parts) > 3 else None)
+                            ),
+                        )
                     )
+                    packages.append(entry)
             elif pkg_manager in ("yum", "dnf"):
-                # Format: name\tversion-release\tinstall_date
+                # Format: name\tversion-release\tinstall_date\tepoch\tarch\tsrpm
                 parts = line.split("\t")
                 if len(parts) >= 2:
-                    packages.append(
-                        {
-                            "name": parts[0].strip(),
-                            "version": parts[1].strip(),
-                            "type": "rpm",
-                        }
+                    entry = {
+                        "name": parts[0].strip(),
+                        "version": parts[1].strip(),
+                        "type": "rpm",
+                    }
+                    entry.update(
+                        self._rpm_identity(
+                            parts[3] if len(parts) > 3 else None,
+                            parts[4] if len(parts) > 4 else None,
+                            parts[5] if len(parts) > 5 else None,
+                        )
                     )
+                    packages.append(entry)
 
         return packages
 
@@ -1048,16 +1202,32 @@ class PackageService:
         self, output: str, pkg_manager: str
     ) -> List[Dict[str, str]]:
         """Parse available updates output into structured data."""
-        updates = []
+        keep = ("name", "available_version", "current_version", "type")
+        return [
+            {key: upd[key] for key in keep}
+            for upd in self._parse_available_updates_detailed(output, pkg_manager)
+        ]
+
+    def _parse_available_updates_detailed(
+        self, output: str, pkg_manager: str
+    ) -> List[Dict[str, Any]]:
+        """Parse available updates with the candidate's own identity.
+
+        ``arch`` is the candidate architecture the listing reported and ``epoch``
+        the candidate's own epoch (RPM only; a Debian version carries its epoch
+        inside the version string). Neither is ever taken from the installed
+        package.
+        """
+        updates: List[Dict[str, Any]] = []
 
         for line in output.strip().split("\n"):
             if not line.strip():
                 continue
 
             if pkg_manager == "apt":
-                # Format: package/source version [upgradable from: old_version]
+                # Format: package/source version arch [upgradable from: old_version]
                 match = re.match(
-                    r"^(\S+)/\S+\s+(\S+)\s+\S+\s+\[upgradable from: (\S+)\]", line
+                    r"^(\S+)/\S+\s+(\S+)\s+(\S+)\s+\[upgradable from: (\S+)\]", line
                 )
                 if match:
                     name = match.group(1)
@@ -1066,25 +1236,34 @@ class PackageService:
                         {
                             "name": name,
                             "available_version": match.group(2),
-                            "current_version": match.group(3),
+                            "current_version": match.group(4),
                             "type": update_type,
+                            "arch": match.group(3),
+                            "epoch": None,
                         }
                     )
             elif pkg_manager in ("yum", "dnf"):
                 # Format: package.arch  version  repo
                 parts = line.split()
                 if len(parts) >= 2:
-                    name = parts[0].rsplit(".", 1)[0]  # strip .arch
+                    name, _, arch = parts[0].rpartition(".")
+                    if not name:
+                        name, arch = parts[0], ""
                     version = parts[1]
-                    # Strip epoch prefix (e.g. "2:9.1.083" -> "9.1.083")
+                    # The listing prints the epoch only when it is not zero
+                    # (e.g. "2:9.1.083"); the stored version is epoch-free.
+                    epoch = 0
                     if ":" in version:
-                        version = version.split(":", 1)[1]
+                        prefix, version = version.split(":", 1)
+                        epoch = int(prefix) if prefix.isdigit() else None
                     updates.append(
                         {
                             "name": name,
                             "available_version": version,
                             "current_version": "",
                             "type": "normal",
+                            "arch": arch or None,
+                            "epoch": epoch,
                         }
                     )
 
@@ -1151,6 +1330,15 @@ class PackageService:
 
         return updates, unreadable
 
+    @staticmethod
+    def _apply_identity(pkg: Package, data: Dict[str, Any]) -> None:
+        """Record the identity fields a scan reported. A field the host did not
+        report keeps its previous value instead of being cleared."""
+        for field in ("architecture", "epoch", "source_name", "source_version"):
+            value = data.get(field)
+            if value is not None and getattr(pkg, field) != value:
+                setattr(pkg, field, value)
+
     def _upsert_packages(
         self,
         system_id: int,
@@ -1170,24 +1358,42 @@ class PackageService:
         added = 0
         updated = 0
 
-        existing = {
-            p.name: p
-            for p in self.db.query(Package).filter(Package.system_id == system_id).all()
-        }
+        # One row per (name, architecture): a multilib host keeps both builds.
+        # A row recorded before architectures were collected has none and is
+        # adopted by the first scan that reports one for that name.
+        existing: Dict[Tuple[str, str], Package] = {}
+        for row in self.db.query(Package).filter(Package.system_id == system_id).all():
+            existing[(row.name, row.architecture or "")] = row
 
-        scanned_names = {pkg_data["name"] for pkg_data in packages}
-
+        seen: Set[Tuple[str, str]] = set()
         for pkg_data in packages:
-            if pkg_data["name"] in existing:
-                pkg = existing[pkg_data["name"]]
+            arch = pkg_data.get("architecture") or ""
+            key = (pkg_data["name"], arch)
+            pkg = existing.get(key)
+            if pkg is None and arch and (pkg_data["name"], "") in existing:
+                key_legacy = (pkg_data["name"], "")
+                if key_legacy not in seen:
+                    pkg = existing[key_legacy]
+                    del existing[key_legacy]
+                    existing[key] = pkg
+            if pkg is None and not arch:
+                # A collector that reports no architecture updates the one row
+                # that already holds this name instead of replacing it.
+                same_name = [k for k in existing if k[0] == pkg_data["name"]]
+                if len(same_name) == 1:
+                    key = same_name[0]
+                    pkg = existing[key]
+            if pkg is not None:
+                seen.add(key)
                 if pkg.installed_version != pkg_data["version"]:
                     # Real version change: count it and bump updated_at.
                     pkg.installed_version = pkg_data["version"]
                     pkg.updated_at = scanned_at
                     updated += 1
-                # Observed this scan — refresh freshness whether or not the version
+                # Observed this scan - refresh freshness whether or not the version
                 # changed, but do NOT inflate the updated count for a mere refresh.
                 pkg.last_audited = scanned_at
+                self._apply_identity(pkg, pkg_data)
             else:
                 pkg = Package(
                     system_id=system_id,
@@ -1198,12 +1404,15 @@ class PackageService:
                     created_at=scanned_at,
                     updated_at=scanned_at,
                 )
+                self._apply_identity(pkg, pkg_data)
                 self.db.add(pkg)
+                existing[key] = pkg
+                seen.add(key)
                 added += 1
 
         removed = 0
-        for name, pkg in existing.items():
-            if name not in scanned_names:
+        for key, pkg in list(existing.items()):
+            if key not in seen:
                 self.db.query(PackageUpdate).filter(
                     PackageUpdate.package_id == pkg.id
                 ).delete()
@@ -1213,24 +1422,60 @@ class PackageService:
         self.db.commit()
         return added, updated
 
+    def _package_index(
+        self, system_id: int
+    ) -> Tuple[Dict[Tuple[str, str], Package], Dict[str, List[Package]]]:
+        """Installed packages by ``(name, architecture)`` and by name."""
+        by_key: Dict[Tuple[str, str], Package] = {}
+        by_name: Dict[str, List[Package]] = {}
+        for row in self.db.query(Package).filter(Package.system_id == system_id).all():
+            by_key[(row.name, row.architecture or "")] = row
+            by_name.setdefault(row.name, []).append(row)
+        return by_key, by_name
+
+    @staticmethod
+    def _match_package(
+        index: Tuple[Dict[Tuple[str, str], Package], Dict[str, List[Package]]],
+        name: str,
+        arch: Optional[str],
+    ) -> Optional[Package]:
+        """The installed row a candidate is for: the same architecture when the
+        listing names one, otherwise the only row of that name. An ambiguous
+        name without an architecture matches nothing rather than guessing."""
+        by_key, by_name = index
+        if arch and (name, arch) in by_key:
+            return by_key[(name, arch)]
+        rows = by_name.get(name, [])
+        if arch:
+            legacy = [r for r in rows if not r.architecture]
+            return legacy[0] if len(legacy) == 1 else None
+        return rows[0] if len(rows) == 1 else None
+
     def _upsert_updates(
-        self, system_id: int, updates: List[Dict[str, str]], pkg_manager: str
+        self,
+        system_id: int,
+        updates: List[Dict[str, Any]],
+        pkg_manager: str,
+        observed_at: Optional[datetime] = None,
+        listing_state: Optional[str] = None,
+        source: Optional[str] = None,
     ) -> int:
-        """Insert or update available updates. Returns count of updates found."""
+        """Insert or update available updates. Returns count of updates found.
+
+        Each row records the candidate's own epoch and architecture and the
+        provenance of the listing that produced it.
+        """
         # Clear old updates for this system
         self.db.query(PackageUpdate).filter(
             PackageUpdate.system_id == system_id
         ).delete()
         self.db.flush()
 
+        index = self._package_index(system_id)
+        stamp = observed_at or datetime.utcnow()
         count = 0
         for upd in updates:
-            # Find the matching package
-            pkg = (
-                self.db.query(Package)
-                .filter(Package.system_id == system_id, Package.name == upd["name"])
-                .first()
-            )
+            pkg = self._match_package(index, upd["name"], upd.get("arch"))
             if not pkg:
                 continue
 
@@ -1238,6 +1483,11 @@ class PackageService:
                 package_id=pkg.id,
                 system_id=system_id,
                 available_version=upd["available_version"],
+                available_epoch=upd.get("epoch"),
+                available_arch=upd.get("arch"),
+                observed_at=stamp,
+                listing_state=listing_state,
+                source=source,
                 update_type=upd.get("type", "normal"),
                 discovered_on=datetime.utcnow(),
             )
@@ -1324,8 +1574,16 @@ class PackageService:
                 unreadable_rows,
             )
 
+        # Only a security listing taken against freshly verified APT metadata can
+        # vouch for the candidate it reports; every other security listing is a
+        # partial view and is recorded as unverified.
+        security_state = "fresh" if is_apt and apt_state == APT_FRESH else "unverified"
         updates_found, unmatched = self._upsert_security_updates(
-            system_id, updates, pkg_manager
+            system_id,
+            updates,
+            pkg_manager,
+            listing_state=security_state,
+            observed_at=observed_at,
         )
         if updates and not updates_found:
             # Every reported package is absent from this host's inventory, so
@@ -1434,7 +1692,7 @@ class PackageService:
         """
         if pkg_manager in ("yum", "dnf"):
             return self._parse_rpm_security_updates(output)
-        updates = self._parse_available_updates(output, pkg_manager)
+        updates = self._parse_available_updates_detailed(output, pkg_manager)
         if pkg_manager == "apt":
             updates = [u for u in updates if u["type"] == "security"]
         for upd in updates:
@@ -1518,7 +1776,13 @@ class PackageService:
         return summary
 
     def _upsert_security_updates(
-        self, system_id: int, updates: List[Dict[str, str]], pkg_manager: str
+        self,
+        system_id: int,
+        updates: List[Dict[str, str]],
+        pkg_manager: str,
+        *,
+        listing_state: str = "unverified",
+        observed_at: Optional[datetime] = None,
     ) -> Tuple[int, List[str]]:
         """Store security updates.
 
@@ -1527,27 +1791,33 @@ class PackageService:
         linked to a package row, so the caller reports them rather than letting
         them disappear into a zero count.
 
-        A package can be reported once per advisory and once per architecture
-        while the inventory holds a single row per package name, so the last
-        reported version for a name wins and the count stays equal to the number
-        of stored rows.
+        A security listing is a subset of the full candidate listing and may run
+        against cached metadata, so it never replaces a candidate that a
+        verified full listing recorded: that row keeps its identity and
+        provenance and is only marked as a security update. A package can be
+        reported once per advisory, so the last report for a (name,
+        architecture) wins.
         """
         count = 0
         unmatched: Set[str] = set()
-        by_package: Dict[str, Dict[str, str]] = {}
+        stamp = observed_at or datetime.utcnow()
+        by_package: Dict[Tuple[str, str], Dict[str, str]] = {}
         for upd in updates:
-            by_package[upd["name"]] = upd
+            by_package[(upd["name"], upd.get("arch") or "")] = upd
 
+        index = self._package_index(system_id)
         for upd in by_package.values():
-            pkg = (
-                self.db.query(Package)
-                .filter(Package.system_id == system_id, Package.name == upd["name"])
-                .first()
-            )
+            pkg = self._match_package(index, upd["name"], upd.get("arch"))
             if not pkg:
                 unmatched.add(upd["name"])
                 continue
 
+            epoch = upd.get("epoch")
+            candidate_epoch = (
+                int(epoch)
+                if isinstance(epoch, str) and epoch.isdigit()
+                else (0 if epoch == "" and pkg_manager in ("yum", "dnf") else None)
+            )
             existing = (
                 self.db.query(PackageUpdate)
                 .filter(
@@ -1556,19 +1826,34 @@ class PackageService:
                 )
                 .first()
             )
-            if existing:
+            if existing and (
+                existing.source == "listing" and existing.listing_state == "fresh"
+            ):
+                existing.update_type = "security"
+            elif existing:
                 existing.available_version = upd["available_version"]
+                existing.available_epoch = candidate_epoch
+                existing.available_arch = upd.get("arch") or None
+                existing.observed_at = stamp
+                existing.listing_state = listing_state
+                existing.source = "security_scan"
                 existing.update_type = "security"
                 existing.discovered_on = datetime.utcnow()
             else:
-                update = PackageUpdate(
-                    package_id=pkg.id,
-                    system_id=system_id,
-                    available_version=upd["available_version"],
-                    update_type="security",
-                    discovered_on=datetime.utcnow(),
+                self.db.add(
+                    PackageUpdate(
+                        package_id=pkg.id,
+                        system_id=system_id,
+                        available_version=upd["available_version"],
+                        available_epoch=candidate_epoch,
+                        available_arch=upd.get("arch") or None,
+                        observed_at=stamp,
+                        listing_state=listing_state,
+                        source="security_scan",
+                        update_type="security",
+                        discovered_on=datetime.utcnow(),
+                    )
                 )
-                self.db.add(update)
             count += 1
 
         self.db.commit()

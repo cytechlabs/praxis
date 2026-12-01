@@ -1526,6 +1526,9 @@ def compute_advisory_index(db: Session) -> Dict[int, _AdvisoryFacts]:
             PatchAdvisory,
             PatchAdvisory.id == PatchAdvisoryHostApplicability.advisory_id,
         )
+        # A withdrawn advisory contributes nothing, from the moment it is
+        # withdrawn and before its hosts are reassessed.
+        .filter(PatchAdvisory.withdrawn_at.is_(None))
         .all()
     )
 

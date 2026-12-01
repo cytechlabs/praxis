@@ -32,6 +32,11 @@ class PatchAdvisoryFixedPackageRead(BaseModel):
     distro_release: str
     package_name: str
     fixed_version: Optional[str] = None
+    package_kind: str = "binary"
+    arch: str = ""
+    vendor_state: str = "fixed"
+    backport: Optional[str] = None
+    evidence: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
 
@@ -63,6 +68,11 @@ class PatchAdvisoryRead(BaseModel):
     external_refs: Optional[List[str]] = None
     raw: Optional[Dict[str, Any]] = None
     digest: str
+    origin: str = "manual"
+    source_revision: Optional[str] = None
+    withdrawn_at: Optional[datetime] = None
+    vendor_observed_at: Optional[datetime] = None
+    withdrawn_reason: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -92,11 +102,15 @@ class HostAdvisoryRowRead(BaseModel):
     advisory_id: int
     fixed_package_id: Optional[int] = None
     package_name: str
+    package_arch: Optional[str] = None
     installed_version: Optional[str] = None
     required_version: Optional[str] = None
     state: str
     reason: Optional[str] = None
     evaluated_at: datetime
+    advisory_revision: Optional[str] = None
+    # Separate vendor, repository and installed evidence behind ``state``.
+    evidence: Optional[Dict[str, Any]] = None
     advisory: PatchAdvisoryRead
 
     class Config:
@@ -236,3 +250,28 @@ class AdvisoryImportResponse(BaseModel):
 
     run: PatchAdvisoryImportRunRead
     outcomes: List[AdvisoryImportOutcomeRead]
+
+
+# ---------------------------------------------------------------------------
+# Assessment summary (activity menu)
+# ---------------------------------------------------------------------------
+
+
+class AssessmentSummaryRead(BaseModel):
+    """Affected coverage and the last completed assessment.
+
+    ``coverage_ratio`` is the share of in-scope hosts with usable distro and
+    release facts, the hosts an assessment can say anything about. Hosts
+    without facts are neither affected nor clear; they are not counted as
+    assessed.
+    """
+
+    hosts_total: int
+    hosts_assessed: int
+    hosts_affected: int
+    hosts_unknown: int
+    findings: Dict[str, int]
+    awaiting_vendor_fix: int
+    coverage_ratio: Optional[float] = None
+    last_assessment_at: Optional[datetime] = None
+    feeds: List[Dict[str, Any]] = []

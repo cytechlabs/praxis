@@ -60,23 +60,30 @@ def _advisory_to_read(advisory: PatchAdvisory) -> dict:
         "external_refs": list(advisory.external_refs or []) or None,
         "raw": advisory.raw,
         "digest": advisory.digest,
+        "origin": advisory.origin,
+        "source_revision": advisory.source_revision,
+        "withdrawn_at": advisory.withdrawn_at,
+        "withdrawn_reason": advisory.withdrawn_reason,
         "created_at": advisory.created_at,
         "updated_at": advisory.updated_at,
     }
 
 
-def _row_to_read(row, advisory: PatchAdvisory) -> dict:
+def _row_to_read(row, advisory: PatchAdvisory, evidence=None) -> dict:
     return {
         "id": row.id,
         "system_id": row.system_id,
         "advisory_id": row.advisory_id,
         "fixed_package_id": row.fixed_package_id,
         "package_name": row.package_name,
+        "package_arch": row.package_arch or None,
         "installed_version": row.installed_version,
         "required_version": row.required_version,
         "state": row.state,
         "reason": row.reason,
         "evaluated_at": row.evaluated_at,
+        "advisory_revision": row.advisory_revision,
+        "evidence": evidence,
         "advisory": _advisory_to_read(advisory),
     }
 
@@ -194,6 +201,7 @@ def list_host_advisories(
         .filter(PatchAdvisory.id.in_(advisory_ids))
         .all()
     }
+    evidence = patch_advisory_service.build_host_evidence(db, system_id, rows)
     out = []
     for r in rows:
         adv = advisories.get(r.advisory_id)
@@ -202,7 +210,7 @@ def list_host_advisories(
             # advisory (CASCADE would normally remove it; surfaces
             # only in race conditions). Skip rather than 500.
             continue
-        out.append(_row_to_read(r, adv))
+        out.append(_row_to_read(r, adv, evidence.get(r.id)))
     return out
 
 

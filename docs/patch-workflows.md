@@ -21,7 +21,14 @@ Praxis separates *inventory* (what is installed and updatable, covered in [packa
 
 `Update > Patch Advisories` holds native distribution advisories - Ubuntu USN, Debian security (DSA), and Red Hat updateinfo (RHSA). Praxis joins each advisory's fixed-package targets against host facts and installed packages to compute **per-host applicability** (`applicable` / `fixed` / `not_applicable` / `unknown`).
 
-Admins and maintainers populate advisories with **Import advisories**: pick a source and paste one raw native advisory object or a JSON array of them. The import records a run (status + imported/refreshed/unchanged/error counts) and recomputes applicability for affected hosts. A host showing `unknown` usually means its facts are missing - recompute after a facts refresh.
+Advisories arrive two ways, and both feed the same applicability engine:
+
+- **Advisory feeds** refresh the Debian Security Tracker, Ubuntu USN OVAL and Red Hat CSAF advisories from the publishers on a schedule or with **Sync now**. Feeds are off by default, show how fresh each source is, and respect offline mode. See [advisory feeds](advisory-feeds.md).
+- **Import advisories** works with no network: pick a source and paste one raw native advisory object, a JSON array of them, or a Red Hat CSAF document downloaded from the publisher. The import records a run (status + imported/refreshed/unchanged/error counts) and recomputes applicability for affected hosts.
+
+Each host finding separates the **vendor release** statement, the **repository candidate** the host's own repositories offer, and the **installed revision**. A finding the vendor confirms but has not yet fixed stays `applicable` (awaiting the vendor fix) and becomes eligible on the next refresh once a fix is published; it is not `unknown`. A host showing `unknown` has insufficient evidence, and the reason is shown - usually missing facts or inventory, which a facts refresh or package scan resolves.
+
+A security-only plan selects a publisher finding only when the host's own repository offers the vendor fix. A package is patched by name, which also upgrades every installed architecture of it, so when another architecture of the same package is unknown or has not been assessed, the package is left unselected with that reason. A withdrawn advisory drops out of a plan preview, the host's findings, every count and smart groups that match on advisory fields immediately, before the host is reassessed. When a publisher corrects an advisory (for example raising the fix from revision 2 to 3), a host's earlier finding is not selected while the host waits for reassessment, and after reassessment it is judged against the corrected fix.
 
 ## Update plans, rings, and waves
 

@@ -16,6 +16,7 @@ import type { LucideIcon } from 'lucide-react';
 import { apiFetch } from '@/utils/api';
 import { useAuth } from '@/context/AuthContext';
 import { eventVariant, eventTextClass } from '@/utils/eventPresentation';
+import AdvisoryAssessmentSummary from '@/components/patch-advisories/AdvisoryAssessmentSummary';
 
 interface FeedItem {
   id: string;
@@ -182,6 +183,18 @@ const ActivitySidebar: React.FC = () => {
               >
                 <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
               </button>
+            </div>
+
+            {/* Fleet advisory coverage and the last completed assessment, limited
+                server-side to the hosts this user may see. */}
+            <div className="px-3 pt-3" data-testid="activity-advisory-assessment">
+              <Link
+                href="/patch-advisories/all"
+                className="mb-1.5 block text-[10px] uppercase tracking-wider text-content-subtle font-medium hover:text-content"
+              >
+                Advisory assessment
+              </Link>
+              <AdvisoryAssessmentSummary compact />
             </div>
 
             <div className="flex-1 overflow-y-auto px-1.5 py-2">

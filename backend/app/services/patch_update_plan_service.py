@@ -88,6 +88,7 @@ from . import (
 )
 from .audit_event_service import safe_emit
 from .content_profile_service import ContentProfileService
+from .patch_advisory_service import build_host_evidence
 from .patch_policy_service import RESOLUTION_NO_POLICY, EffectivePolicyConflict
 from .patch_ring_service import STATUS_CONFLICT, STATUS_NO_RING, STATUS_RESOLVED
 
@@ -1046,6 +1047,9 @@ def _select_security_only(
         .filter(
             PatchAdvisoryHostApplicability.system_id == system_id,
             PatchAdvisoryHostApplicability.state == "applicable",
+            # A withdrawn advisory stops counting at once, before the host is
+            # recomputed and its stale rows are removed.
+            PatchAdvisory.withdrawn_at.is_(None),
         )
         .order_by(
             PatchAdvisoryHostApplicability.package_name.asc(),
@@ -1053,20 +1057,86 @@ def _select_security_only(
         )
         .all()
     )
+    # A package is patched by name, which reaches every installed architecture.
+    # A sibling architecture whose finding is unknown must therefore block the
+    # selection, not be swept in behind a sibling that is known to qualify.
+    unknown_siblings: Dict[Tuple[int, str], List[PatchAdvisoryHostApplicability]] = {}
+    for sibling in (
+        db.query(PatchAdvisoryHostApplicability)
+        .join(
+            PatchAdvisory,
+            PatchAdvisory.id == PatchAdvisoryHostApplicability.advisory_id,
+        )
+        .filter(
+            PatchAdvisoryHostApplicability.system_id == system_id,
+            PatchAdvisoryHostApplicability.state == "unknown",
+            PatchAdvisory.withdrawn_at.is_(None),
+        )
+    ):
+        unknown_siblings.setdefault(
+            (sibling.advisory_id, sibling.package_name), []
+        ).append(sibling)
+    evaluated = {
+        (r.advisory_id, r.package_name, r.package_arch or "")
+        for r in db.query(PatchAdvisoryHostApplicability).filter(
+            PatchAdvisoryHostApplicability.system_id == system_id
+        )
+    }
+
+    # Publisher-fed findings are admitted only on verified evidence; operator
+    # imports keep their existing rule (an applicable row with a recorded
+    # candidate).
+    evidence = build_host_evidence(
+        db, system_id, [app_row for app_row, _advisory in applicability_rows]
+    )
+    packages_by_key = {
+        (pkg.name, pkg.architecture or ""): pkg for pkg in installed_by_name.values()
+    }
+    for pkg in db.query(Package).filter(Package.system_id == system_id):
+        packages_by_key[(pkg.name, pkg.architecture or "")] = pkg
+    updates_by_package_id = {
+        upd.package_id: upd
+        for upd in db.query(PackageUpdate).filter(PackageUpdate.system_id == system_id)
+    }
 
     rows: List[Dict[str, Any]] = []
+    arch_labels: List[str] = []
     for app_row, advisory in applicability_rows:
         package_name = app_row.package_name
-        installed_pkg = installed_by_name.get(package_name)
-        update_pair = update_by_name.get(package_name)
+        installed_pkg = packages_by_key.get(
+            (package_name, app_row.package_arch or "")
+        ) or installed_by_name.get(package_name)
+        update_row = (
+            updates_by_package_id.get(installed_pkg.id)
+            if installed_pkg is not None
+            else None
+        )
+        if update_row is None and not app_row.package_arch:
+            pair = update_by_name.get(package_name)
+            update_row = pair[0] if pair is not None else None
         installed_version = (
             installed_pkg.installed_version if installed_pkg is not None else None
         )
-        available_version = (
-            update_pair[0].available_version if update_pair is not None else None
-        )
+        available_version = update_row.available_version if update_row else None
 
-        if update_pair is None:
+        details_message = None
+        qualification = None
+        if advisory.origin == "feed":
+            qualification = _feed_candidate_verdict(
+                app_row, evidence.get(app_row.id), installed_pkg
+            )
+            if qualification["qualifies"]:
+                state = SELECTION_STATE_SELECTED
+                reason = SELECTION_REASON_POLICY_SECURITY_ADVISORY
+            else:
+                state = SELECTION_STATE_UNRESOLVABLE
+                reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
+                details_message = (
+                    f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
+                    f"is applicable to {package_name!r} but is not selected: "
+                    f"{qualification['reason']}"
+                )
+        elif update_row is None:
             state = SELECTION_STATE_UNRESOLVABLE
             reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
             details_message = (
@@ -1077,7 +1147,24 @@ def _select_security_only(
         else:
             state = SELECTION_STATE_SELECTED
             reason = SELECTION_REASON_POLICY_SECURITY_ADVISORY
-            details_message = None
+
+        blocker = _unknown_sibling(
+            advisory,
+            app_row,
+            unknown_siblings.get((advisory.id, package_name), []),
+            [
+                arch
+                for (name, arch) in packages_by_key
+                if name == package_name and (advisory.id, name, arch) not in evaluated
+            ],
+        )
+        if blocker is not None and state == SELECTION_STATE_SELECTED:
+            state = SELECTION_STATE_UNRESOLVABLE
+            reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
+            details_message = (
+                f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
+                f"is applicable to {package_name!r} but is not selected: {blocker}"
+            )
 
         details: Dict[str, Any] = {
             "scope_kind": "security_only",
@@ -1090,6 +1177,8 @@ def _select_security_only(
             },
             "required_version": app_row.required_version,
         }
+        if qualification is not None:
+            details["eligibility"] = qualification["eligibility"]
         if details_message is not None:
             details["message"] = details_message
 
@@ -1104,7 +1193,123 @@ def _select_security_only(
                 **_advisory_snapshot(advisory),
             }
         )
-    return rows
+        arch_labels.append(app_row.package_arch or "")
+    return _merge_architectures(rows, arch_labels)
+
+
+def _unknown_sibling(
+    advisory: PatchAdvisory,
+    app_row: PatchAdvisoryHostApplicability,
+    unknown_rows: List[PatchAdvisoryHostApplicability],
+    unevaluated_arches: List[str],
+) -> Optional[str]:
+    """Why another architecture of the same package blocks this selection.
+
+    Patching by name also upgrades the sibling build, so a sibling whose finding
+    is unknown, or that has no finding at all because it was never evaluated
+    for a publisher advisory, must be settled first. Operator-imported
+    advisories keep their existing rule and only an explicit unknown blocks.
+    """
+    mine = app_row.package_arch or ""
+    for row in unknown_rows:
+        if (row.package_arch or "") != mine:
+            return (
+                f"the {row.package_arch or 'unspecified'} build of the same "
+                f"package is unknown ({row.reason or 'no verdict'})"
+            )
+    if advisory.origin == "feed":
+        for arch in sorted(unevaluated_arches):
+            if arch != mine:
+                return (
+                    f"the {arch or 'unspecified'} build of the same package "
+                    "has not been assessed for this advisory"
+                )
+    return None
+
+
+def _merge_architectures(
+    rows: List[Dict[str, Any]], arch_labels: List[str]
+) -> List[Dict[str, Any]]:
+    """One preview row per (package, advisory).
+
+    A multilib host has a finding per architecture, but a package is patched by
+    name and the preview holds one row per package and advisory. The row is
+    selected only when every architecture qualifies; otherwise it stays
+    unresolved and says which architectures do not, so a build that has no
+    qualifying candidate is never swept in behind one that does.
+    """
+    grouped: Dict[Tuple[str, Any], List[Tuple[Dict[str, Any], str]]] = {}
+    order: List[Tuple[str, Any]] = []
+    for row, arch in zip(rows, arch_labels):
+        key = (row["package_name"], row.get("advisory_id_snapshot"))
+        if key not in grouped:
+            order.append(key)
+        grouped.setdefault(key, []).append((row, arch))
+    merged: List[Dict[str, Any]] = []
+    for key in order:
+        members = grouped[key]
+        if len(members) == 1:
+            merged.append(members[0][0])
+            continue
+        failing = [(r, a) for r, a in members if r["state"] != SELECTION_STATE_SELECTED]
+        chosen = (failing or members)[0][0]
+        if failing:
+            reasons = "; ".join(
+                f"{a or 'unspecified architecture'}: "
+                f"{(r['details'].get('message') or 'not selected')}"
+                for r, a in failing
+            )
+            chosen["details"]["message"] = reasons[:1000]
+        chosen["details"]["architectures"] = sorted({a for _r, a in members if a})
+        merged.append(chosen)
+    return merged
+
+
+def _feed_candidate_verdict(
+    app_row: PatchAdvisoryHostApplicability,
+    evidence: Optional[Dict[str, Any]],
+    package: Optional[Package],
+) -> Dict[str, Any]:
+    """Whether a publisher-fed finding may be selected for patching.
+
+    It qualifies only when the finding still describes the advisory as it is now
+    (a corrected advisory leaves the old finding pending reassessment), the
+    vendor has published a fix, the package is not held, and the host's own
+    repository candidate, from a verified and recent listing, meets that fix. A
+    stale finding, a pending vendor fix, a candidate older than the fix, a stale,
+    failed or unverified observation and a held package are each excluded with
+    the reason, never selected on a guess.
+    """
+    eligibility = (evidence or {}).get("eligibility") or "unknown"
+    if eligibility == "pending_reassessment":
+        # The same current-target check the host evidence applies decided this.
+        return {
+            "qualifies": False,
+            "eligibility": eligibility,
+            "reason": ((evidence or {}).get("pending") or {}).get(
+                "reason", "the finding is waiting for reassessment"
+            ),
+        }
+    if package is not None and package.is_held:
+        return {
+            "qualifies": False,
+            "eligibility": eligibility,
+            "reason": "the package is held",
+        }
+    if eligibility == "eligible":
+        return {"qualifies": True, "eligibility": eligibility, "reason": ""}
+    repo = (evidence or {}).get("repository") or {}
+    reasons = {
+        "awaiting_vendor_fix": "the vendor has not published a fix yet",
+        "repository_behind": "no repository candidate meets the vendor fix",
+        "repository_unknown": repo.get("reason")
+        or "the repository candidate is unknown",
+    }
+    return {
+        "qualifies": False,
+        "eligibility": eligibility,
+        "reason": reasons.get(eligibility, f"eligibility is {eligibility}"),
+    }
 
 
 def _select_full(

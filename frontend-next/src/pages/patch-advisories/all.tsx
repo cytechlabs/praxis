@@ -14,6 +14,7 @@ import { useRouter } from 'next/router';
 import { Eye, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import MainLayout from '@/components/MainLayout';
+import AdvisoryAssessmentSummary from '@/components/patch-advisories/AdvisoryAssessmentSummary';
 import { useAuth } from '@/context/AuthContext';
 import { Badge, LoadingState, nativeSelectClass, PageHeader } from '@/components/ui';
 import {
@@ -27,15 +28,18 @@ import {
   type AdvisoryImportResponse,
   type AdvisorySeverity,
   type AdvisorySourceKind,
+  type AdvisoryStatusFilter,
   DISTRO_FAMILY_LABELS,
   importAdvisories,
   listAdvisoryImportRuns,
   listPatchAdvisories,
+  ORIGIN_LABELS,
   type PatchAdvisory,
   type PatchAdvisoryApiError,
   type PatchAdvisoryImportRun,
   SEVERITY_LABELS,
   SOURCE_KIND_LABELS,
+  STATUS_FILTER_LABELS,
 } from '@/services/patchAdvisoryService';
 import { useFormatTimestamp } from '@/context/TimestampPreferencesContext';
 
@@ -46,7 +50,10 @@ type Filters = {
   advisory_class: AdvisoryClass | '';
   severity: AdvisorySeverity | '';
   distro_family: AdvisoryDistroFamily | '';
+  status: AdvisoryStatusFilter;
 };
+
+const STATUS_FILTER_VALUES: AdvisoryStatusFilter[] = ['active', 'withdrawn', 'all'];
 
 const PatchAdvisoriesListPage: React.FC = () => {
   const formatTimestamp = useFormatTimestamp();
@@ -60,6 +67,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
     advisory_class: '',
     severity: '',
     distro_family: '',
+    status: 'active',
   });
 
   // PRA-239: operator import panel state.
@@ -93,7 +101,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
   useEffect(() => {
     if (!router.isReady) return;
     const q = router.query;
-    const fromQuery = (k: keyof Filters): string => {
+    const fromQuery = (k: string): string => {
       const v = q[k];
       if (Array.isArray(v)) return v[0] ?? '';
       return v ?? '';
@@ -103,6 +111,9 @@ const PatchAdvisoriesListPage: React.FC = () => {
       advisory_class: fromQuery('advisory_class') as AdvisoryClass | '',
       severity: fromQuery('severity') as AdvisorySeverity | '',
       distro_family: fromQuery('distro_family') as AdvisoryDistroFamily | '',
+      status: STATUS_FILTER_VALUES.includes(fromQuery('status') as AdvisoryStatusFilter)
+        ? (fromQuery('status') as AdvisoryStatusFilter)
+        : 'active',
     });
     // Run only on initial router-ready transition, not on every
     // filter mutation (which would create an infinite loop with the
@@ -117,6 +128,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
         advisory_class: filters.advisory_class || undefined,
         severity: filters.severity || undefined,
         distro_family: filters.distro_family || undefined,
+        status: filters.status,
         offset,
         limit: PAGE_SIZE,
       });
@@ -205,6 +217,19 @@ const PatchAdvisoriesListPage: React.FC = () => {
           }
         />
 
+        <div className="mb-4">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-sm font-medium text-content">Sources</h2>
+            <Link
+              href="/patch-advisories/feeds"
+              className="text-sm text-link hover:text-link-hover"
+            >
+              Manage advisory feeds
+            </Link>
+          </div>
+          <AdvisoryAssessmentSummary />
+        </div>
+
         {error && (
           <div className="mb-4 rounded border border-red-900/40 bg-red-900/10 p-3 text-sm text-red-300">
             Something went wrong. Please try again.
@@ -234,6 +259,8 @@ const PatchAdvisoriesListPage: React.FC = () => {
               Paste one raw advisory object or a JSON array of them for the
               selected source. Payloads are normalized and stored server-side,
               and host applicability is recomputed for affected targets.
+              Manual import works offline and does not need any feed to be
+              enabled.
             </p>
             <div className="flex flex-col gap-3 md:flex-row">
               <label className="text-xs text-content-muted md:w-56">
@@ -293,7 +320,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
           </div>
         )}
 
-        <div className="mb-4 grid grid-cols-2 gap-3 rounded border border-border bg-surface-raised p-3 md:grid-cols-4">
+        <div className="mb-4 grid grid-cols-2 gap-3 rounded border border-border bg-surface-raised p-3 md:grid-cols-5">
           <label className="text-xs text-content-muted">
             Source
             <select
@@ -362,6 +389,22 @@ const PatchAdvisoriesListPage: React.FC = () => {
               ))}
             </select>
           </label>
+          <label className="text-xs text-content-muted">
+            Status
+            <select
+              className={`mt-1 w-full rounded px-2 py-1 text-sm ${nativeSelectClass}`}
+              value={filters.status}
+              onChange={(e) =>
+                setFilter({ status: e.target.value as AdvisoryStatusFilter })
+              }
+            >
+              {STATUS_FILTER_VALUES.map((v) => (
+                <option key={v} value={v}>
+                  {STATUS_FILTER_LABELS[v]}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         {advisories === null && !error && <LoadingState label="Loading advisories" />}
@@ -369,7 +412,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
         {advisories !== null && advisories.length === 0 && (
           <div className="rounded border border-border bg-surface-raised p-6 text-sm text-content-muted">
             {canWrite
-              ? 'No advisories match these filters. Use “Import advisories” above to load native Ubuntu USN, Debian security, or Red Hat updateinfo payloads.'
+              ? 'No advisories match these filters. Enable an advisory feed or use "Import advisories" above to load native Ubuntu USN, Debian security, or Red Hat updateinfo payloads.'
               : 'No advisories match these filters. An administrator can import native distribution advisories to populate this list.'}
           </div>
         )}
@@ -384,20 +427,29 @@ const PatchAdvisoriesListPage: React.FC = () => {
                   <th className="px-4 py-2">Class</th>
                   <th className="px-4 py-2">Distro family</th>
                   <th className="px-4 py-2">Source</th>
+                  <th className="px-4 py-2">Origin</th>
                   <th className="px-4 py-2">Published</th>
                   <th className="px-4 py-2 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {advisories.map((a) => (
-                  <tr key={a.id} className="hover:bg-surface-overlay/40">
+                  <tr
+                    key={a.id}
+                    className={`hover:bg-surface-overlay/40 ${a.withdrawn_at ? 'opacity-60' : ''}`}
+                  >
                     <td className="px-4 py-2">
                       <Link
                         href={`/patch-advisories/${a.id}`}
-                        className="font-mono text-blue-400 hover:text-blue-300"
+                        className="font-mono text-link hover:text-link-hover"
                       >
                         {a.source_advisory_id}
                       </Link>
+                      {a.withdrawn_at && (
+                        <Badge variant="neutral" className="ml-2">
+                          Withdrawn
+                        </Badge>
+                      )}
                       <div className="text-xs text-content-subtle">{a.title}</div>
                     </td>
                     <td className="px-4 py-2">
@@ -413,6 +465,11 @@ const PatchAdvisoriesListPage: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-content">
                       {SOURCE_KIND_LABELS[a.source_kind]}
+                    </td>
+                    <td className="px-4 py-2">
+                      <Badge variant={a.origin === 'feed' ? 'info' : 'neutral'}>
+                        {ORIGIN_LABELS[a.origin] ?? 'Imported'}
+                      </Badge>
                     </td>
                     <td className="px-4 py-2 text-content-muted">
                       {a.published_at ? formatTimestamp(a.published_at) : '-'}

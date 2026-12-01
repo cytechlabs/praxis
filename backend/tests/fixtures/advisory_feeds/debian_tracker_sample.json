@@ -1,0 +1,264 @@
+{
+ "389-ds-base": {
+  "CVE-2019-10224": {
+   "description": "A flaw has been found in 389-ds-base versions 1.4.x.x before 1.4.1.3. When executed in verbose mode, the dscreate and dsconf commands may display sensitive information, such as the Directory Manager password. An attacker, able to see the sc",
+   "releases": {
+    "bookworm": {
+     "fixed_version": "1.4.1.5-1",
+     "repositories": {
+      "bookworm": "2.3.1+dfsg1-1+deb12u1"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "sid": {
+     "fixed_version": "1.4.1.5-1",
+     "repositories": {
+      "sid": "3.3.1-3"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "trixie": {
+     "fixed_version": "1.4.1.5-1",
+     "repositories": {
+      "trixie": "3.1.2+dfsg1-1+deb13u1"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    }
+   },
+   "scope": "local"
+  },
+  "CVE-2025-14905": {
+   "debianbug": 1130910,
+   "description": "A flaw was found in the 389-ds-base server. A heap buffer overflow vulnerability exists in the `schema_attr_enum_callback` function within the `schema.c` file. This occurs because the code incorrectly calculates the buffer size by summing a",
+   "releases": {
+    "bookworm": {
+     "nodsa": "Minor issue; can be fixed via point release",
+     "nodsa_reason": "",
+     "repositories": {
+      "bookworm": "2.3.1+dfsg1-1+deb12u1"
+     },
+     "status": "open",
+     "urgency": "not yet assigned"
+    },
+    "sid": {
+     "fixed_version": "3.1.2+vendor1-2",
+     "repositories": {
+      "sid": "3.3.1-3"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "trixie": {
+     "fixed_version": "3.1.2+dfsg1-1+deb13u1",
+     "repositories": {
+      "trixie": "3.1.2+dfsg1-1+deb13u1"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    }
+   },
+   "scope": "local"
+  }
+ },
+ "7zip": {
+  "CVE-2025-0411": {
+   "description": "7-Zip Mark-of-the-Web Bypass Vulnerability. This vulnerability allows remote attackers to bypass the Mark-of-the-Web protection mechanism on affected installations of 7-Zip. User interaction is required to exploit this vulnerability in that",
+   "releases": {
+    "bookworm": {
+     "fixed_version": "0",
+     "repositories": {
+      "bookworm": "22.01+really26.01+dfsg-0+deb12u1",
+      "bookworm-security": "22.01+really26.02+dfsg-0+deb12u1"
+     },
+     "status": "resolved",
+     "urgency": "unimportant"
+    },
+    "forky": {
+     "fixed_version": "0",
+     "repositories": {
+      "forky": "26.06+dfsg-1"
+     },
+     "status": "resolved",
+     "urgency": "unimportant"
+    },
+    "sid": {
+     "fixed_version": "0",
+     "repositories": {
+      "sid": "26.06+dfsg-1"
+     },
+     "status": "resolved",
+     "urgency": "unimportant"
+    },
+    "trixie": {
+     "fixed_version": "0",
+     "repositories": {
+      "trixie": "25.01+dfsg-1~deb13u2"
+     },
+     "status": "resolved",
+     "urgency": "unimportant"
+    }
+   },
+   "scope": "local"
+  }
+ },
+ "adminer": {
+  "CVE-2025-43960": {
+   "description": "Adminer 4.8.1, when using Monolog for logging, allows a Denial of Service (memory consumption) via a crafted serialized payload (e.g., using s:1000000000), leading to a PHP Object Injection issue. Remote, unauthenticated attackers can trigg",
+   "releases": {
+    "bookworm": {
+     "repositories": {
+      "bookworm": "4.8.1-1"
+     },
+     "status": "open",
+     "urgency": "unimportant"
+    },
+    "forky": {
+     "repositories": {
+      "forky": "6.3.1-1"
+     },
+     "status": "open",
+     "urgency": "unimportant"
+    },
+    "sid": {
+     "repositories": {
+      "sid": "6.3.1-1"
+     },
+     "status": "open",
+     "urgency": "unimportant"
+    },
+    "trixie": {
+     "repositories": {
+      "trixie": "5.2.1+dfsg-1"
+     },
+     "status": "open",
+     "urgency": "unimportant"
+    }
+   },
+   "scope": "local"
+  }
+ },
+ "apt-cacher-ng": {
+  "CVE-2025-11147": {
+   "description": "Reflected cross-site scripting (XSS) in Apt-Cacher-NG v3.2.1. The vulnerability allows malicious scripts (XSS) to be executed in \u201c/html/<filename>.html\u201d.",
+   "releases": {
+    "bookworm": {
+     "repositories": {
+      "bookworm": "3.7.4-1"
+     },
+     "status": "undetermined",
+     "urgency": "not yet assigned"
+    },
+    "forky": {
+     "repositories": {
+      "forky": "3.7.5-1.3"
+     },
+     "status": "undetermined",
+     "urgency": "not yet assigned"
+    },
+    "sid": {
+     "repositories": {
+      "sid": "3.7.5-1.3"
+     },
+     "status": "undetermined",
+     "urgency": "not yet assigned"
+    },
+    "trixie": {
+     "repositories": {
+      "trixie": "3.7.5-1"
+     },
+     "status": "undetermined",
+     "urgency": "not yet assigned"
+    }
+   },
+   "scope": "local"
+  }
+ },
+ "glibc": {
+  "CVE-2024-2961": {
+   "debianbug": 1069191,
+   "description": "The iconv() function in the GNU C Library versions 2.39 and older may overflow the output buffer passed to it by up to 4 bytes when converting strings to the ISO-2022-CN-EXT character set, which may be used to crash an application or overwr",
+   "releases": {
+    "bookworm": {
+     "fixed_version": "2.36-9+deb12u6",
+     "repositories": {
+      "bookworm": "2.36-9+deb12u14",
+      "bookworm-security": "2.36-9+deb12u7"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "forky": {
+     "fixed_version": "2.37-18",
+     "repositories": {
+      "forky": "2.43-7"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "sid": {
+     "fixed_version": "2.37-18",
+     "repositories": {
+      "sid": "2.43-8"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "trixie": {
+     "fixed_version": "2.37-18",
+     "repositories": {
+      "trixie": "2.41-12+deb13u5"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    }
+   },
+   "scope": "local"
+  }
+ },
+ "openssl": {
+  "CVE-2024-0727": {
+   "debianbug": 1061582,
+   "description": "Issue summary: Processing a maliciously formatted PKCS12 file may lead OpenSSL to crash leading to a potential Denial of Service attack  Impact summary: Applications loading files in the PKCS12 format from untrusted sources might terminate ",
+   "releases": {
+    "bookworm": {
+     "fixed_version": "3.0.13-1~deb12u1",
+     "repositories": {
+      "bookworm": "3.0.20-1~deb12u2",
+      "bookworm-security": "3.0.22-1~deb12u2"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "forky": {
+     "fixed_version": "3.1.5-1",
+     "repositories": {
+      "forky": "3.6.5-1"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "sid": {
+     "fixed_version": "3.1.5-1",
+     "repositories": {
+      "sid": "3.6.5-1"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    },
+    "trixie": {
+     "fixed_version": "3.1.5-1",
+     "repositories": {
+      "trixie": "3.5.9-1~deb13u1",
+      "trixie-security": "3.5.7-1~deb13u3"
+     },
+     "status": "resolved",
+     "urgency": "not yet assigned"
+    }
+   },
+   "scope": "local"
+  }
+ }
+}
