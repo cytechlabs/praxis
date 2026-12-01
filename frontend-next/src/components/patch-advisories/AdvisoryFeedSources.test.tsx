@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -345,33 +346,38 @@ describe('AdvisoryFeedSources settings', () => {
     expect(JSON.stringify(body)).not.toContain('resolved_since_year');
   });
 
-  it('follows a requested refresh until the new run is recorded, with no manual reload', async () => {
-    const state = setup({
-      sources: [makeSource({ last_run_id: 3, last_success_at: null, running_run_id: null })],
-    });
-    render(<AdvisoryFeedSources isAdmin canSync pollMs={20} />);
+  it('keeps an unsaved edit when the list is refreshed with the same saved settings', async () => {
+    const state = setup();
+    render(<AdvisoryFeedSources isAdmin canSync />);
     const c = await waitFor(() => card('debian_security'));
+    const releases = () => c.getByLabelText('Release scope') as HTMLInputElement;
+    fireEvent.change(releases(), { target: { value: 'bookworm, trixie' } });
+    // the feed is refreshed elsewhere; its saved scope is unchanged
+    state.sources = [makeSource({ last_success_at: '2026-11-20T10:00:00Z', last_run_id: 6 })];
     fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
-    await waitFor(() => expect(card('debian_security').getByText('Refresh requested')).toBeTruthy());
-    const listCalls = () =>
-      fetchMock.mock.calls.filter(([url, init]) =>
-        String(url).endsWith('/feeds') && (init?.method ?? 'GET') === 'GET',
-      ).length;
-    // The run had not started when the request returned: the list is unchanged,
-    // and the page keeps asking instead of going quiet.
-    const before = listCalls();
-    await waitFor(() => expect(listCalls()).toBeGreaterThan(before + 1));
-    // The background run now finishes and is recorded.
-    state.sources[0] = makeSource({
-      last_run_id: 4,
-      running_run_id: null,
-      last_success_at: '2026-11-30T23:41:20Z',
-      last_status: 'success',
-    });
-    await waitFor(() => expect(card('debian_security').getByText(/2026-11-30/)).toBeTruthy());
-    const settled = listCalls();
-    await new Promise((r) => setTimeout(r, 150));
-    expect(listCalls()).toBe(settled); // polling stopped once the run was recorded
+    await waitFor(() => expect(card('debian_security').getByText(/2026-11-20/)).toBeTruthy());
+    expect(releases().value).toBe('bookworm, trixie'); // not overwritten
+    expect((c.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('follows the saved settings after a save and when they change elsewhere', async () => {
+    const state = setup();
+    render(<AdvisoryFeedSources isAdmin canSync />);
+    const c = await waitFor(() => card('debian_security'));
+    const releases = () => c.getByLabelText('Release scope') as HTMLInputElement;
+    const saveButton = () => c.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement;
+    fireEvent.change(releases(), { target: { value: 'bookworm,   trixie' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(calls('PUT')).toHaveLength(1));
+    // saved: the form shows the saved, normalized scope and is clean again
+    await waitFor(() => expect(releases().value).toBe('bookworm, trixie'));
+    expect(saveButton().disabled).toBe(true);
+    // changed by someone else: the form follows on the next refresh
+    state.sources = [makeSource({ scope: { releases: ['forky'], options: {} }, interval_hours: 48 })];
+    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
+    await waitFor(() => expect(releases().value).toBe('forky'));
+    expect((c.getByLabelText('Refresh interval') as HTMLSelectElement).value).toBe('48');
+    expect(saveButton().disabled).toBe(true);
   });
 
   it('flags an invalid release name and blocks saving', async () => {
@@ -415,5 +421,151 @@ describe('AdvisoryFeedSources polling', () => {
     const settled = fetchMock.mock.calls.length;
     await new Promise((r) => setTimeout(r, 120));
     expect(fetchMock.mock.calls.length).toBe(settled);
+  });
+});
+
+
+/**
+ * The polling contract, on a fake clock so that no assertion depends on how
+ * fast a runner is. Requests are answered by a controllable stand-in: each list
+ * request is counted when it starts and can be held until released.
+ */
+describe('AdvisoryFeedSources follows a requested refresh', () => {
+  const POLL = 1000;
+  let server: { sources: FeedSource[] };
+  let listRequests: number;
+  let gate: Promise<void> | null;
+
+  // A fresh copy per answer, as parsing a real response gives.
+  const ok = (body: unknown) => ({
+    ok: true,
+    status: 200,
+    json: async () => JSON.parse(JSON.stringify(body)),
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'] });
+    server = {
+      sources: [makeSource({ last_run_id: 3, last_success_at: null, running_run_id: null })],
+    };
+    listRequests = 0;
+    gate = null;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'POST') {
+        return ok({ accepted: true, already_running: false, source_kind: 'debian_security', run_id: 9 });
+      }
+      if (url.includes('/feeds/runs')) return ok([]);
+      listRequests += 1;
+      const held = gate;
+      if (held) await held; // a held answer is whatever the server holds on release
+      return ok({ offline: false, sources: server.sources });
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  const requestRefresh = async () => {
+    render(<AdvisoryFeedSources isAdmin canSync pollMs={POLL} />);
+    await settle();
+    await act(async () => {
+      fireEvent.click(card('debian_security').getByRole('button', { name: /Sync now/ }));
+    });
+    await settle();
+    expect(card('debian_security').getByText('Refresh requested')).toBeTruthy();
+  };
+  const recorded = () =>
+    makeSource({
+      last_run_id: 4,
+      running_run_id: null,
+      last_success_at: '2026-11-30T23:41:20Z',
+      last_status: 'success',
+    });
+
+  it('keeps asking while the run has not been recorded, then stops exactly when it is', async () => {
+    await requestRefresh();
+    // The run had not started when the request returned: nothing changed, and the
+    // page keeps asking, once per interval, instead of going quiet.
+    const before = listRequests;
+    await advance(3 * POLL);
+    expect(listRequests).toBe(before + 3);
+
+    // The background run finishes and is recorded; the next poll shows it.
+    server.sources = [recorded()];
+    await advance(POLL);
+    expect(listRequests).toBe(before + 4);
+    expect(card('debian_security').getByText(/2026-11-30/)).toBeTruthy();
+
+    // From that poll on there is no further request, however long it is left.
+    const settled = listRequests;
+    await advance(60 * POLL);
+    expect(listRequests).toBe(settled);
+    expect(vi.getTimerCount()).toBe(0); // the interval itself is gone
+  });
+
+  it('makes no request from a tick that fires before the recorded answer has been rendered', async () => {
+    await requestRefresh();
+    await advance(POLL); // an ordinary poll, still waiting
+    const before = listRequests;
+
+    // The next poll's answer is held, then released together with a tick that
+    // fires in the same batch, before React has re-rendered or run its effects.
+    let release!: () => void;
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    await advance(POLL);
+    expect(listRequests).toBe(before + 1);
+    server.sources = [recorded()];
+    gate = null;
+    await act(async () => {
+      release();
+      await vi.advanceTimersByTimeAsync(0); // the answer arrives; nothing is rendered yet
+      await vi.advanceTimersByTimeAsync(POLL); // the next tick fires inside that window
+    });
+    expect(card('debian_security').getByText(/2026-11-30/)).toBeTruthy();
+    expect(listRequests).toBe(before + 1); // the tick saw the recorded run and did nothing
+    await advance(10 * POLL);
+    expect(listRequests).toBe(before + 1);
+  });
+
+  it('does not stack requests while an answer is outstanding', async () => {
+    await requestRefresh();
+    const before = listRequests;
+    let release!: () => void;
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    await advance(5 * POLL); // five ticks, the first request still unanswered
+    expect(listRequests).toBe(before + 1);
+    gate = null;
+    await act(async () => {
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await advance(POLL); // answered: polling carries on
+    expect(listRequests).toBe(before + 2);
+  });
+
+  it('gives up following after the bounded wait when no run ever appears', async () => {
+    await requestRefresh();
+    await advance(130_000); // past the two-minute bound
+    const settled = listRequests;
+    await advance(60 * POLL);
+    expect(listRequests).toBe(settled);
+  });
+
+  it('keeps polling while a run is visibly running and stops when it ends', async () => {
+    server.sources = [makeSource({ running_run_id: 3 })];
+    render(<AdvisoryFeedSources isAdmin canSync pollMs={POLL} />);
+    await settle();
+    const before = listRequests;
+    await advance(2 * POLL);
+    expect(listRequests).toBe(before + 2);
+    server.sources = [makeSource({ running_run_id: null, last_run_id: 6 })];
+    await advance(POLL);
+    const settled = listRequests;
+    await advance(30 * POLL);
+    expect(listRequests).toBe(settled);
   });
 });

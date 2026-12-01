@@ -119,6 +119,28 @@ interface AwaitedRun {
 }
 const AWAIT_RUN_MS = 120_000;
 
+/**
+ * Whether the list still has to be polled: a run is visibly running, or a
+ * feed that was asked to refresh has not yet shown a new, finished run within
+ * the bounded wait. A pure function of the data, so the render and the poll
+ * timer reach the same answer from the same data.
+ */
+function stillFollowing(
+  sources: FeedSource[] | null,
+  awaiting: Record<string, AwaitedRun>,
+  now: number,
+): boolean {
+  if ((sources ?? []).some((s) => s.running_run_id !== null)) return true;
+  return Object.entries(awaiting).some(([kind, wait]) => {
+    const src = (sources ?? []).find((s) => s.source_kind === kind);
+    const recorded =
+      src !== undefined &&
+      src.last_run_id !== wait.runId &&
+      src.running_run_id === null;
+    return !recorded && now < wait.until;
+  });
+}
+
 const errorText = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
 
@@ -158,8 +180,21 @@ const FeedCard: React.FC<FeedCardProps> = ({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncNote, setSyncNote] = useState<string | null>(null);
 
+  // The form follows the saved values only when they change (after a save, or a
+  // change made elsewhere). It starts equal to them, so there is nothing to
+  // re-sync on mount, and an edit the user has already made is never overwritten
+  // by an effect that merely runs late.
   const savedReleases = source.scope.releases.join(', ');
+  const syncedWith = useRef({
+    interval: source.interval_hours,
+    releases: savedReleases,
+  });
   useEffect(() => {
+    const seen = syncedWith.current;
+    if (seen.interval === source.interval_hours && seen.releases === savedReleases) {
+      return;
+    }
+    syncedWith.current = { interval: source.interval_hours, releases: savedReleases };
     setIntervalHours(source.interval_hours);
     setReleaseText(savedReleases);
   }, [source.interval_hours, savedReleases]);
@@ -505,10 +540,23 @@ const AdvisoryFeedSources: React.FC<Props> = ({
     };
   }, []);
 
+  // The newest list and the feeds being awaited, kept where a poll tick can read
+  // them without waiting for a render: a tick that fires after an answer has
+  // arrived but before React has re-rendered must see that answer.
+  const latestSources = useRef<FeedSource[] | null>(null);
+  const awaitingRef = useRef<Record<string, AwaitedRun>>({});
+  const pollInFlight = useRef(false);
+  const [awaiting, setAwaitingState] = useState<Record<string, AwaitedRun>>({});
+  const setAwaiting = (next: Record<string, AwaitedRun>) => {
+    awaitingRef.current = next;
+    setAwaitingState(next);
+  };
+
   const load = useCallback(async () => {
     try {
       const data = await listAdvisoryFeeds();
       if (!mounted.current) return;
+      latestSources.current = data.sources;
       setSources(data.sources);
       setOffline(data.offline);
       setError(null);
@@ -531,38 +579,41 @@ const AdvisoryFeedSources: React.FC<Props> = ({
   // A refresh runs in the background and may start after the request returned,
   // so a feed that was just asked to refresh is followed until a new run is
   // recorded (or a bounded time passes), not only while a run is visibly active.
-  const [awaiting, setAwaiting] = useState<Record<string, AwaitedRun>>({});
   const markAwaiting = (source: FeedSource) =>
-    setAwaiting((prev) => ({
-      ...prev,
+    setAwaiting({
+      ...awaitingRef.current,
       [source.source_kind]: {
         runId: source.last_run_id,
         until: Date.now() + AWAIT_RUN_MS,
       },
-    }));
+    });
 
+  // Forget feeds whose wait is over, so the render and the timer stop together.
   useEffect(() => {
     if (!sources) return;
-    setAwaiting((prev) => {
-      const next: Record<string, AwaitedRun> = {};
-      for (const [kind, wait] of Object.entries(prev)) {
-        const src = sources.find((s) => s.source_kind === kind);
-        const recorded =
-          src !== undefined &&
-          src.last_run_id !== wait.runId &&
-          src.running_run_id === null;
-        if (!recorded && Date.now() < wait.until) next[kind] = wait;
-      }
-      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
-    });
+    const now = Date.now();
+    const current = awaitingRef.current;
+    const next: Record<string, AwaitedRun> = {};
+    for (const [kind, wait] of Object.entries(current)) {
+      if (stillFollowing(sources, { [kind]: wait }, now)) next[kind] = wait;
+    }
+    if (Object.keys(next).length !== Object.keys(current).length) setAwaiting(next);
   }, [sources]);
 
-  const anyRunning = (sources ?? []).some((s) => s.running_run_id !== null);
-  const following = anyRunning || Object.keys(awaiting).length > 0;
+  const following = stillFollowing(sources, awaiting, Date.now());
   useEffect(() => {
     if (!following) return;
     const timer = setInterval(() => {
-      void load();
+      // Decided from the newest data, not from what was last rendered, and never
+      // while the previous poll is still unanswered.
+      if (pollInFlight.current) return;
+      if (!stillFollowing(latestSources.current, awaitingRef.current, Date.now())) {
+        return;
+      }
+      pollInFlight.current = true;
+      void load().finally(() => {
+        pollInFlight.current = false;
+      });
     }, pollMs);
     return () => clearInterval(timer);
   }, [following, pollMs, load]);
