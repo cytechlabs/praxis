@@ -11,6 +11,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { ArrowLeft } from 'lucide-react';
 import MainLayout from '@/components/MainLayout';
+import KevBadge from '@/components/patch-advisories/KevBadge';
 import { Badge, Card, CardBody, CardHeader, ErrorState, LoadingState, PageHeader } from '@/components/ui';
 import {
   ADVISORY_CLASS_LABELS,
@@ -172,6 +173,14 @@ const PatchAdvisoryDetailPage: React.FC = () => {
                   {advisory.vendor_observed_at
                     ? formatTimestamp(advisory.vendor_observed_at)
                     : '-'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-content-subtle">
+                  Exploitation (CISA KEV)
+                </dt>
+                <dd data-testid="advisory-kev">
+                  <KevBadge prioritization={advisory.prioritization} detailed />
                 </dd>
               </div>
               <div>

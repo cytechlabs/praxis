@@ -104,6 +104,19 @@ class FeedSyncResponse(BaseModel):
     run_id: Optional[int] = None
 
 
+class FeedImportResponse(BaseModel):
+    """Result of loading a document without the network."""
+
+    source_kind: str
+    status: str
+    run_id: Optional[int] = None
+    imported: int
+    refreshed: int
+    unchanged: int
+    withdrawn: int
+    errors: int
+
+
 class FeedListRead(BaseModel):
     offline: bool
     sources: List[FeedSourceRead]

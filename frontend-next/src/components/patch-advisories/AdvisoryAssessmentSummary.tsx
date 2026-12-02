@@ -132,6 +132,35 @@ const AdvisoryAssessmentSummary: React.FC<Props> = ({
         </div>
       </div>
 
+      {summary.kev && (
+        <div
+          className="mt-4 border-t border-border pt-3 text-sm"
+          data-testid="assessment-kev"
+        >
+          <span className="text-content">Known exploited (CISA KEV): </span>
+          {summary.kev.catalog.known ? (
+            <>
+              <span className="font-medium tabular-nums text-content">
+                {summary.kev.findings}
+              </span>{' '}
+              <span className="text-content-muted">
+                applicable finding{summary.kev.findings === 1 ? '' : 's'} on{' '}
+                {summary.kev.hosts} host{summary.kev.hosts === 1 ? '' : 's'}
+              </span>
+              {summary.kev.catalog.freshness === 'stale' && (
+                <span className="ml-2 text-xs text-warning">
+                  catalog is stale, counts reflect its last load
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-content-muted">
+              no catalog loaded, so exploitation status is unknown
+            </span>
+          )}
+        </div>
+      )}
+
       {summary.feeds.length > 0 && (
         <ul className="mt-4 space-y-1 border-t border-border pt-3 text-sm">
           {summary.feeds.map((feed) => (

@@ -92,6 +92,60 @@ describe('AdvisoryAssessmentSummary', () => {
     expect(within(fresh).queryByText('Stale')).toBeNull();
   });
 
+  it('reports applicable findings whose CVE the KEV catalog lists', () => {
+    const catalog = {
+      known: true,
+      enabled: true,
+      freshness: 'fresh' as const,
+      revision: '2026.11.30',
+      released_at: null,
+      last_success_at: null,
+      offline: false,
+    };
+    render(
+      <AdvisoryAssessmentSummary
+        summary={summary({ kev: { findings: 3, hosts: 2, catalog } })}
+      />,
+    );
+    const kev = screen.getByTestId('assessment-kev');
+    expect(kev.textContent).toContain('3 applicable findings on 2 hosts');
+    expect(kev.textContent).not.toContain('stale');
+  });
+
+  it('says exploitation status is unknown before a catalog is loaded, and flags a stale one', () => {
+    const catalog = {
+      known: false,
+      enabled: false,
+      freshness: 'disabled' as const,
+      revision: null,
+      released_at: null,
+      last_success_at: null,
+      offline: false,
+    };
+    const { rerender } = render(
+      <AdvisoryAssessmentSummary
+        summary={summary({ kev: { findings: 0, hosts: 0, catalog } })}
+      />,
+    );
+    expect(screen.getByTestId('assessment-kev').textContent).toContain(
+      'exploitation status is unknown',
+    );
+    rerender(
+      <AdvisoryAssessmentSummary
+        summary={summary({
+          kev: {
+            findings: 1,
+            hosts: 1,
+            catalog: { ...catalog, known: true, freshness: 'stale' },
+          },
+        })}
+      />,
+    );
+    const kev = screen.getByTestId('assessment-kev');
+    expect(kev.textContent).toContain('1 applicable finding on 1 host');
+    expect(kev.textContent).toContain('catalog is stale');
+  });
+
   it('fetches when no summary is supplied', async () => {
     fetchMock.mockImplementation(async () =>
       json(200, summary({ hosts_affected: 11 })),

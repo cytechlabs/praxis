@@ -19,6 +19,15 @@ export type AdvisorySourceKind =
   | 'debian_security'
   | 'redhat_updateinfo';
 
+/** Every refreshable source: the advisory publishers and the enrichment feeds. */
+export type FeedSourceKind = AdvisorySourceKind | 'cisa_kev' | 'cve_list_v5';
+
+export const ENRICHMENT_SOURCE_KINDS: FeedSourceKind[] = ['cisa_kev', 'cve_list_v5'];
+
+export function isEnrichmentSource(kind: FeedSourceKind): boolean {
+  return ENRICHMENT_SOURCE_KINDS.includes(kind);
+}
+
 export type AdvisoryClass =
   | 'security'
   | 'bugfix'
@@ -106,8 +115,57 @@ export interface PatchAdvisory {
   /** When the publisher statement was last committed; not the feed's freshness. */
   vendor_observed_at?: string | null;
   withdrawn_reason: string | null;
+  /** Exploitation standing by exact CVE identifier; informs priority only. */
+  prioritization?: Prioritization | null;
   created_at: string;
   updated_at: string;
+}
+
+export type KevStatus =
+  | 'listed'
+  | 'removed'
+  | 'not_listed'
+  | 'unknown'
+  | 'no_cve_id';
+
+export interface KevEntry {
+  cve_id: string;
+  vendor_project: string | null;
+  product: string | null;
+  vulnerability_name: string | null;
+  date_added: string | null;
+  due_date: string | null;
+  known_ransomware_use: string | null;
+  required_action: string | null;
+  short_description: string | null;
+  notes: string | null;
+  cwes: string[];
+  catalog_revision: string | null;
+  origin: 'feed' | 'import';
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  removed_at: string | null;
+  removed_reason: string | null;
+}
+
+export interface KevCatalogState {
+  /** False until a catalog has been loaded; nothing is "not listed" before. */
+  known: boolean;
+  enabled: boolean;
+  freshness: FeedFreshnessState;
+  revision: string | null;
+  released_at: string | null;
+  last_success_at: string | null;
+  offline: boolean;
+}
+
+export interface Prioritization {
+  kev: {
+    status: KevStatus;
+    entries: KevEntry[];
+    removed_entries: KevEntry[];
+    catalog: KevCatalogState;
+  };
 }
 
 export interface PatchAdvisoryFixedPackage {
@@ -149,6 +207,7 @@ export interface HostAdvisoryRow {
   advisory_revision?: string | null;
   /** Null on rows evaluated before evidence was recorded. */
   evidence?: HostAdvisoryEvidence | null;
+  prioritization?: Prioritization | null;
   advisory: PatchAdvisory;
 }
 
@@ -354,6 +413,8 @@ export interface ListAdvisoriesOpts {
   status?: AdvisoryStatusFilter;
   offset?: number;
   limit?: number;
+  /** Only advisories that do (true) or do not (false) name a KEV-listed CVE. */
+  kev?: boolean;
 }
 
 export async function listPatchAdvisories(
@@ -365,6 +426,7 @@ export async function listPatchAdvisories(
   if (opts.severity) params.set('severity', opts.severity);
   if (opts.distro_family) params.set('distro_family', opts.distro_family);
   if (opts.status) params.set('status', opts.status);
+  if (opts.kev !== undefined) params.set('kev', String(opts.kev));
   if (opts.offset !== undefined) params.set('offset', String(opts.offset));
   if (opts.limit !== undefined) params.set('limit', String(opts.limit));
   const qs = params.toString();
@@ -504,7 +566,7 @@ export interface FeedSchedule {
 }
 
 export interface FeedSource {
-  source_kind: AdvisorySourceKind;
+  source_kind: FeedSourceKind;
   label: string;
   publisher: string;
   format: string;
@@ -548,7 +610,7 @@ export interface FeedSyncResponse {
 export interface FeedRun {
   id: number;
   source_id: number;
-  source_kind: AdvisorySourceKind;
+  source_kind: FeedSourceKind;
   trigger: FeedRunTrigger;
   status: FeedRunStatus | 'running';
   started_at: string;
@@ -566,7 +628,7 @@ export interface FeedRun {
 }
 
 export interface AssessmentFeedLine {
-  source_kind: AdvisorySourceKind;
+  source_kind: FeedSourceKind;
   label: string;
   enabled: boolean;
   freshness_state: FeedFreshnessState;
@@ -585,6 +647,12 @@ export interface AssessmentSummary {
   coverage_ratio: number | null;
   last_assessment_at: string | null;
   feeds: AssessmentFeedLine[];
+  /** Applicable findings (and their hosts) whose CVE the KEV catalog lists. */
+  kev?: {
+    findings: number;
+    hosts: number;
+    catalog: KevCatalogState;
+  } | null;
 }
 
 export const FEED_INTERVAL_MIN_HOURS = 1;
@@ -597,7 +665,7 @@ export async function listAdvisoryFeeds(): Promise<FeedListResponse> {
 }
 
 export async function getAdvisoryFeed(
-  sourceKind: AdvisorySourceKind,
+  sourceKind: FeedSourceKind,
 ): Promise<FeedSource> {
   const res = await apiFetch(
     `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}`,
@@ -608,7 +676,7 @@ export async function getAdvisoryFeed(
 
 /** Admin only: the server answers 403 for other roles and 422 with a reason for invalid config. */
 export async function updateAdvisoryFeed(
-  sourceKind: AdvisorySourceKind,
+  sourceKind: FeedSourceKind,
   body: FeedUpdateBody,
 ): Promise<FeedSource> {
   const res = await apiFetch(
@@ -628,7 +696,7 @@ export async function updateAdvisoryFeed(
  * when the feed is disabled or offline mode is on.
  */
 export async function syncAdvisoryFeed(
-  sourceKind: AdvisorySourceKind,
+  sourceKind: FeedSourceKind,
 ): Promise<FeedSyncResponse> {
   const res = await apiFetch(
     `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}/sync`,
@@ -652,6 +720,121 @@ export async function listAdvisoryFeedRuns(
   return res.json();
 }
 
+export interface FeedImportResult {
+  source_kind: FeedSourceKind;
+  status: string;
+  run_id: number | null;
+  imported: number;
+  refreshed: number;
+  unchanged: number;
+  withdrawn: number;
+  errors: number;
+}
+
+/**
+ * Load a CISA KEV catalog or CVE records from a file, with no network. Admin or
+ * maintainer. `body` is the JSON document exactly as the publisher serves it.
+ */
+export async function importFeedDocument(
+  sourceKind: FeedSourceKind,
+  body: string,
+): Promise<FeedImportResult> {
+  const res = await apiFetch(
+    `/api/backend/patch/advisories/feeds/${encodeURIComponent(sourceKind)}/import`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    },
+  );
+  await _expect(res, `import into ${sourceKind} failed`);
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Upstream CVE record evidence for a host
+// ---------------------------------------------------------------------------
+
+export type CveMatchState = 'in_range' | 'out_of_range' | 'unknown' | 'superseded';
+
+export interface CveMatchIdentity {
+  level: 'package_name' | 'cpe_product' | 'product';
+  credible: boolean;
+  matched_on?: string;
+  matched_value?: string;
+  vendor?: string | null;
+  product?: string | null;
+  package_name?: string | null;
+}
+
+export interface CveMatchEvidence {
+  source: string;
+  record: {
+    cve_id: string;
+    revision: string | null;
+    date_updated: string | null;
+    observed_at: string | null;
+    assigner: string | null;
+    origin: 'feed' | 'import';
+  };
+  entries: Array<{
+    state: CveMatchState;
+    reason: string;
+    identity: CveMatchIdentity;
+    comparison: Record<string, unknown>;
+    scoped_to_host_os?: boolean;
+    overridden_by_os_statement?: boolean;
+  }>;
+  missing_evidence: string[];
+  caveats: string[];
+  distribution: {
+    authoritative: boolean;
+    upstream_state: CveMatchState;
+    upstream_reason: string;
+    verdicts: Array<{
+      source_kind: AdvisorySourceKind;
+      source_advisory_id: string;
+      state: ApplicabilityState;
+      required_version: string | null;
+      installed_version: string | null;
+    }>;
+  } | null;
+}
+
+export interface HostCveMatch {
+  id: number;
+  system_id: number;
+  cve_id: string;
+  package_name: string;
+  package_arch: string | null;
+  installed_version: string | null;
+  state: CveMatchState;
+  reason: string | null;
+  evidence: CveMatchEvidence | null;
+  record_revision: string | null;
+  evaluated_at: string;
+  /** Set when the record changed after this evaluation; the row is stale. */
+  pending_reassessment: string | null;
+  record: { cve_id: string; state: 'published' | 'rejected'; title: string | null };
+  prioritization: Prioritization | null;
+}
+
+export async function listHostCveMatches(
+  systemId: number,
+  opts: { state?: CveMatchState; limit?: number; offset?: number } = {},
+): Promise<HostCveMatch[]> {
+  const params = new URLSearchParams();
+  if (opts.state) params.set('state', opts.state);
+  if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+  if (opts.offset !== undefined) params.set('offset', String(opts.offset));
+  const qs = params.toString();
+  const res = await apiFetch(
+    `/api/backend/systems/${systemId}/cve-matches${qs ? `?${qs}` : ''}`,
+  );
+  await _expect(res, `list CVE matches for host ${systemId} failed`);
+  return res.json();
+}
+
 export async function getAssessmentSummary(): Promise<AssessmentSummary> {
   const res = await apiFetch('/api/backend/patch/advisories/assessment');
   await _expect(res, 'fetch advisory assessment failed');
@@ -666,6 +849,19 @@ export const SOURCE_KIND_LABELS: Record<AdvisorySourceKind, string> = {
   ubuntu_usn: 'Ubuntu USN',
   debian_security: 'Debian DSA',
   redhat_updateinfo: 'Red Hat updateinfo',
+};
+
+export const FEED_KIND_LABELS: Record<FeedSourceKind, string> = {
+  ...SOURCE_KIND_LABELS,
+  cisa_kev: 'CISA Known Exploited Vulnerabilities',
+  cve_list_v5: 'CVE List V5 records',
+};
+
+export const CVE_MATCH_STATE_LABELS: Record<CveMatchState, string> = {
+  in_range: 'In affected range',
+  out_of_range: 'Outside affected range',
+  unknown: 'Unknown',
+  superseded: 'Superseded by distribution verdict',
 };
 
 export const ADVISORY_CLASS_LABELS: Record<AdvisoryClass, string> = {
@@ -837,6 +1033,54 @@ export const ELIGIBILITY_TONE: Record<AdvisoryEligibility, AdvisoryTone> = {
   pending_reassessment: 'warning',
   unknown: 'neutral',
 };
+
+export const CVE_MATCH_STATE_TONE: Record<CveMatchState, AdvisoryTone> = {
+  in_range: 'warning',
+  out_of_range: 'neutral',
+  unknown: 'neutral',
+  superseded: 'info',
+};
+
+/**
+ * Operator-facing standing of an advisory or finding on the CISA KEV catalog.
+ * Only a current listing is a priority signal; the catalog's own age is part of
+ * the answer, so a stale catalog is never read as a clean one.
+ */
+export function describeKev(
+  prioritization: Prioritization | null | undefined,
+): { label: string; tone: AdvisoryTone; detail: string } | null {
+  const kev = prioritization?.kev;
+  if (!kev || kev.status === 'no_cve_id') return null;
+  const stale = kev.catalog.freshness === 'stale' ? ' The catalog is stale.' : '';
+  if (kev.status === 'listed') {
+    const ids = kev.entries.map((e) => e.cve_id).join(', ');
+    const ransomware = kev.entries.some((e) => e.known_ransomware_use === 'Known');
+    return {
+      label: 'Known exploited',
+      tone: 'danger',
+      detail: `Listed in the CISA KEV catalog (${ids})${ransomware ? ', used in ransomware campaigns' : ''}.${stale}`,
+    };
+  }
+  if (kev.status === 'removed') {
+    return {
+      label: 'Delisted from KEV',
+      tone: 'neutral',
+      detail: `Previously listed in the CISA KEV catalog, no longer listed.${stale}`,
+    };
+  }
+  if (kev.status === 'not_listed') {
+    return {
+      label: 'Not on KEV',
+      tone: 'neutral',
+      detail: `Not listed in the CISA KEV catalog as of its last load.${stale}`,
+    };
+  }
+  return {
+    label: 'KEV unknown',
+    tone: 'neutral',
+    detail: 'No KEV catalog has been loaded, so exploitation status is not known.',
+  };
+}
 
 export const VENDOR_STATE_TONE: Record<VendorState, AdvisoryTone> = {
   fixed: 'success',

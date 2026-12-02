@@ -14,6 +14,7 @@ const service = vi.hoisted(() => ({
   listHostAdvisories: vi.fn(),
   getHostAdvisoryCounts: vi.fn(),
   recomputeHostAdvisories: vi.fn(),
+  listHostCveMatches: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/services/patchAdvisoryService', async () => {

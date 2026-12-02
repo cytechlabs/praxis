@@ -35,12 +35,14 @@ from sqlalchemy.orm import Session
 
 from ...core.redaction import redact_text
 from ...db.models import (
+    CisaKevEntry,
     PatchAdvisory,
     PatchAdvisoryFeedRun,
     PatchAdvisoryFeedSource,
     PatchAdvisoryFixedPackage,
 )
 from ..audit_event_service import safe_emit
+from ..cve_enrichment_service import enqueue_hosts_for_keys, record_counts
 from ..patch_advisory_service import (
     SOURCE_KIND_DEBIAN_SECURITY,
     SOURCE_KIND_REDHAT_UPDATEINFO,
@@ -54,7 +56,7 @@ from ..patch_advisory_service import (
     withdraw_feed_advisories,
 )
 from ..scheduler_lock import claim_scheduler_job
-from . import debian_tracker, redhat_csaf, ubuntu_oval
+from . import cve_list, debian_tracker, kev, redhat_csaf, ubuntu_oval
 from .common import (
     FeedError,
     FeedParseError,
@@ -63,7 +65,9 @@ from .common import (
     is_offline_mode,
     validate_base_url,
 )
+from .cve_list import SOURCE_KIND_CVE_LIST_V5
 from .fetcher import Fetcher
+from .kev import SOURCE_KIND_CISA_KEV
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,13 @@ AUDIT_FEED_FAILED = "patch_advisory_feed.refresh_failed"
 AUDIT_FEED_SKIPPED = "patch_advisory_feed.refresh_skipped"
 AUDIT_FEED_STALE = "patch_advisory_feed.stale"
 AUDIT_FEED_RECOVERED = "patch_advisory_feed.recovered"
+AUDIT_FEED_IMPORTED = "patch_advisory_feed.imported"
+
+# Sources that enrich advisories rather than provide them. They share the
+# schedule, freshness, single-flight, offline and audit behavior of the advisory
+# feeds, but apply what they read to their own stores.
+ENRICHMENT_KINDS = frozenset({SOURCE_KIND_CISA_KEV, SOURCE_KIND_CVE_LIST_V5})
+FEED_SOURCE_KINDS = frozenset(VALID_SOURCE_KINDS) | ENRICHMENT_KINDS
 
 # A source is stale once this many intervals pass without a successful refresh.
 FRESHNESS_GRACE_FACTOR = 2
@@ -108,11 +119,23 @@ FEED_LABELS: Dict[str, Dict[str, str]] = {
         "publisher": "security.access.redhat.com",
         "format": "CSAF 2.0",
     },
+    SOURCE_KIND_CISA_KEV: {
+        "label": "CISA Known Exploited Vulnerabilities",
+        "publisher": "www.cisa.gov",
+        "format": "KEV catalog JSON",
+    },
+    SOURCE_KIND_CVE_LIST_V5: {
+        "label": "CVE List V5 records",
+        "publisher": "raw.githubusercontent.com",
+        "format": "CVE Record Format 5 JSON",
+    },
 }
 DEFAULT_INTERVAL_HOURS = {
     SOURCE_KIND_DEBIAN_SECURITY: 24,
     SOURCE_KIND_UBUNTU_USN: 24,
     SOURCE_KIND_REDHAT_UPDATEINFO: 12,
+    SOURCE_KIND_CISA_KEV: 12,
+    SOURCE_KIND_CVE_LIST_V5: 6,
 }
 
 _RELEASE_TOKEN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -147,6 +170,10 @@ class RunResult:
 
 
 def default_scope(kind: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    if kind == SOURCE_KIND_CISA_KEV:
+        return kev.default_scope(now)
+    if kind == SOURCE_KIND_CVE_LIST_V5:
+        return cve_list.default_scope(now)
     if kind == SOURCE_KIND_DEBIAN_SECURITY:
         return debian_tracker.default_scope(now)
     if kind == SOURCE_KIND_UBUNTU_USN:
@@ -167,7 +194,7 @@ def _check_int(value: Any, name: str, low: int, high: int) -> int:
 def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
     """Validate and normalize operator-supplied scope. Unknown keys are
     rejected so a typo never silently changes what is fetched."""
-    if kind not in VALID_SOURCE_KINDS:
+    if kind not in FEED_SOURCE_KINDS:
         raise FeedConfigError("unknown source kind")
     if not isinstance(scope, dict):
         raise FeedConfigError("scope must be an object")
@@ -175,18 +202,22 @@ def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
     if extra:
         raise FeedConfigError(f"unknown scope field(s): {sorted(extra)}")
     releases = scope.get("releases")
-    if releases is None:
-        releases = default_scope(kind)["releases"]
-    if not isinstance(releases, list) or not releases or len(releases) > 12:
-        raise FeedConfigError("releases must be a list of 1 to 12 release names")
     cleaned: List[str] = []
-    for item in releases:
-        if not isinstance(item, str) or not _RELEASE_TOKEN.match(item):
-            raise FeedConfigError(
-                "release names may use letters, digits, '.', '_' and '-'"
-            )
-        if item not in cleaned:
-            cleaned.append(item)
+    if kind in ENRICHMENT_KINDS:
+        if releases:
+            raise FeedConfigError("this feed has no release scope")
+    else:
+        if releases is None:
+            releases = default_scope(kind)["releases"]
+        if not isinstance(releases, list) or not releases or len(releases) > 12:
+            raise FeedConfigError("releases must be a list of 1 to 12 release names")
+        for item in releases:
+            if not isinstance(item, str) or not _RELEASE_TOKEN.match(item):
+                raise FeedConfigError(
+                    "release names may use letters, digits, '.', '_' and '-'"
+                )
+            if item not in cleaned:
+                cleaned.append(item)
     options = scope.get("options") or {}
     if not isinstance(options, dict):
         raise FeedConfigError("options must be an object")
@@ -200,6 +231,13 @@ def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
             "requests_per_second",
             "base_url",
         },
+        SOURCE_KIND_CISA_KEV: {"base_url"},
+        SOURCE_KIND_CVE_LIST_V5: {
+            "since_year",
+            "max_documents_per_run",
+            "requests_per_second",
+            "base_url",
+        },
     }[kind]
     unknown = set(options) - allowed
     if unknown:
@@ -209,7 +247,16 @@ def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
         if key in ("resolved_since_year", "since_year"):
             out[key] = _check_int(value, key, 1999, 2100)
         elif key == "max_documents_per_run":
-            out[key] = _check_int(value, key, 1, redhat_csaf.HARD_MAX_DOCUMENTS)
+            out[key] = _check_int(
+                value,
+                key,
+                1,
+                (
+                    cve_list.HARD_MAX_DOCUMENTS
+                    if kind == SOURCE_KIND_CVE_LIST_V5
+                    else redhat_csaf.HARD_MAX_DOCUMENTS
+                ),
+            )
         elif key == "requests_per_second":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise FeedConfigError("requests_per_second must be a number")
@@ -232,10 +279,10 @@ def validate_scope(kind: str, scope: Any) -> Dict[str, Any]:
 
 
 def ensure_sources(db: Session) -> List[PatchAdvisoryFeedSource]:
-    """The three source rows, created disabled on first use."""
+    """Every source row, created disabled on first use."""
     rows = {r.source_kind: r for r in db.query(PatchAdvisoryFeedSource).all()}
     created = False
-    for kind in sorted(VALID_SOURCE_KINDS):
+    for kind in sorted(FEED_SOURCE_KINDS):
         if kind not in rows:
             row = PatchAdvisoryFeedSource(
                 source_kind=kind,
@@ -257,7 +304,7 @@ def ensure_sources(db: Session) -> List[PatchAdvisoryFeedSource]:
 
 
 def get_source(db: Session, kind: str) -> PatchAdvisoryFeedSource:
-    if kind not in VALID_SOURCE_KINDS:
+    if kind not in FEED_SOURCE_KINDS:
         raise FeedConfigError("unknown source kind")
     ensure_sources(db)
     return (
@@ -439,12 +486,17 @@ def configure_source(
             source.scope = cleaned
             source.config_generation = (source.config_generation or 1) + 1
             source.validators = None
-            source.cursor = {"allow_shrink": True}
+            # One snapshot may be smaller than the last under the new scope. A
+            # record stream has no snapshot to shrink and simply starts over.
+            source.cursor = (
+                None if kind == SOURCE_KIND_CVE_LIST_V5 else {"allow_shrink": True}
+            )
             if source.enabled:
                 source.next_due_at = now
-            withdrawn = _withdraw_outside_scope(db, kind, cleaned, touched, now)
-            if withdrawn:
-                changes["withdrawn_for_scope"] = withdrawn
+            if kind not in ENRICHMENT_KINDS:
+                withdrawn = _withdraw_outside_scope(db, kind, cleaned, touched, now)
+                if withdrawn:
+                    changes["withdrawn_for_scope"] = withdrawn
     if enabled is not None and enabled != source.enabled:
         changes["enabled"] = [source.enabled, enabled]
         source.enabled = enabled
@@ -647,6 +699,16 @@ def _adapter_plan(
 ) -> FeedPlan:
     validators = dict(source.validators or {})
     cursor = dict(source.cursor or {})
+    if kind == SOURCE_KIND_CISA_KEV:
+        return kev.build_plan(fetcher, scope, validators)
+    if kind == SOURCE_KIND_CVE_LIST_V5:
+        return cve_list.build_plan(
+            fetcher,
+            scope,
+            validators,
+            cursor,
+            stored_ids=lambda ids: cve_list.stored_cve_ids(db, ids),
+        )
     if kind == SOURCE_KIND_DEBIAN_SECURITY:
         return debian_tracker.build_plan(
             fetcher, scope, validators, tracked_open=tracked_open_ids(db, kind)
@@ -810,6 +872,8 @@ def _execute_run(
     fetcher: Optional[Fetcher],
     actor: Tuple[Optional[int], Optional[str], Optional[str]],
     now_fn: Callable[[], datetime],
+    prebuilt_plan: Optional[FeedPlan] = None,
+    origin: str = "feed",
 ) -> RunResult:
     kind = source.source_kind
     # The scope and the generation it belongs to are read from one row state.
@@ -820,14 +884,19 @@ def _execute_run(
     plan: Optional[FeedPlan] = None
     details: Dict[str, Any] = {}
     try:
-        plan = _adapter_plan(
+        plan = prebuilt_plan or _adapter_plan(
             db, kind, fetcher or _build_fetcher(kind, scope), source, scope
         )
         run.bytes_fetched = plan.bytes_fetched
         if plan.unchanged:
             result.status = "unchanged"
         else:
-            _apply_plan(db, source, run, plan, result, now_fn, details, generation)
+            if kind in ENRICHMENT_KINDS:
+                _apply_enrichment(
+                    db, source, run, plan, result, now_fn, details, generation, origin
+                )
+            else:
+                _apply_plan(db, source, run, plan, result, now_fn, details, generation)
             run.bytes_fetched = plan.bytes_fetched
             if not (result.imported or result.refreshed or result.withdrawn):
                 result.status = "unchanged"
@@ -854,7 +923,18 @@ def _execute_run(
         logger.warning("applicability recompute after %s refresh failed: %s", kind, exc)
         details["recompute_error"] = _safe_error(exc)
 
-    _finish_run(db, source, run, plan, result, details, now_fn(), actor, generation)
+    _finish_run(
+        db,
+        source,
+        run,
+        plan,
+        result,
+        details,
+        now_fn(),
+        actor,
+        generation,
+        imported=origin == "import",
+    )
     return result
 
 
@@ -982,6 +1062,120 @@ def _apply_plan(
         details["deletions_remaining"] = plan.deletions_remaining
 
 
+def _apply_enrichment(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    run: PatchAdvisoryFeedRun,
+    plan: FeedPlan,
+    result: RunResult,
+    now_fn: Callable[[], datetime],
+    details: Dict[str, Any],
+    generation: int,
+    origin: str,
+) -> None:
+    """Apply what an enrichment source read. The KEV catalog is one complete
+    snapshot applied in a single transaction; CVE records are applied in
+    batches with a resume cursor, and every commit also queues the hosts whose
+    candidates it changed."""
+    if source.source_kind == SOURCE_KIND_CISA_KEV:
+        _apply_kev(db, source, plan, result, now_fn, details, generation, origin)
+    else:
+        _apply_cve_records(
+            db, source, run, plan, result, now_fn, details, generation, origin
+        )
+
+
+def _apply_kev(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    plan: FeedPlan,
+    result: RunResult,
+    now_fn: Callable[[], datetime],
+    details: Dict[str, Any],
+    generation: int,
+    origin: str,
+) -> None:
+    catalog: kev.KevCatalog = plan.payload
+    released = catalog.released_at
+    previous = source.last_source_timestamp
+    if released is not None and previous is not None and released < previous:
+        raise FeedParseError(
+            "catalog is older than the catalog already applied; it was not used"
+        )
+    allow = bool((source.cursor or {}).get("allow_shrink"))
+    counts = kev.apply_catalog(
+        db, catalog, now=now_fn(), origin=origin, allow_shrink=allow
+    )
+    _fence(db, source, generation)
+    if allow:
+        source.cursor = None
+    result.imported += counts.imported
+    result.refreshed += counts.refreshed
+    result.unchanged += counts.unchanged
+    result.withdrawn += counts.removed
+    result.errors += len(catalog.errors)
+    if catalog.errors:
+        details["errors"] = catalog.errors
+    db.flush()
+    plan.coverage = {"catalog_version": catalog.revision, **kev.join_summary(db)}
+    db.commit()
+
+
+def _apply_cve_records(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    run: PatchAdvisoryFeedRun,
+    plan: FeedPlan,
+    result: RunResult,
+    now_fn: Callable[[], datetime],
+    details: Dict[str, Any],
+    generation: int,
+    origin: str,
+) -> None:
+    notes: List[str] = []
+    rejected = 0
+    batch_errors: List[Dict[str, str]] = []
+    try:
+        for batch in plan.batches or []:
+            now = now_fn()
+            actions: List[str] = []
+            keys: Set[str] = set()
+            for payload in batch.records:
+                outcome = cve_list.upsert_record(db, payload, now=now, origin=origin)
+                actions.append(outcome.action)
+                keys |= outcome.keys
+                if outcome.action != "unchanged" and payload.state == "rejected":
+                    rejected += 1
+                if outcome.note and len(notes) < 25:
+                    notes.append(f"{payload.cve_id}: {outcome.note}")
+            _fence(db, source, generation)
+            errors = len(batch.errors)
+            batch_errors.extend(batch.errors[: max(0, 50 - len(batch_errors))])
+            run.heartbeat_at = now
+            if batch.cursor is not None:
+                merged = {**(source.cursor or {}), **batch.cursor}
+                merged.pop("allow_shrink", None)
+                source.cursor = merged
+            run.imported_count = result.imported + actions.count("imported")
+            run.refreshed_count = result.refreshed + actions.count("refreshed")
+            run.unchanged_count = result.unchanged + actions.count("unchanged")
+            run.error_count = result.errors + errors
+            enqueue_hosts_for_keys(db, keys)
+            db.commit()
+            _tally(result, actions)
+            result.errors += errors
+    finally:
+        if rejected:
+            details["rejected_records"] = rejected
+        if notes:
+            details["notes"] = notes
+        if batch_errors:
+            details["errors"] = batch_errors
+    if plan.remaining:
+        details["remaining"] = plan.remaining
+    plan.coverage = {**(plan.coverage or {}), "records": record_counts(db)}
+
+
 def _withdraw_absent(
     db: Session,
     source: PatchAdvisoryFeedSource,
@@ -1034,6 +1228,7 @@ def _finish_run(
     now: datetime,
     actor: Tuple[Optional[int], Optional[str], Optional[str]],
     generation: int,
+    imported: bool = False,
 ) -> None:
     kind = source.source_kind
     superseded = False
@@ -1083,30 +1278,17 @@ def _finish_run(
         source.next_due_at = now + min(
             FAILURE_RETRY, timedelta(hours=source.interval_hours)
         )
-    source.advisory_count = (
-        db.query(PatchAdvisory)
-        .filter(
-            PatchAdvisory.source_kind == kind,
-            PatchAdvisory.origin == "feed",
-            PatchAdvisory.withdrawn_at.is_(None),
-        )
-        .count()
-    )
-    source.withdrawn_count = (
-        db.query(PatchAdvisory)
-        .filter(
-            PatchAdvisory.source_kind == kind,
-            PatchAdvisory.origin == "feed",
-            PatchAdvisory.withdrawn_at.isnot(None),
-        )
-        .count()
-    )
+    source.advisory_count, source.withdrawn_count = _source_counts(db, kind)
     run.details = details or None
     db.commit()
     evaluate_freshness(db, source, now=now)
 
     safe_emit(
-        action=AUDIT_FEED_REFRESHED if ok else AUDIT_FEED_FAILED,
+        action=(
+            (AUDIT_FEED_IMPORTED if imported else AUDIT_FEED_REFRESHED)
+            if ok
+            else AUDIT_FEED_FAILED
+        ),
         outcome="success" if ok else "failure",
         actor_user_id=actor[0],
         actor_username=actor[1],
@@ -1130,7 +1312,121 @@ def _finish_run(
             ),
             "revision": plan.revision if plan else None,
             "error": result.error,
+            "import": imported,
         },
+    )
+
+
+def _source_counts(db: Session, kind: str) -> Tuple[int, int]:
+    """``(active, withdrawn)`` records a source currently holds: advisories,
+    KEV listings (withdrawn means delisted) or CVE records (withdrawn means
+    rejected)."""
+    if kind == SOURCE_KIND_CISA_KEV:
+        base = db.query(CisaKevEntry)
+        return (
+            base.filter(CisaKevEntry.removed_at.is_(None)).count(),
+            base.filter(CisaKevEntry.removed_at.isnot(None)).count(),
+        )
+    if kind == SOURCE_KIND_CVE_LIST_V5:
+        counts = record_counts(db)
+        return counts["published"], counts["rejected"]
+    base = db.query(PatchAdvisory).filter(
+        PatchAdvisory.source_kind == kind, PatchAdvisory.origin == "feed"
+    )
+    return (
+        base.filter(PatchAdvisory.withdrawn_at.is_(None)).count(),
+        base.filter(PatchAdvisory.withdrawn_at.isnot(None)).count(),
+    )
+
+
+def run_import(
+    db: Session,
+    kind: str,
+    document: Any,
+    *,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    now_fn: Callable[[], datetime] = datetime.utcnow,
+) -> RunResult:
+    """Load an enrichment document supplied by an operator (no network).
+
+    The document goes through the same parse, bound, apply, provenance and audit
+    path as a refresh, and is marked as imported. It works with the feed
+    disabled and in offline mode. Raises ``FeedParseError`` for a document that
+    is not usable, before anything is stored."""
+    if kind not in ENRICHMENT_KINDS:
+        raise FeedConfigError("only CISA KEV and CVE record sources accept an import")
+    source = get_source(db, kind)
+    if kind == SOURCE_KIND_CISA_KEV:
+        catalog = kev.parse_catalog(document)
+        plan = FeedPlan(
+            complete=True,
+            payload=catalog,
+            source_timestamp=catalog.released_at,
+            revision=catalog.revision,
+        )
+    else:
+        plan = _import_records_plan(document, source)
+    now = now_fn()
+    with claim_scheduler_job(source.id, namespace=FEED_LOCK_NAMESPACE) as acquired:
+        if not acquired:
+            return RunResult(status="running", already_running=True)
+        _close_stale_runs(db, source, now)
+        if running_run(db, source) is not None:
+            return RunResult(status="running", already_running=True)
+        run = PatchAdvisoryFeedRun(
+            source_id=source.id,
+            trigger="manual",
+            triggered_by=actor_user_id,
+            status="running",
+            started_at=now,
+            heartbeat_at=now,
+        )
+        db.add(run)
+        source.last_attempt_at = now
+        source.last_run_id = None
+        db.commit()
+        source.last_run_id = run.id
+        db.commit()
+        return _execute_run(
+            db,
+            source,
+            run,
+            fetcher=None,
+            actor=(actor_user_id, actor_username, actor_ip),
+            now_fn=now_fn,
+            prebuilt_plan=plan,
+            origin="import",
+        )
+
+
+def _import_records_plan(document: Any, source: PatchAdvisoryFeedSource) -> FeedPlan:
+    items = cve_list.records_from_document(document)
+    payloads: List[cve_list.CveRecordPayload] = []
+    errors: List[Dict[str, str]] = []
+    for item in items:
+        try:
+            payloads.append(cve_list.normalize_cve_record(item))
+        except FeedParseError as exc:
+            errors.append(
+                {"record": str(len(payloads) + len(errors)), "error": str(exc)[:200]}
+            )
+    if not payloads:
+        raise FeedParseError("none of the supplied records is a usable CVE record")
+
+    def batches():
+        size = cve_list.BATCH_SIZE
+        for start in range(0, len(payloads), size):
+            yield cve_list.EnrichmentBatch(
+                records=payloads[start : start + size],
+                errors=errors if start == 0 else [],
+            )
+
+    # An import never moves the refresh position or its backlog schedule.
+    return FeedPlan(
+        batches=batches(),
+        remaining=int((source.cursor or {}).get("backlog") or 0),
     )
 
 

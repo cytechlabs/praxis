@@ -199,12 +199,13 @@ or an internal hostname.
 
 ### Advisory feeds
 
-Publisher advisory feed configuration and refresh outcomes. `target.kind` is `patch_advisory_feed` and `target.id` is the source kind (`debian_security`, `ubuntu_usn` or `redhat_updateinfo`). Context never carries response bodies, tokens or local paths; error text is redacted and bounded.
+Publisher advisory feed configuration and refresh outcomes. `target.kind` is `patch_advisory_feed` and `target.id` is the source kind (`debian_security`, `ubuntu_usn`, `redhat_updateinfo`, or the enrichment sources `cisa_kev` and `cve_list_v5`). Context never carries response bodies, tokens or local paths; error text is redacted and bounded.
 
 | Action | `outcome` | When it fires | `context` keys |
 |---|---|---|---|
 | `patch_advisory_feed.configured` | `success` | An administrator changes a feed's enabled flag, interval or scope. A request that changes nothing is not recorded | `source_kind`, `changes` (map of changed field to its old and new value, or the new scope, and `withdrawn_for_scope` when narrowing the scope withdrew advisories) |
-| `patch_advisory_feed.refresh_completed` | `success` | A refresh finished with status `success` or `unchanged` | `source_kind`, `run_id`, `trigger` (`scheduled` / `manual`), `status`, `imported`, `refreshed`, `unchanged`, `withdrawn`, `errors`, `source_timestamp`, `revision`, `error` (always null) |
+| `patch_advisory_feed.refresh_completed` | `success` | A refresh finished with status `success` or `unchanged` | `source_kind`, `run_id`, `trigger` (`scheduled` / `manual`), `status`, `imported`, `refreshed`, `unchanged`, `withdrawn`, `errors`, `source_timestamp`, `revision`, `error` (always null), `import` (false) |
+| `patch_advisory_feed.imported` | `success` | A document loaded from a file (CISA KEV catalog or CVE records) was applied with status `success` or `unchanged`. A failed import is recorded as `refresh_failed` | Same keys as `.refresh_completed`, with `import` true |
 | `patch_advisory_feed.refresh_failed` | `failure` | A refresh failed; the previous snapshot was retained | Same keys, with `status` `failed` and a redacted `error` |
 | `patch_advisory_feed.refresh_skipped` | `success` | A scheduled or manual refresh was skipped because offline mode is on | `source_kind`, `trigger`, `reason` (`offline`) |
 | `patch_advisory_feed.stale` | `failure` | A feed's last successful refresh passed its freshness deadline (twice the interval). Recorded once per transition | `source_kind`, `last_success_at`, `interval_hours`, `stale_after_hours`, `offline`, `at` |

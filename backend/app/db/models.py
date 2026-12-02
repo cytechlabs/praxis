@@ -1970,7 +1970,8 @@ class PatchAdvisoryFeedSource(Base):  # pylint: disable=too-few-public-methods
     __table_args__ = (
         UniqueConstraint("source_kind", name="uq_patch_advisory_feed_sources_kind"),
         CheckConstraint(
-            "source_kind IN ('ubuntu_usn', 'debian_security', 'redhat_updateinfo')",
+            "source_kind IN ('ubuntu_usn', 'debian_security', 'redhat_updateinfo', "
+            "'cisa_kev', 'cve_list_v5')",
             name="patch_advisory_feed_sources_kind_vocab",
         ),
         CheckConstraint(
@@ -2213,6 +2214,196 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
             "ix_patch_advisory_host_applicability_advisory",
             "advisory_id",
         ),
+    )
+
+
+class CisaKevEntry(Base):  # pylint: disable=too-few-public-methods
+    """One CISA Known Exploited Vulnerabilities catalog entry.
+
+    Keyed by the exact CVE identifier. A listing informs prioritization only:
+    it never changes whether a host is affected, which stays with the vendor
+    package evidence. An entry the catalog no longer lists keeps its row with
+    ``removed_at`` set, so history is preserved and a re-listing restores it.
+    """
+
+    __tablename__ = "cisa_kev_entries"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    cve_id = Column(String(32), nullable=False)
+    vendor_project = Column(String(255), nullable=True)
+    product = Column(String(255), nullable=True)
+    vulnerability_name = Column(String(512), nullable=True)
+    date_added = Column(DateTime, nullable=True)
+    short_description = Column(Text, nullable=True)
+    required_action = Column(Text, nullable=True)
+    due_date = Column(DateTime, nullable=True)
+    known_ransomware_use = Column(String(16), nullable=True)
+    notes = Column(Text, nullable=True)
+    cwes = Column(JSONB, nullable=True)
+    digest = Column(String(64), nullable=False)
+    # ``feed`` rows came from a scheduled or manual refresh, ``import`` rows from
+    # an operator-supplied catalog file.
+    origin = Column(String(16), nullable=False, default="feed", server_default="feed")
+    # The catalog version this entry was last written under.
+    catalog_revision = Column(String(128), nullable=True)
+    first_seen_at = Column(DateTime, nullable=False)
+    # The last snapshot that listed the entry.
+    last_seen_at = Column(DateTime, nullable=False)
+    removed_at = Column(DateTime, nullable=True)
+    removed_reason = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("cve_id", name="uq_cisa_kev_entries_cve"),
+        CheckConstraint(
+            "origin IN ('feed', 'import')", name="cisa_kev_entries_origin_vocab"
+        ),
+        Index("ix_cisa_kev_entries_active", "removed_at"),
+    )
+
+
+class CveRecord(Base):  # pylint: disable=too-few-public-methods
+    """A published or rejected CVE record (CVE List V5 shape).
+
+    ``affected`` holds the normalized product/version statements of the record's
+    CNA container. ``state`` is ``published`` or ``rejected``; a rejected record
+    contributes no host match and keeps its row, with the reason and any
+    replacement, as history. ``record_revision`` is the publisher's own
+    last-modified stamp for the record.
+    """
+
+    __tablename__ = "cve_records"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    cve_id = Column(String(32), nullable=False)
+    state = Column(String(16), nullable=False)
+    record_revision = Column(String(64), nullable=True)
+    assigner = Column(String(255), nullable=True)
+    title = Column(String(512), nullable=True)
+    description = Column(Text, nullable=True)
+    date_published = Column(DateTime, nullable=True)
+    date_updated = Column(DateTime, nullable=True)
+    date_rejected = Column(DateTime, nullable=True)
+    rejected_reason = Column(Text, nullable=True)
+    replaced_by = Column(JSONB, nullable=True)
+    aliases = Column(JSONB, nullable=True)
+    affected = Column(JSONB, nullable=True)
+    digest = Column(String(64), nullable=False)
+    origin = Column(String(16), nullable=False, default="feed", server_default="feed")
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    products = relationship(
+        "CveRecordProduct", cascade="all, delete-orphan", back_populates="record"
+    )
+
+    __table_args__ = (
+        UniqueConstraint("cve_id", name="uq_cve_records_cve"),
+        CheckConstraint(
+            "state IN ('published', 'rejected')", name="cve_records_state_vocab"
+        ),
+        CheckConstraint(
+            "origin IN ('feed', 'import')", name="cve_records_origin_vocab"
+        ),
+        Index("ix_cve_records_state", "state"),
+    )
+
+
+class CveRecordProduct(Base):  # pylint: disable=too-few-public-methods
+    """Candidate-discovery key for a CVE record.
+
+    One row per normalized product keyword a record's ``affected`` statement
+    carries. A key only nominates a candidate; a host finding additionally
+    requires a credible installed-package identity match.
+    """
+
+    __tablename__ = "cve_record_products"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    record_id = Column(
+        Integer, ForeignKey("cve_records.id", ondelete="CASCADE"), nullable=False
+    )
+    key = Column(String(255), nullable=False)
+    key_kind = Column(String(16), nullable=False)
+    affected_index = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    record = relationship("CveRecord", back_populates="products")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "record_id",
+            "key",
+            "key_kind",
+            "affected_index",
+            name="uq_cve_record_products_key",
+        ),
+        CheckConstraint(
+            "key_kind IN ('package_name', 'cpe_product', 'product')",
+            name="cve_record_products_kind_vocab",
+        ),
+        Index("ix_cve_record_products_key", "key"),
+    )
+
+
+class CveHostMatch(Base):  # pylint: disable=too-few-public-methods
+    """What a published CVE record says about one installed package of a host.
+
+    ``state`` describes the evidence, not a vendor verdict: ``in_range`` (the
+    installed version is inside an affected range of the record), ``out_of_range``,
+    ``unknown`` (identity or comparison not credible) or ``superseded`` (a
+    distribution verdict for this exact installed build exists and wins).
+    ``evidence`` carries the upstream revision, the matched identity, the range
+    comparison and the missing evidence.
+    """
+
+    __tablename__ = "cve_host_matches"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    record_id = Column(
+        Integer, ForeignKey("cve_records.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    installed_version = Column(String(255), nullable=True)
+    state = Column(String(16), nullable=False)
+    reason = Column(String(255), nullable=True)
+    evidence = Column(JSONB, nullable=True)
+    record_revision = Column(String(64), nullable=True)
+    evaluated_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    record = relationship("CveRecord", foreign_keys=[record_id])
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "record_id",
+            "package_name",
+            "package_arch",
+            name="uq_cve_host_matches_target",
+        ),
+        CheckConstraint(
+            "state IN ('in_range', 'out_of_range', 'unknown', 'superseded')",
+            name="cve_host_matches_state_vocab",
+        ),
+        Index("ix_cve_host_matches_system_state", "system_id", "state"),
+        Index("ix_cve_host_matches_record", "record_id"),
     )
 
 

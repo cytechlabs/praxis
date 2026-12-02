@@ -156,6 +156,113 @@ describe('AdvisoryFeedSources roles', () => {
   });
 });
 
+describe('AdvisoryFeedSources enrichment sources', () => {
+  const kev = () =>
+    makeSource({
+      source_kind: 'cisa_kev',
+      label: 'x',
+      publisher: 'www.cisa.gov',
+      format: 'KEV catalog JSON',
+      scope: { releases: [], options: {} },
+      counts: { advisories: 1810, withdrawn: 6 },
+      last_revision: '2026.11.30',
+      coverage: { unmatched: 1790, joined_to_advisories: 20 },
+    });
+
+  it('has no release scope and names its records for what they are', async () => {
+    setup({ sources: [kev()] });
+    render(<AdvisoryFeedSources isAdmin canSync />);
+    const c = await waitFor(() => card('cisa_kev'));
+    expect(c.getByText('CISA Known Exploited Vulnerabilities')).toBeTruthy();
+    expect(c.queryByLabelText('Release scope')).toBeNull();
+    expect(c.getByText(/1810 \(6 delisted\)/)).toBeTruthy();
+    expect(c.getByText('Listings')).toBeTruthy();
+    expect(c.getByText('2026.11.30')).toBeTruthy();
+    expect(c.getByText(/Unmatched:/)).toBeTruthy();
+  });
+
+  it('saves only the interval for a source without a release scope', async () => {
+    const seen: unknown[] = [];
+    setup({
+      sources: [kev()],
+      put: (body) => {
+        seen.push(body);
+        return json(200, { ...kev(), ...(body as object) });
+      },
+    });
+    render(<AdvisoryFeedSources isAdmin canSync />);
+    const c = await waitFor(() => card('cisa_kev'));
+    fireEvent.change(c.getByLabelText('Refresh interval'), { target: { value: '6' } });
+    fireEvent.click(c.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(seen).toEqual([{ interval_hours: 6 }]));
+  });
+
+  it('imports a file without the network and reports what changed', async () => {
+    setup({ sources: [kev()] });
+    fetchMock.mockImplementationOnce(async () => json(200, { offline: false, sources: [kev()] }));
+    render(<AdvisoryFeedSources isAdmin={false} canSync />);
+    const c = await waitFor(() => card('cisa_kev'));
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.endsWith('/cisa_kev/import')) {
+        return json(200, {
+          source_kind: 'cisa_kev',
+          status: 'success',
+          run_id: 4,
+          imported: 4,
+          refreshed: 1,
+          unchanged: 0,
+          withdrawn: 2,
+          errors: 0,
+        });
+      }
+      if (url.includes('/feeds/runs')) return json(200, []);
+      return json(200, { offline: false, sources: [kev()] });
+    });
+    const file = new File(['{"vulnerabilities":[]}'], 'kev.json', {
+      type: 'application/json',
+    });
+    fireEvent.change(c.getByLabelText('Import from file'), { target: { files: [file] } });
+    await waitFor(() =>
+      expect(c.getByRole('status').textContent).toContain(
+        'Imported: 4 new, 1 updated, 0 unchanged, 2 delisted.',
+      ),
+    );
+    const post = calls('POST').find(([url]) => String(url).endsWith('/cisa_kev/import'));
+    expect(post?.[1]?.body).toBe('{"vulnerabilities":[]}');
+  });
+
+  it('shows why an import was refused and offers no import to a read-only user', async () => {
+    setup({ sources: [kev()] });
+    const { unmount } = render(<AdvisoryFeedSources isAdmin canSync />);
+    const c = await waitFor(() => card('cisa_kev'));
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? json(422, { detail: 'catalog is older than the catalog already applied' })
+        : url.includes('/feeds/runs')
+          ? json(200, [])
+          : json(200, { offline: false, sources: [kev()] }),
+    );
+    fireEvent.change(c.getByLabelText('Import from file'), {
+      target: { files: [new File(['{}'], 'kev.json')] },
+    });
+    await waitFor(() => expect(c.getByRole('alert').textContent).toContain('older'));
+    unmount();
+    cleanup();
+    setup({ sources: [kev()] });
+    render(<AdvisoryFeedSources isAdmin={false} canSync={false} />);
+    const readOnly = await waitFor(() => card('cisa_kev'));
+    expect(readOnly.queryByLabelText('Import from file')).toBeNull();
+  });
+
+  it('keeps the release scope for an advisory feed', async () => {
+    setup();
+    render(<AdvisoryFeedSources isAdmin canSync />);
+    const c = await waitFor(() => card('debian_security'));
+    expect(c.getByLabelText('Release scope')).toBeTruthy();
+    expect(c.queryByLabelText('Import from file')).toBeNull();
+  });
+});
+
 describe('AdvisoryFeedSources display', () => {
   it('shows counts, revision, and recent runs', async () => {
     setup();

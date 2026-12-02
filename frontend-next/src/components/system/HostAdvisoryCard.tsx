@@ -18,6 +18,8 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
 import AdvisoryEvidence from '@/components/patch-advisories/AdvisoryEvidence';
+import HostCveMatches from '@/components/patch-advisories/HostCveMatches';
+import KevBadge from '@/components/patch-advisories/KevBadge';
 import {
   APPLICABILITY_STATE_LABELS,
   describeRowState,
@@ -185,6 +187,7 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
                           >
                             {r.advisory.source_advisory_id}
                           </Link>
+                          <KevBadge prioritization={r.prioritization} className="ml-2" />
                         </td>
                         <td className="px-3 py-1.5 text-content">
                           {SEVERITY_LABELS[r.advisory.severity]}
@@ -253,6 +256,7 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
             </table>
           </div>
         )}
+        <HostCveMatches systemId={systemId} />
       </div>
     );
   };

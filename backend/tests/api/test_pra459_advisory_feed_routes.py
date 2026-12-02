@@ -54,7 +54,13 @@ def test_feed_routes_are_not_shadowed_by_the_advisory_id_route(authed_client):
     res = authed_client.get(BASE)
     assert res.status_code == 200, res.text
     kinds = {s["source_kind"] for s in res.json()["sources"]}
-    assert kinds == {"debian_security", "ubuntu_usn", "redhat_updateinfo"}
+    assert kinds == {
+        "debian_security",
+        "ubuntu_usn",
+        "redhat_updateinfo",
+        "cisa_kev",
+        "cve_list_v5",
+    }
     # The literal segments still reach their own handlers, never a 422 on int().
     assert authed_client.get(f"{BASE}/runs").status_code == 200
     assert authed_client.get("/patch/advisories/assessment").status_code == 200
