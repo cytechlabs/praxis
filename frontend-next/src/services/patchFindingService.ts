@@ -507,7 +507,13 @@ export interface CveLookup {
     feeds: Record<string, string>;
   };
   by_distribution: Array<{ distribution: string; hosts: VerdictCounts }>;
-  filter: { verdict: FindingVerdict | null; outcome: NextAction | null; host_group: CveHostGroup | null };
+  filter: {
+    verdict: FindingVerdict | null;
+    outcome: NextAction | null;
+    host_group: CveHostGroup | null;
+    remediation?: RemediationStatus | null;
+    fix?: 'published' | null;
+  };
   item_kind: 'finding' | 'host';
   total: number;
   offset: number;
@@ -594,6 +600,68 @@ function query(params: Record<string, string | number | boolean | undefined>): s
 }
 
 // ---------------------------------------------------------------------------
+// CVE status changes
+// ---------------------------------------------------------------------------
+
+export type CveChangeKind =
+  | 'exposure_confirmed'
+  | 'vendor_fix_published'
+  | 'update_available'
+  | 'verification_pending'
+  | 'verified_fixed'
+  | 'still_affected';
+
+export interface CveChangeTransition {
+  kind: CveChangeKind;
+  label: string;
+  /** Hosts in the viewer's fleet scope that ever went through this change. */
+  hosts: number;
+  /** Of those, the hosts for which it still holds now. */
+  current_hosts: number;
+  /** When Praxis first observed it, however many times it repeated. */
+  first_at: string | null;
+  /** The most recent occurrence. */
+  latest_at: string | null;
+  /** The most separate times it happened to any one host, runs inside one episode
+   *  included (1 when it never repeated). */
+  episodes: number;
+  /** Separate times it happened, summed over hosts. */
+  occurrences?: number;
+  /** Hosts it happened to more than once. */
+  repeated_hosts?: number;
+  /** When its most recent occurrences happened, oldest first. */
+  occurrence_times?: string[];
+  /** Exact-CVE page narrowed to the hosts this change is about. */
+  href: string;
+}
+
+export interface CveChangeState {
+  hosts: number;
+  affected_hosts: number;
+  hosts_with_update_offer: number;
+  by_verdict: Record<string, number>;
+  by_remediation: Record<string, number>;
+  by_next_action: Record<string, number>;
+}
+
+export interface CveChange {
+  cve_id: string;
+  latest_change_at: string | null;
+  first_change_at: string | null;
+  transitions: CveChangeTransition[];
+  /** Where the hosts that changed stand now, from the live findings. */
+  current: CveChangeState;
+  href: string;
+}
+
+export interface CveChanges {
+  window_days: number;
+  total: number;
+  items: CveChange[];
+  generated_at: string;
+}
+
+// ---------------------------------------------------------------------------
 // Clients
 // ---------------------------------------------------------------------------
 
@@ -619,6 +687,12 @@ export async function getOutcomeGroups(): Promise<OutcomeGroups> {
   return res.json();
 }
 
+export async function getCveChanges(opts: { limit?: number } = {}): Promise<CveChanges> {
+  const res = await apiFetch(`${BASE}/changes${query({ ...opts })}`);
+  await expectOk(res, 'fetch CVE status changes failed');
+  return res.json();
+}
+
 export async function getFindingCoverage(): Promise<FindingCoverage> {
   const res = await apiFetch(`${BASE}/coverage`);
   await expectOk(res, 'fetch assessment coverage failed');
@@ -631,6 +705,8 @@ export async function lookupCve(
     verdict?: FindingVerdict;
     outcome?: NextAction;
     host_group?: CveHostGroup;
+    remediation?: RemediationStatus;
+    fix?: 'published';
     offset?: number;
     limit?: number;
   } = {},

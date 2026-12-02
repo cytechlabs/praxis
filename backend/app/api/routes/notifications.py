@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ...core.auth import get_current_user
 from ...db.models import Notification, NotificationPreference, User
 from ...db.session import get_db
+from ...services import operator_notice_service
 
 router = APIRouter(redirect_slashes=False)
 
@@ -35,13 +36,17 @@ def _utc_iso(dt):
     return dt.isoformat() + "Z"
 
 
-def _notification_to_dict(n: Notification) -> Dict[str, Any]:
-    """Convert a Notification model to a dictionary."""
+def _notification_to_dict(
+    n: Notification, text: Optional[tuple] = None
+) -> Dict[str, Any]:
+    """Convert a Notification model to a dictionary. ``text`` is the title and
+    message of a fleet-state notice as its reader may see it now."""
+    title, message = text if text is not None else (n.title, n.message)
     return {
         "id": n.id,
         "type": n.type,
-        "title": n.title,
-        "message": n.message,
+        "title": title,
+        "message": message,
         "severity": n.severity,
         "is_read": n.is_read,
         "user_id": n.user_id,
@@ -72,6 +77,10 @@ async def list_notifications(
         if disabled:
             query = query.filter(Notification.type.notin_(disabled))
 
+        # A fleet-state notice is shown only while a host it concerns is in the
+        # reader's current fleet scope.
+        query = query.filter(operator_notice_service.visible_clause(db, current_user))
+
         if is_read is not None:
             query = query.filter(Notification.is_read == is_read)
 
@@ -86,12 +95,16 @@ async def list_notifications(
             .all()
         )
 
+        projected = operator_notice_service.project(db, current_user, notifications)
+        shown = [n for n in notifications if projected.get(n.id, True) is not None]
         return {
             "status": "success",
-            "total": total,
+            "total": total - (len(notifications) - len(shown)),
             "limit": limit,
             "offset": offset,
-            "notifications": [_notification_to_dict(n) for n in notifications],
+            "notifications": [
+                _notification_to_dict(n, projected.get(n.id)) for n in shown
+            ],
         }
     except Exception as e:
         raise HTTPException(
@@ -119,6 +132,7 @@ async def get_unread_count(
         disabled = _get_disabled_types(db, current_user.id)
         if disabled:
             query = query.filter(Notification.type.notin_(disabled))
+        query = query.filter(operator_notice_service.visible_clause(db, current_user))
 
         count = query.count()
         return {"status": "success", "unread_count": count}
@@ -134,17 +148,26 @@ async def mark_all_as_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Mark all notifications as read for the current user."""
+    """Mark all notifications the current user can see as read.
+
+    A fleet-state notice outside the reader's current fleet scope is not theirs
+    to act on: it stays as it is, as it would on the list."""
     try:
-        updated = (
-            db.query(Notification)
+        visible = (
+            db.query(Notification.id)
             .filter(
                 or_(
                     Notification.user_id == current_user.id,
                     Notification.user_id.is_(None),
                 ),
                 Notification.is_read == False,  # noqa: E712
+                operator_notice_service.visible_clause(db, current_user),
             )
+            .scalar_subquery()
+        )
+        updated = (
+            db.query(Notification)
+            .filter(Notification.id.in_(visible))
             .update({"is_read": True}, synchronize_session="fetch")
         )
         db.commit()
@@ -177,6 +200,7 @@ async def mark_as_read(
                     Notification.user_id == current_user.id,
                     Notification.user_id.is_(None),
                 ),
+                operator_notice_service.visible_clause(db, current_user),
             )
             .first()
         )
@@ -189,7 +213,12 @@ async def mark_as_read(
 
         return {
             "status": "success",
-            "notification": _notification_to_dict(notification),
+            "notification": _notification_to_dict(
+                notification,
+                operator_notice_service.project(db, current_user, [notification]).get(
+                    notification.id
+                ),
+            ),
         }
     except HTTPException:
         raise

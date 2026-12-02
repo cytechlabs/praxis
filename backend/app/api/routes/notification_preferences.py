@@ -48,6 +48,14 @@ ALL_EVENT_TYPES = [
     "remediation.ready",
     "remediation.executed",
     "remediation.failed",
+    # Fleet CVE status changes and advisory feed freshness. Emitted by
+    # ``patch_cve_changes_service`` and ``advisory_feeds.freshness_notices``.
+    "cve.exposure_confirmed",
+    "cve.fix_published",
+    "cve.update_available",
+    "cve.verification",
+    "feed.stale",
+    "feed.recovered",
 ]
 
 

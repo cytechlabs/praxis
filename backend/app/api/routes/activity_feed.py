@@ -24,6 +24,7 @@ from ...db.models import (
     User,
 )
 from ...db.session import get_db
+from ...services import operator_notice_service
 from ...services.access_authorization_service import scoped_system_ids
 
 router = APIRouter(redirect_slashes=False)
@@ -55,6 +56,7 @@ def _build_feed_items(
     fetch_limit: int,
     include_audit: bool,
     allowed_system_ids: Optional[set],
+    viewer_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Query each source table and normalize into feed items.
 
@@ -233,6 +235,12 @@ def _build_feed_items(
     # --- Notification ---
     if source is None or source == "notification":
         q = db.query(Notification)
+        # A notification addressed to one operator can carry counts for that
+        # operator's own fleet scope, so no one else's rows are listed.
+        if viewer_id is not None:
+            q = q.filter(
+                (Notification.user_id == viewer_id) | (Notification.user_id.is_(None))
+            )
         if user_id is not None:
             q = q.filter(
                 (Notification.user_id == user_id) | (Notification.user_id.is_(None))
@@ -243,21 +251,32 @@ def _build_feed_items(
             q = q.filter(Notification.created_at <= to_date)
         if system_id is not None:
             q = q.filter(False)  # notifications don't have system_id
+        viewer = db.get(User, viewer_id) if viewer_id is not None else None
+        if viewer is not None:
+            q = q.filter(operator_notice_service.visible_clause(db, viewer))
         notifs = q.order_by(Notification.created_at.desc()).limit(fetch_limit).all()
+        text = (
+            operator_notice_service.project(db, viewer, notifs)
+            if viewer is not None
+            else {}
+        )
         for n in notifs:
+            if text.get(n.id, True) is None:
+                continue
+            title, message = text.get(n.id) or (n.title, n.message)
             items.append(
                 {
                     "id": f"notification-{n.id}",
                     "source": "notification",
                     "event_type": n.type,
-                    "description": n.title,
+                    "description": title,
                     "user_id": n.user_id,
                     "username": _username(n.user_id),
                     "system_id": None,
                     "system_hostname": None,
                     "timestamp": utc_iso(n.created_at),
                     "details": {
-                        "message": n.message,
+                        "message": message,
                         "severity": n.severity,
                         "is_read": n.is_read,
                     },
@@ -311,6 +330,7 @@ async def activity_feed(
         fetch_limit,
         include_audit=can_read_audit,
         allowed_system_ids=allowed_system_ids,
+        viewer_id=current_user.id,
     )
 
     # Sort by timestamp descending

@@ -1209,8 +1209,14 @@ def cancel_execution(
     # retroactively roll back the cancel. Lazy import to avoid a
     # circular reference (patch_reboot_service imports vocab constants
     # from this module).
-    from . import patch_reboot_service
+    from . import patch_cve_changes_service, patch_reboot_service
 
+    # Hosts that finished before the cancel still await verification.
+    try:
+        patch_cve_changes_service.record_execution(db, execution.id)
+    except Exception:  # pylint: disable=broad-except
+        db.rollback()
+        logger.exception("could not record CVE status for execution %s", execution.id)
     patch_reboot_service.auto_reconcile_on_terminal(
         db,
         execution.id,

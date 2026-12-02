@@ -4,7 +4,7 @@ Uses APScheduler with BackgroundScheduler for sync SQLAlchemy sessions.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import TYPE_CHECKING, Callable
 
@@ -383,12 +383,16 @@ class SchedulerService:
             # Freshness watchdog. Evaluates every feed's last successful
             # refresh against its deadline, so a feed that stopped refreshing
             # is flagged stale even when no refresh run records are produced.
+            # The first pass runs shortly after start, so a feed already stale at
+            # deployment, or still stale once offline mode ends, is announced
+            # without waiting a full interval.
             self.scheduler.add_job(
                 self._run_advisory_feed_watchdog,
                 trigger=IntervalTrigger(minutes=10),
                 id="advisory_feed_watchdog",
                 name="Advisory feed freshness watchdog",
                 replace_existing=True,
+                next_run_time=datetime.now(timezone.utc) + timedelta(seconds=45),
             )
 
             # Governed CVE remediation. The reconcile pass advances automatic
@@ -853,8 +857,9 @@ class SchedulerService:
 
     @_guarded("advisory_feed_watchdog")
     def _run_advisory_feed_watchdog(self):
-        """Record stale/recovered transitions for every advisory feed and resume
-        queued host recomputation."""
+        """Record stale/recovered transitions for every advisory feed, resume
+        queued host recomputation and announce settled CVE status changes."""
+        from . import patch_cve_changes_service
         from .advisory_feeds import sync as feed_sync
         from .patch_advisory_service import drain_recompute_queue
 
@@ -864,6 +869,8 @@ class SchedulerService:
             # Resume host recomputation an earlier crash or interruption left
             # queued, independently of any refresh run.
             drain_recompute_queue(db, limit=500)
+            # Announce settled CVE status changes as one notice per operator.
+            patch_cve_changes_service.dispatch_notices(db)
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Advisory feed watchdog failed: %s", e)
         finally:

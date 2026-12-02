@@ -63,6 +63,7 @@ from ..db.models import (
 )
 from . import patch_activation
 from . import patch_advisory_service as advisories_svc
+from . import patch_cve_changes_service as cve_changes
 from . import patch_priority_scoring as scoring
 from .advisory_feeds import kev
 from .advisory_feeds import sync as feed_sync
@@ -834,12 +835,18 @@ def _load_remediation(
     accs: Dict[Tuple[int, str, str, str], _Acc],
     scope: Optional[Set[int]],
     exact_rows: Optional[Set[int]] = None,
+    redact_scope: Optional[Set[int]] = None,
 ) -> Dict[Tuple[int, str], List[Dict[str, Any]]]:
     """Candidate plan and execution records for each (host, package), newest
     first. Only records the viewer may see are returned: a plan or execution that
     touches a host outside the viewer's fleet scope is omitted whole, so none of
     its metadata (identity, state, reasons) reaches a scoped viewer through a
-    host they can see."""
+    host they can see.
+
+    ``redact_scope`` is the alternative for a caller that reports each host's own
+    result: records are kept, and one that spans hosts outside ``redact_scope``
+    is marked ``opaque`` so its identity and free text are withheld while the
+    host's own status survives."""
     pairs = sorted({(a.system_id, a.package) for a in accs.values()})
     raw: Dict[Tuple[int, str], List[Tuple[Any, Any, Any]]] = defaultdict(list)
     for chunk in _chunks(pairs):
@@ -871,9 +878,10 @@ def _load_remediation(
             raw[(plan_host.system_id, selected.package_name)].append(
                 (selected, plan_host, plan)
             )
-    if scope is not None:
+    judged = scope if scope is not None else redact_scope
+    members: Dict[int, Set[int]] = defaultdict(set)
+    if judged is not None:
         plan_ids = sorted({plan.id for rows in raw.values() for _, _, plan in rows})
-        members: Dict[int, Set[int]] = defaultdict(set)
         for chunk in _chunks(plan_ids):
             for plan_id, system_id in db.query(
                 PatchUpdatePlanHost.plan_id, PatchUpdatePlanHost.system_id
@@ -882,6 +890,7 @@ def _load_remediation(
                 PatchUpdatePlanHost.system_id.isnot(None),
             ):
                 members[plan_id].add(system_id)
+    if scope is not None:
         raw = {
             key: [r for r in rows if _scope_allows(members[r[2].id], scope)]
             for key, rows in raw.items()
@@ -903,7 +912,7 @@ def _load_remediation(
             PatchUpdateExecution.id.in_(chunk)
         ):
             execution_rows[row.id] = row
-        if scope is not None:
+        if judged is not None:
             for execution_id, system_id in db.query(
                 PatchUpdateExecutionHost.execution_id,
                 PatchUpdateExecutionHost.system_id_snapshot,
@@ -935,8 +944,18 @@ def _load_remediation(
                 exec_members[host_run.execution_id], scope
             ):
                 continue
+            opaque = redact_scope is not None and (
+                not _scope_allows(members[plan.id], redact_scope)
+                or (
+                    host_run is not None
+                    and not _scope_allows(
+                        exec_members[host_run.execution_id], redact_scope
+                    )
+                )
+            )
             records.append(
                 {
+                    "opaque": opaque,
                     "selected": selected,
                     "plan_host": plan_host,
                     "plan": plan,
@@ -1018,6 +1037,20 @@ def _correlate(
     return None
 
 
+# Remediation states that describe a plan or an execution, not a host's own
+# result, and so are never shown for a run that spans hosts outside the viewer's
+# fleet scope.
+_PRE_RUN_STATUSES = frozenset(
+    {
+        REMEDIATION_PLANNED,
+        REMEDIATION_AWAITING_APPROVAL,
+        REMEDIATION_AWAITING_WINDOW,
+        REMEDIATION_IN_PROGRESS,
+        REMEDIATION_HELD,
+    }
+)
+
+
 def _remediation(
     records: Optional[List[Dict[str, Any]]],
     *,
@@ -1051,7 +1084,8 @@ def _remediation(
         if why_not is None:
             chosen = rec
             break
-        unrelated.append({"plan_id": rec["plan"].id, "why": why_not})
+        if not rec.get("opaque"):
+            unrelated.append({"plan_id": rec["plan"].id, "why": why_not})
     if chosen is None:
         out: Dict[str, Any] = {
             "status": REMEDIATION_NONE,
@@ -1063,18 +1097,29 @@ def _remediation(
         return out, None
     plan, plan_host, selected = chosen["plan"], chosen["plan_host"], chosen["selected"]
     host_run, execution = chosen["execution_host"], chosen["execution"]
+    opaque = bool(chosen.get("opaque"))
     base = {
-        "plan_id": plan.id,
-        "plan_name": plan.name,
-        "plan_state": plan.state,
-        "execution_id": host_run.execution_id if host_run else None,
-        "scheduled_start_at": _iso(plan.scheduled_start_at),
+        "plan_id": None if opaque else plan.id,
+        "plan_name": None if opaque else plan.name,
+        "plan_state": None if opaque else plan.state,
+        "execution_id": None if opaque or not host_run else host_run.execution_id,
+        "scheduled_start_at": None if opaque else _iso(plan.scheduled_start_at),
     }
 
     def done(
         status: str, reason: Optional[str]
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        return {**base, "status": status, "reason": reason}, chosen
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        # A run that spans hosts the viewer cannot see describes only what
+        # happened to this host: its own outcome once it ran. Everything before
+        # that (a draft, an approval, a window, a hold, a pause, a host not yet
+        # started) is the plan's or the execution's own state, so it reads as no
+        # remediation. Free text is withheld too, since it can name those hosts.
+        if opaque and (
+            status in _PRE_RUN_STATUSES
+            or (host_run is not None and host_run.state == "pending")
+        ):
+            return {"status": REMEDIATION_NONE, "reason": None, "plan_id": None}, None
+        return {**base, "status": status, "reason": None if opaque else reason}, chosen
 
     if selected.state in ("excluded", "unresolvable"):
         detail = selected.details or {}
@@ -1623,6 +1668,7 @@ def build_snapshot(
     viewer_scope: Any = _SAME,
     observing: bool = False,
     exact_rows: Optional[Set[int]] = None,
+    redact_scope: Optional[Set[int]] = None,
 ) -> Snapshot:
     """Every finding of the hosts in ``system_ids`` (``None`` is tenant-wide).
 
@@ -1639,7 +1685,10 @@ def build_snapshot(
     for the timeline writer, which runs right after a recompute and so ignores
     queued recomputes. ``exact_rows`` limits remediation correlation to those
     selected-package rows (and so to their exact runs), for internal callers that
-    must judge one specific run rather than whichever plan matches best."""
+    must judge one specific run rather than whichever plan matches best.
+    ``redact_scope`` (with ``viewer_scope=None``) reports each host's own
+    remediation status from the exact run while withholding the identity and free
+    text of any plan or execution that spans hosts outside that scope."""
     now = now or datetime.utcnow()
     scope = system_ids if viewer_scope is _SAME else viewer_scope
     hosts = _load_hosts(db, system_ids, now)
@@ -1661,7 +1710,7 @@ def build_snapshot(
         # Observation runs right after a recompute has refreshed the evidence,
         # while that recompute's queue entry may not be cleared yet.
         ctx["queued"] = {}
-    remediation = _load_remediation(db, accs, scope, exact_rows)
+    remediation = _load_remediation(db, accs, scope, exact_rows, redact_scope)
     backports = _fixed_target_backport(
         db, (row for acc in accs.values() for row, _ in acc.vendor)
     )
@@ -2170,7 +2219,10 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
     new episode but never moves the first detection later. Returns the number of
     rows written."""
     now = now or datetime.utcnow()
-    snap = build_snapshot(db, {system_id}, now=now, observing=True)
+    # Judged from the exact internal context: a plan or execution that spans
+    # hosts of several fleets would otherwise be hidden from a one-host view and
+    # leave the host's update run unrecorded.
+    snap = build_snapshot(db, {system_id}, now=now, observing=True, viewer_scope=None)
     existing = {
         (r.system_id, r.finding_key, r.package_name, r.package_arch or ""): r
         for r in db.query(PatchFindingTimeline).filter(
@@ -2178,6 +2230,9 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
         )
     }
     written = 0
+    # Findings the host already had a timeline for before this observation. A
+    # finding that starts a new episode below is new, whatever came before.
+    carried = set(existing)
     for finding in snap.findings:
         slot = (
             system_id,
@@ -2207,6 +2262,7 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
                 # A new episode of the same finding. The first detection and the
                 # earliest fix are history and stay; only the episode's own
                 # fields are taken again.
+                carried.discard(slot)
                 row.episode = (row.episode or 1) + 1
                 row.episode_started_at = now
                 row.episode_fix_first_available_at = None
@@ -2234,6 +2290,9 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
             if row is not None and row.resolved_at is None:
                 row.resolved_at = now
                 written += 1
+    written += cve_changes.record_host(
+        db, system_id, snap.findings, snap.fix_offers, existing, carried, now
+    )
     if written:
         db.commit()
     return written
@@ -2674,6 +2733,8 @@ def cve_lookup(
     verdict: Optional[str] = None,
     outcome: Optional[str] = None,
     host_group: Optional[str] = None,
+    remediation: Optional[str] = None,
+    fix: Optional[str] = None,
     offset: int = 0,
     limit: int = 100,
 ) -> Dict[str, Any]:
@@ -2689,7 +2750,12 @@ def cve_lookup(
     if normalized is None:
         raise ValueError("not a CVE identifier")
     presence = _catalog_presence(db, normalized)
-    snap = build_snapshot(db, scope, cve_id=normalized, viewer_scope=scope)
+    # Each host's own remediation result is reported from the exact runs, so the
+    # drill-down agrees with the counts the changes view gives for the same hosts;
+    # a run that spans hosts outside the scope is described without its identity.
+    snap = build_snapshot(
+        db, scope, cve_id=normalized, viewer_scope=None, redact_scope=scope
+    )
     in_scope = snap.hosts
     assessed_ids = {i for i, h in in_scope.items() if h.assessed}
     found = snap.findings
@@ -2725,7 +2791,7 @@ def cve_lookup(
     without_finding = assessed_ids - with_finding
     clean_ids = without_finding - not_current_ids
     if host_group is None or host_group == "with_finding":
-        drill = _drill_findings(found, verdict, outcome)
+        drill = _drill_findings(found, verdict, outcome, remediation, fix)
         kind = "finding"
     else:
         wanted = {
@@ -2798,7 +2864,13 @@ def cve_lookup(
             "feeds": snap.feeds,
         },
         "by_distribution": _by_distribution(found),
-        "filter": {"verdict": verdict, "outcome": outcome, "host_group": host_group},
+        "filter": {
+            "verdict": verdict,
+            "outcome": outcome,
+            "host_group": host_group,
+            "remediation": remediation,
+            "fix": fix,
+        },
         "item_kind": kind,
         "total": len(drill),
         "offset": offset,
@@ -2811,14 +2883,33 @@ def cve_lookup(
     }
 
 
+VALID_FIX_FILTERS = ("published",)
+
+
+def _fix_matches(finding: Dict[str, Any], fix: str) -> bool:
+    """``published``: an affected finding for which the vendor names a fixed
+    version, the exact set a vendor-fix announcement is about."""
+    if fix == "published":
+        return finding["verdict"] == VERDICT_CONFIRMED and bool(
+            (finding.get("vendor") or {}).get("fixed_version")
+        )
+    return False
+
+
 def _drill_findings(
-    found: List[Dict[str, Any]], verdict: Optional[str], outcome: Optional[str]
+    found: List[Dict[str, Any]],
+    verdict: Optional[str],
+    outcome: Optional[str],
+    remediation: Optional[str] = None,
+    fix: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     drill = [
         f
         for f in found
         if (verdict is None or f["verdict"] == verdict)
         and (outcome is None or f["next_action"]["state"] == outcome)
+        and (remediation is None or f["remediation"]["status"] == remediation)
+        and (fix is None or _fix_matches(f, fix))
     ]
     order = {v: i for i, v in enumerate(VALID_VERDICTS)}
     drill.sort(

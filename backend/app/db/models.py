@@ -2467,6 +2467,69 @@ class PatchFindingTimeline(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+class PatchCveTransition(Base):  # pylint: disable=too-few-public-methods
+    """One durable change in what Praxis observes about a CVE on one host.
+
+    A row records the first time an observation became true, so the time and
+    meaning of the original transition survive later changes: the current state
+    is read from the live findings, never from this history. ``kind`` is the
+    meaning (``exposure_confirmed``, ``vendor_fix_published``,
+    ``update_available``, ``verification_pending``, ``verified_fixed``,
+    ``still_affected``); ``basis`` separates distinct occurrences of the same
+    meaning (a fixed or candidate version, a remediation run) and ``episode`` is
+    the finding's episode, so a repeated evaluation or inventory scan finds its
+    row already present and writes nothing.
+
+    ``baseline`` rows hold the state a host already had when it was first
+    observed. They are never listed or announced. ``notified_at`` is set by the
+    one dispatcher run that announced the row to operators.
+    """
+
+    __tablename__ = "patch_cve_transitions"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    kind = Column(String(24), nullable=False)
+    basis = Column(String(255), nullable=False, default="", server_default="")
+    episode = Column(Integer, nullable=False, default=1, server_default="1")
+    occurred_at = Column(DateTime, nullable=False)
+    detail = Column(JSONB, nullable=True)
+    baseline = Column(Boolean, nullable=False, default=False, server_default="false")
+    notified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "kind",
+            "basis",
+            "episode",
+            name="uq_patch_cve_transitions_occurrence",
+        ),
+        CheckConstraint(
+            "kind IN ('host_baseline', 'exposure_confirmed', "
+            "'vendor_fix_published', 'update_available', 'verification_pending', "
+            "'verified_fixed', 'still_affected')",
+            name="patch_cve_transitions_kind_vocab",
+        ),
+        CheckConstraint("episode >= 1", name="patch_cve_transitions_episode_min"),
+        Index("ix_patch_cve_transitions_key", "finding_key", "occurred_at"),
+        Index("ix_patch_cve_transitions_system", "system_id"),
+        Index(
+            "ix_patch_cve_transitions_unnotified",
+            "created_at",
+            postgresql_where=sa_text("notified_at IS NULL AND baseline = false"),
+        ),
+    )
+
+
 class PatchFindingReview(Base):  # pylint: disable=too-few-public-methods
     """An operator's reasoned review of one potential match.
 
@@ -4236,11 +4299,175 @@ class Notification(Base):  # pylint: disable=too-few-public-methods
     is_read = Column(Boolean, default=False)
     user_id = Column(Integer, ForeignKey("user.id"), nullable=True)  # null = all users
     related_job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
+    # A notification about fleet state points at its notice. Its text is then
+    # projected for the reader's current fleet scope each time it is read, so what
+    # is stored names no host, count or CVE.
+    notice_id = Column(
+        Integer,
+        ForeignKey("operator_notices.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
     user = relationship("User")
     job = relationship("Job")
+
+
+class OperatorNotice(Base):  # pylint: disable=too-few-public-methods
+    """One announcement about fleet state, shared by every operator it reaches.
+
+    ``kind`` is ``cve`` (a batch of CVE status changes) or ``feed`` (an advisory
+    feed going stale or recovering). The hosts it concerns are rows of
+    ``OperatorNoticeHost``; each operator's notification points here and is read
+    through the operator's current fleet scope, so a revoked or expired grant
+    stops showing it. ``dedupe_key`` makes creating the same announcement twice a
+    no-op. External delivery is tracked per channel in ``OperatorNoticeDelivery``;
+    ``fanned_out_at`` is set once those rows exist.
+    """
+
+    __tablename__ = "operator_notices"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    kind = Column(String(16), nullable=False)
+    event_type = Column(String(50), nullable=False)
+    dedupe_key = Column(String(255), nullable=False)
+    source_kind = Column(String(32), nullable=True)
+    payload = Column(JSONB, nullable=True)
+    # Set once the external channels it concerns were recorded as deliveries.
+    fanned_out_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_operator_notices_dedupe"),
+        CheckConstraint("kind IN ('cve', 'feed')", name="operator_notices_kind_vocab"),
+        Index(
+            "ix_operator_notices_unfanned",
+            "created_at",
+            postgresql_where=sa_text("fanned_out_at IS NULL"),
+        ),
+    )
+
+
+class OperatorNoticeDelivery(Base):  # pylint: disable=too-few-public-methods
+    """One external channel's delivery of one operator notice.
+
+    The unique key (notice, channel) makes recording a delivery idempotent. A
+    worker owns a delivery only while it holds an unexpired claim
+    (``claimed_at``), so two workers never send the same one. ``alert_history_id``
+    is the channel's own delivery record, whose retries are per channel; a
+    delivery is ``handed_off`` once that record exists and was attempted.
+    """
+
+    __tablename__ = "operator_notice_deliveries"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notice_id = Column(
+        Integer, ForeignKey("operator_notices.id", ondelete="CASCADE"), nullable=False
+    )
+    alert_config_id = Column(
+        Integer, ForeignKey("alert_configs.id", ondelete="CASCADE"), nullable=False
+    )
+    state = Column(String(16), nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    claimed_at = Column(DateTime, nullable=True)
+    # Fencing token of the current claim: new on every claim, so a worker whose
+    # lease was taken over cannot send or finish under the new owner's claim.
+    claim_token = Column(String(36), nullable=True)
+    last_error = Column(String(255), nullable=True)
+    alert_history_id = Column(
+        Integer, ForeignKey("alert_history.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "notice_id", "alert_config_id", name="uq_operator_notice_deliveries"
+        ),
+        CheckConstraint(
+            "state IN ('pending', 'in_flight', 'handed_off', 'abandoned')",
+            name="operator_notice_deliveries_state_vocab",
+        ),
+        Index(
+            "ix_operator_notice_deliveries_open",
+            "state",
+            "claimed_at",
+            postgresql_where=sa_text("state IN ('pending', 'in_flight')"),
+        ),
+    )
+
+
+class OperatorNoticeHost(Base):  # pylint: disable=too-few-public-methods
+    """A host (and, for a CVE notice, a CVE) an operator notice concerns."""
+
+    __tablename__ = "operator_notice_hosts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notice_id = Column(
+        Integer, ForeignKey("operator_notices.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False, default="", server_default="")
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "notice_id", "finding_key", "system_id", name="uq_operator_notice_hosts"
+        ),
+        Index("ix_operator_notice_hosts_system", "system_id"),
+    )
+
+
+class AdvisoryFeedOutage(Base):  # pylint: disable=too-few-public-methods
+    """One stretch during which an enabled feed was stale.
+
+    ``started_at`` is when the stale transition was recorded and
+    ``last_success_at`` the source's last success then. ``notified_at`` is
+    when operators were told, and ``closed_at`` when the outage ended, with
+    ``closed_by`` saying how: ``recovered`` (operators told), or silently when the
+    feed was switched off, restored while offline, or recovered before anyone was
+    told. A recovery is announced only for an outage operators were told about.
+    """
+
+    __tablename__ = "advisory_feed_outages"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_kind = Column(String(32), nullable=False)
+    started_at = Column(DateTime, nullable=False)
+    # The source's last successful refresh when the outage began. A recovery
+    # needs a success newer than this: a longer interval makes a source read as
+    # fresh again without new data, and that is not a recovery.
+    last_success_at = Column(DateTime, nullable=True)
+    notified_at = Column(DateTime, nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    closed_by = Column(String(16), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "source_kind", "started_at", name="uq_advisory_feed_outages_start"
+        ),
+        CheckConstraint(
+            "closed_by IS NULL OR closed_by IN ('recovered', 'disabled', "
+            "'offline', 'unannounced', 'superseded')",
+            name="advisory_feed_outages_closed_by_vocab",
+        ),
+    )
 
 
 class NotificationPreference(Base):  # pylint: disable=too-few-public-methods
