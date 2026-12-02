@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -435,6 +435,7 @@ def _request_snapshot(
     scheduled_start_at: Optional[datetime],
     maintenance_window_id: Optional[int],
     reboot_window_id: Optional[int],
+    remediation: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Capture exactly what the operator asked for so the audit row
     survives later policy/host/window changes.
@@ -444,7 +445,7 @@ def _request_snapshot(
     request shape. ``datetime`` values are isoformatted for JSONB
     portability.
     """
-    return {
+    snapshot = {
         "policy_id": policy_id,
         "requested_target_system_ids": (
             list(requested_target_system_ids)
@@ -459,6 +460,9 @@ def _request_snapshot(
         "maintenance_window_id": maintenance_window_id,
         "reboot_window_id": reboot_window_id,
     }
+    if remediation is not None:
+        snapshot["remediation"] = remediation
+    return snapshot
 
 
 def _ring_summary(ring: PatchRing) -> Dict[str, Any]:
@@ -931,6 +935,7 @@ def _compute_host_selection(
     *,
     system_id: int,
     policy: PatchPolicy,
+    remediation: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Compute the selection-preview row dicts for one ``planned``
     host. Returns rows ready for ``PatchUpdatePlanSelectedPackage``
@@ -989,6 +994,20 @@ def _compute_host_selection(
     scope_packages = set(policy.scope_packages or [])
 
     rows: List[Dict[str, Any]] = []
+
+    if remediation is not None:
+        # A remediation plan updates only the packages its request named, on the
+        # hosts it named. The policy still governs approval, rings, windows,
+        # failure limits and reboots; its package scope does not apply.
+        from . import patch_remediation_service
+
+        entry = (remediation.get("hosts") or {}).get(str(system_id))
+        if entry is None:
+            return []
+        rows = patch_remediation_service.selection_rows(
+            db, system_id, entry, remediation=remediation
+        )
+        return _apply_candidate_guards(db, rows, update_rows)
 
     if scope_kind == "security_only":
         rows.extend(
@@ -1570,6 +1589,7 @@ def _materialize_selection_for_host(
         db,
         system_id=plan_host.system_id,
         policy=policy,
+        remediation=(plan_host.plan.request_snapshot or {}).get("remediation"),
     )
     for row in rows:
         db.add(PatchUpdatePlanSelectedPackage(plan_host_id=plan_host.id, **row))
@@ -2103,8 +2123,20 @@ def create_plan(
     scheduled_start_at: Optional[datetime] = None,
     maintenance_window_id: Optional[int] = None,
     reboot_window_id: Optional[int] = None,
+    remediation: Optional[Dict[str, Any]] = None,
+    after_commit: Optional[List[Callable[[], None]]] = None,
 ) -> PatchUpdatePlan:
     """Create a dry-run :class:`PatchUpdatePlan` and its host rows.
+
+    With ``after_commit`` a list, the plan, its hosts and its frozen rows are
+    flushed but not committed, and the audit emissions are appended to the list
+    for the caller to run once it has committed the surrounding transaction. A
+    caller that must create other rows atomically with the plan uses this.
+
+    ``remediation`` freezes a CVE remediation request: for each named host, the
+    packages to update. Selection then builds exactly those rows from current
+    evidence (see ``patch_remediation_service.selection_rows``) instead of
+    applying the policy's scope.
 
     The plan is always persisted: plan-level invariant failures land
     the plan in state ``blocked`` with structured reasons rather than
@@ -2153,6 +2185,7 @@ def create_plan(
             scheduled_start_at=scheduled_start_at,
             maintenance_window_id=maintenance_window_id,
             reboot_window_id=reboot_window_id,
+            remediation=remediation,
         ),
         block_reasons=plan_block_reasons,
         created_by=actor_user_id,
@@ -2179,52 +2212,58 @@ def create_plan(
     db.flush()  # Slice 3: preflight reads selection rows persisted above
     preflight_aggregate = _run_preflight_for_planned_hosts(db, plan=plan)
 
+    def emit() -> None:
+        safe_emit(
+            action=AUDIT_PLAN_CREATED,
+            outcome="success",
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+            target_kind="patch_update_plan",
+            target_id=str(plan.id),
+            context={
+                "policy_id": policy.id,
+                "policy_slug": policy.slug,
+                "plan_state": plan.state,
+                "host_count": len(host_rows),
+                "blocked_host_count": sum(
+                    1 for row in host_rows if row["state"] == PLAN_HOST_STATE_BLOCKED
+                ),
+                "explicit_target_count": (
+                    len(target_system_ids) if target_system_ids is not None else 0
+                ),
+                "auto_discovered": target_system_ids is None,
+                "rollout_cadence": policy.rollout_cadence,
+                "ring_count_in_set": len(ordered_rings),
+            },
+            related_system_ids=patch_scope.plan_target_system_ids(db, plan.id),
+        )
+        _emit_selection_audit(
+            db,
+            plan=plan,
+            policy=policy,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+            aggregate=selection_aggregate,
+        )
+        _emit_preflight_audit(
+            db,
+            plan=plan,
+            policy=policy,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+            aggregate=preflight_aggregate,
+        )
+
+    if after_commit is not None:
+        db.flush()
+        after_commit.append(emit)
+        return plan
     db.commit()
     db.refresh(plan)
-
-    safe_emit(
-        action=AUDIT_PLAN_CREATED,
-        outcome="success",
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-        target_kind="patch_update_plan",
-        target_id=str(plan.id),
-        context={
-            "policy_id": policy.id,
-            "policy_slug": policy.slug,
-            "plan_state": plan.state,
-            "host_count": len(host_rows),
-            "blocked_host_count": sum(
-                1 for row in host_rows if row["state"] == PLAN_HOST_STATE_BLOCKED
-            ),
-            "explicit_target_count": (
-                len(target_system_ids) if target_system_ids is not None else 0
-            ),
-            "auto_discovered": target_system_ids is None,
-            "rollout_cadence": policy.rollout_cadence,
-            "ring_count_in_set": len(ordered_rings),
-        },
-        related_system_ids=patch_scope.plan_target_system_ids(db, plan.id),
-    )
-    _emit_selection_audit(
-        db,
-        plan=plan,
-        policy=policy,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-        aggregate=selection_aggregate,
-    )
-    _emit_preflight_audit(
-        db,
-        plan=plan,
-        policy=policy,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-        aggregate=preflight_aggregate,
-    )
+    emit()
     return plan
 
 
@@ -2311,6 +2350,12 @@ def refresh_plan(
     )
     db.flush()  # Slice 3: preflight reads selection rows persisted above
     preflight_aggregate = _run_preflight_for_planned_hosts(db, plan=plan)
+    if (plan.request_snapshot or {}).get("remediation") is not None:
+        # The host and selection rows were recreated under new ids. Work items
+        # follow the plan in the same transaction, or hold with the reason.
+        from . import patch_remediation_service
+
+        patch_remediation_service.rebind_after_refresh(db, plan)
 
     db.commit()
     db.refresh(plan)
@@ -2729,6 +2774,19 @@ def _latest_approval_for_plan(
     )
 
 
+def _remediation_state_guard(
+    db: Session, plan: PatchUpdatePlan, actor_user_id: Optional[int]
+) -> None:
+    """Refuse a state change on a plan carrying remediation work unless the
+    person's role and grants, the rule, the effective policy and the window all
+    hold at this moment. Other plans are untouched."""
+    from . import patch_remediation_reconcile_service as remediation
+
+    problem = remediation.state_change_problem(db, plan, actor_user_id=actor_user_id)
+    if problem is not None:
+        raise PatchUpdatePlanError(f"plan {plan.id} cannot change state: {problem}")
+
+
 def request_approval(
     db: Session,
     plan_id: int,
@@ -2764,6 +2822,7 @@ def request_approval(
             f"policy {policy.slug!r} does not require approval; use the "
             "direct approve path instead"
         )
+    _remediation_state_guard(db, plan, actor_user_id)
 
     approval = patch_approval_service.request_approval(
         db,
@@ -2837,6 +2896,7 @@ def approve_directly(
             f"policy {policy.slug!r} requires approval; use the request "
             "approval + vote flow instead"
         )
+    _remediation_state_guard(db, plan, actor_user_id)
 
     plan.state = PLAN_STATE_APPROVED
     db.commit()
@@ -2909,6 +2969,10 @@ def record_approval_vote(
             f"plan {plan_id} approval row is in status {approval.status!r}; "
             "only pending approvals may receive new votes"
         )
+    if decision == "approve":
+        # A vote can be the one that approves the plan, so it is judged against
+        # the voter's current grants, the rule, the policy and the window.
+        _remediation_state_guard(db, plan, actor_user_id)
 
     try:
         result = patch_approval_service.record_vote(
@@ -3032,6 +3096,11 @@ def schedule_plan(
     if reboot_window_id is not None:
         plan.reboot_window_id = reboot_window_id
     plan.state = PLAN_STATE_SCHEDULED
+    try:
+        _remediation_state_guard(db, plan, actor_user_id)
+    except PatchUpdatePlanError:
+        db.rollback()
+        raise
     db.commit()
     db.refresh(plan)
 

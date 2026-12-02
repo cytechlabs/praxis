@@ -28,6 +28,7 @@ read-only commands and judges their output; the dispatcher runs them.
 
 from __future__ import annotations
 
+import re
 import shlex
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -837,6 +838,305 @@ def probe_argvs(
             ],
         ]
     return None
+
+
+# -- live probe for ordinary distribution packages ---------------------------
+
+# Exit text of ``dnf versionlock`` on a host where the plugin is not installed:
+# no lock can be in force there, so the absence of the plugin is not a failure.
+VERSIONLOCK_ABSENT = ("no such command", "unknown command", "no such plugin")
+
+
+def live_argvs(
+    manager: str, name: str, snapshot: Dict[str, Any]
+) -> Optional[List[List[str]]]:
+    """Read-only argvs that ask the host, right now, whether the package is held,
+    what is installed and which exact revision would be installed.
+
+    The inventory only knows holds Praxis applied, so an out-of-band
+    ``apt-mark hold`` or versionlock is visible only here."""
+    arch = _probe_arch(snapshot)
+    identity = origins.apt_policy_identity(name, arch) if arch else None
+    if identity is None:
+        return None
+    if manager == origins.MANAGER_APT:
+        return [["apt-mark", "showhold"], ["apt-cache", "policy", "--", identity]]
+    if manager == origins.MANAGER_RPM:
+        if snapshot.get("offered_epoch") is None or not snapshot.get("offered_version"):
+            return None
+        return [
+            [
+                "rpm",
+                "-q",
+                "--qf",
+                "%{name}\t%{arch}\t%{epoch}\t%{version}-%{release}\n",
+                f"{name}.{arch}",
+            ],
+            ["dnf", "-q", "versionlock", "list"],
+            [
+                "dnf",
+                "-q",
+                "repoquery",
+                "--upgrades",
+                "--arch",
+                arch,
+                "--qf",
+                "%{name}\t%{arch}\t%{epoch}:%{version}-%{release}\t%{repoid}\n",
+                name,
+            ],
+            # What the package manager would actually do for the exact spec that
+            # will be sent, resolved and aborted before anything is changed.
+            ["dnf", "--assumeno", "install", _rpm_spec(name, snapshot, arch)],
+        ]
+    return None
+
+
+def _rpm_spec(name: str, snapshot: Dict[str, Any], arch: str) -> str:
+    return f"{name}-{snapshot.get('offered_epoch')}:{snapshot.get('offered_version')}.{arch}"
+
+
+# Sections of a dnf transaction table that change or remove something other than
+# an install or upgrade of what was asked for.
+_RESOLUTION_REFUSED_SECTIONS = ("removing", "downgrading", "reinstalling")
+DNF_ABORTED = "operation aborted"
+_VERBS = {"removing": "remove", "downgrading": "downgrade", "reinstalling": "reinstall"}
+
+
+def parse_dnf_resolution(text: str) -> List[Tuple[str, str, str, str]]:
+    """``(section, name, arch, version)`` for each package row of a dnf
+    transaction table. The version is as dnf prints it, with the epoch only when
+    it is not zero. A long name is printed on a line of its own, and its columns
+    on the next."""
+    rows: List[Tuple[str, str, str, str]] = []
+    section = ""
+    pending = ""
+    for line in (text or "").splitlines():
+        if not line.strip():
+            section, pending = "", ""
+            continue
+        if not line.startswith(" ") and line.rstrip().endswith(":"):
+            section, pending = line.strip().rstrip(":").lower(), ""
+            continue
+        if not section or not line.startswith(" "):
+            continue
+        parts = line.split()
+        if pending:
+            parts = [pending] + parts
+            pending = ""
+        if len(parts) == 1:
+            pending = parts[0]
+            continue
+        if len(parts) >= 3:
+            rows.append((section, parts[0], parts[1], parts[2]))
+    return rows
+
+
+def _resolution_blockers(
+    outputs_text: str, name: str, arch: str, epoch: Optional[int], version: str
+) -> List[Dict[str, str]]:
+    """Blockers from a dry-run of the exact install spec: it must resolve the
+    package to exactly the approved revision, and must not remove, downgrade or
+    reinstall anything. Dependencies the install pulls in are not judged."""
+    rows = parse_dnf_resolution(outputs_text)
+    shown = version if not epoch else f"{epoch}:{version}"
+    mine = [r for r in rows if r[1] == name and r[2] == arch]
+    blockers: List[Dict[str, str]] = []
+    if not mine:
+        return [
+            _blocker(
+                BLOCK_PROBE_FAILED,
+                f"the host's package manager did not resolve {name}.{arch}",
+            )
+        ]
+    for section, _n, _a, got in mine:
+        if got != shown or section.split()[0] in ("removing", "downgrading"):
+            blockers.append(
+                _blocker(
+                    BLOCK_CHANGED,
+                    f"the package manager would install {name} {got}, not the "
+                    f"approved {shown}",
+                )
+            )
+    for section, row_name, _a, _v in rows:
+        if section.split()[0] in _RESOLUTION_REFUSED_SECTIONS:
+            blockers.append(
+                _blocker(
+                    BLOCK_CHANGED,
+                    f"the install would also {_VERBS[section.split()[0]]} {row_name}",
+                )
+            )
+    return blockers
+
+
+def _held_by_listing(listing: str, name: str, arch: Optional[str]) -> bool:
+    """Whether a hold or lock listing names this package. APT prints ``name`` or
+    ``name:arch``; versionlock prints NEVRA patterns such as ``name-1:2.3-4.arch``
+    or ``name-*``. A lock on any architecture of the name counts: a held package
+    is never changed, and the conservative reading is the safe one."""
+    pattern = re.compile(rf"^{re.escape(name)}-(?:\*|(?:\d+:)?\d\S*)$")
+    for line in (listing or "").splitlines():
+        fields = line.strip().split()
+        if not fields:
+            continue
+        entry = fields[0]
+        if entry == name or (arch and entry == f"{name}:{arch}"):
+            return True
+        if pattern.match(entry):
+            return True
+    return False
+
+
+def evaluate_live(
+    *,
+    manager: str,
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    outputs: Sequence[str],
+) -> List[Dict[str, str]]:
+    """Blockers from the live answers, empty only when the host confirms that the
+    package is not held, still has the approved installed revision and would
+    install exactly the approved candidate. The origin is not judged here: an
+    ordinary package is installed from whatever the host's own configuration
+    offers, and the exact identity is what must not move."""
+    arch = _probe_arch(snapshot)
+    blockers: List[Dict[str, str]] = []
+    if manager == origins.MANAGER_APT:
+        holds = outputs[0] if outputs else ""
+        stdout = outputs[1] if len(outputs) > 1 else ""
+        if _held_by_listing(holds, name, arch):
+            blockers.append(
+                _blocker(BLOCK_HELD, f"{name} is held on the host (apt-mark hold)")
+            )
+        entry = origins.apt_policy_entry(origins.parse_apt_policy(stdout), name, arch)
+        if entry is None:
+            blockers.append(
+                _blocker(
+                    BLOCK_NOT_OFFERED, f"the host reports no package {name}:{arch}"
+                )
+            )
+            return blockers
+        reviewed = snapshot.get("installed_version")
+        if not reviewed or entry.installed != reviewed:
+            blockers.append(
+                _blocker(
+                    BLOCK_INSTALLED_CHANGED,
+                    f"the host has {entry.installed or 'nothing'} installed, not the approved {reviewed}",
+                )
+            )
+        if entry.candidate != version:
+            blockers.append(
+                _blocker(
+                    BLOCK_CHANGED,
+                    f"APT's Candidate is {entry.candidate or 'none'}, not the approved {version}",
+                )
+            )
+        row = entry.versions.get(version)
+        if row is None:
+            blockers.append(
+                _blocker(BLOCK_NOT_OFFERED, f"no repository offers {name} {version}")
+            )
+        elif (
+            snapshot.get("origin_priority") is not None
+            and row.priority != snapshot["origin_priority"]
+        ):
+            blockers.append(
+                _blocker(
+                    BLOCK_PIN_CHANGED,
+                    f"the priority of this version is {row.priority}, not the approved {snapshot['origin_priority']}",
+                )
+            )
+        return blockers
+    if manager == origins.MANAGER_RPM:
+        epoch = snapshot.get("offered_epoch")
+        installed_rows = [
+            r
+            for r in _rows(outputs[0] if outputs else "", 4)
+            if r[0] == name and r[1] == arch
+        ]
+        if len(installed_rows) != 1:
+            blockers.append(
+                _blocker(
+                    BLOCK_INSTALLED_CHANGED,
+                    f"the host does not report exactly one installed {name}.{arch}",
+                )
+            )
+        else:
+            raw_epoch, evr = installed_rows[0][2], installed_rows[0][3]
+            live_epoch = (
+                0
+                if raw_epoch == "(none)"
+                else (int(raw_epoch) if raw_epoch.isdigit() else None)
+            )
+            if evr != snapshot.get("installed_version") or live_epoch != snapshot.get(
+                "installed_epoch"
+            ):
+                blockers.append(
+                    _blocker(
+                        BLOCK_INSTALLED_CHANGED,
+                        "the installed revision or epoch changed since approval",
+                    )
+                )
+        locks = outputs[1] if len(outputs) > 1 else ""
+        if _held_by_listing(locks, name, arch):
+            blockers.append(
+                _blocker(BLOCK_HELD, f"{name} is locked on the host (dnf versionlock)")
+            )
+        offered = False
+        newer: List[str] = []
+        for row in _rows(outputs[2] if len(outputs) > 2 else "", 4):
+            if row[0] != name or row[1] != arch:
+                continue
+            raw_epoch, _, evr = row[2].partition(":")
+            if not raw_epoch.isdigit():
+                continue
+            if evr == version and int(raw_epoch) == epoch:
+                offered = True
+                continue
+            try:
+                if (
+                    native.compare_versions(
+                        native.SCHEME_RPM, f"{raw_epoch}:{evr}", f"{epoch}:{version}"
+                    )
+                    > 0
+                ):
+                    newer.append(f"{raw_epoch}:{evr}")
+            except native.PackageVersionError:
+                blockers.append(
+                    _blocker(
+                        BLOCK_VERSION_UNREADABLE,
+                        f"the host offers a revision of {name} that cannot be ordered",
+                    )
+                )
+        if not offered:
+            blockers.append(
+                _blocker(
+                    BLOCK_NOT_OFFERED,
+                    f"the host no longer offers {name}-{epoch}:{version}.{arch}",
+                )
+            )
+        if newer:
+            blockers.append(
+                _blocker(
+                    BLOCK_CHANGED,
+                    f"the repositories now also offer {name} {max(newer)}, newer than "
+                    f"the approved {epoch}:{version}",
+                )
+            )
+        # The package manager's own resolution of the exact spec, which is what
+        # would be sent. A candidate that the listings show can still resolve
+        # differently, so the list is not taken as the answer.
+        blockers.extend(
+            _resolution_blockers(
+                outputs[3] if len(outputs) > 3 else "", name, arch, epoch, version
+            )
+        )
+        return blockers
+    return [
+        _blocker(
+            BLOCK_PROBE_FAILED, "no repository check exists for this package manager"
+        )
+    ]
 
 
 def probe_command_text(argv: Sequence[str]) -> str:

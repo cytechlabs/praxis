@@ -391,6 +391,27 @@ class SchedulerService:
                 replace_existing=True,
             )
 
+            # Governed CVE remediation. The reconcile pass advances automatic
+            # plans, starts and continues unattended executions, resolves hosts
+            # an interruption left unresolved and verifies finished runs. It
+            # also notices a maintenance window opening or a host returning,
+            # which no feed event announces. The evaluation sweep re-checks
+            # every enabled rule against current evidence.
+            self.scheduler.add_job(
+                self._run_patch_remediation_reconcile,
+                trigger=IntervalTrigger(minutes=2),
+                id="patch_remediation_reconcile",
+                name="Patch remediation reconcile",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                self._run_patch_remediation_evaluate,
+                trigger=IntervalTrigger(minutes=15),
+                id="patch_remediation_evaluate",
+                name="Patch remediation rule evaluation",
+                replace_existing=True,
+            )
+
             # PRA-157 slice #1: write the layout descriptor at the
             # mirror data root on first scheduler init. PRA-160's
             # airgap importer keys off this file. Idempotent — first
@@ -845,6 +866,36 @@ class SchedulerService:
             drain_recompute_queue(db, limit=500)
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Advisory feed watchdog failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("patch_remediation_reconcile")
+    def _run_patch_remediation_reconcile(self):
+        """Advance, start, continue and verify remediation work."""
+        from . import patch_remediation_reconcile_service
+
+        db = SessionLocal()
+        try:
+            report = patch_remediation_reconcile_service.reconcile(db)
+            if any(report.values()):
+                logger.info("Patch remediation reconcile: %s", report)
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Patch remediation reconcile failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("patch_remediation_evaluate")
+    def _run_patch_remediation_evaluate(self):
+        """Evaluate every enabled remediation rule against current evidence."""
+        from . import patch_remediation_rules_service
+
+        db = SessionLocal()
+        try:
+            patch_remediation_rules_service.evaluate_rules(db, trigger="periodic")
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Patch remediation evaluation failed: %s", e)
         finally:
             db.close()
 

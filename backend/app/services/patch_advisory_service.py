@@ -2176,7 +2176,7 @@ def recompute_host_after_inventory_change(
     committed and the next change or a manual recompute repairs the rows.
     """
     try:
-        return compute_host_applicability(db, system_id)
+        result = compute_host_applicability(db, system_id)
     except Exception as exc:  # pylint: disable=broad-except
         db.rollback()
         logger.warning(
@@ -2185,6 +2185,20 @@ def recompute_host_after_inventory_change(
             exc,
         )
         return None
+    _evaluate_remediation(db, {system_id}, "inventory")
+    return result
+
+
+def _evaluate_remediation(
+    db: Session, system_ids: Optional[Set[int]], trigger: str
+) -> None:
+    """Let enabled remediation rules react to changed evidence. Best effort: it
+    never raises into the recompute, and the periodic sweep repairs a miss."""
+    from . import patch_remediation_rules_service
+
+    patch_remediation_rules_service.evaluate_after_change(
+        db, system_ids, trigger=trigger
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2400,6 +2414,8 @@ def drain_recompute_queue(
                     synchronize_session=False,
                 )
                 db.commit()
+    if attempted:
+        _evaluate_remediation(db, set(attempted), "advisory")
     return results
 
 

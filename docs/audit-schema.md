@@ -224,6 +224,26 @@ Operator actions on a host's patch findings. `target.kind` is `system` and `targ
 
 See [patch prioritization](patch-prioritization.md).
 
+### Patch remediation
+
+Governed remediation of host CVEs and the rules that raise it. Item events use `target.kind` `patch_remediation_item` and `target.id` the item id, with `target.system_id` the host. Rule events use `target.kind` `patch_remediation_rule` and `target.id` the rule id. Every item event carries the same stable keys so one item can be followed from staging to verification: `item_id`, `origin` (`manual` or `rule`), `rule_ids`, `status`, `package`, `installed_version`, `candidate_version`, `cves` (each with `cve_id`, `advisory_ids`, `expected` and `outcome`), `rationale`, `plan_id`, `execution_id`, `approval_id` and `verification`. The approval, start and per-host execution events of the patch plan itself are recorded separately, as listed under package updates, and carry the same plan and execution ids.
+
+| Action | `outcome` | When it fires | Extra `context` keys |
+|---|---|---|---|
+| `patch_remediation.staged` | `success` | A draft patch plan was created for a package change, by an operator or by an enabled rule. The actor is the operator, or the operator who enabled the rule | `plan_id`, `plan_name` |
+| `patch_remediation.deduplicated` | `success` | A request or rule matched a package change that an active item already covers; the rule is recorded behind the existing item and no new work is created | `requested_by_rule` |
+| `patch_remediation.status_changed` | `success` | An item's status changed, for example after approval, dispatch, a failed run or verification from fresh packages | `previous_status`, `reason` |
+| `patch_remediation.dispatch_deferred` | `success` | Unattended dispatch did not start and the reason changed: a rule was disabled or no longer dispatches, the enabling operator lost authority, the maintenance window is closed or unusable, the host is offline, or the start gate refused. Fires once per change of reason | `item_id`, `plan_id`, `rule_ids`, `code`, `message` |
+| `patch_remediation.host_reconciled` | `success` | A host left running by an interrupted execution was resolved from package evidence collected after dispatch began, or left unresolved with the reason | `execution_id`, `execution_host_id`, `system_id`, `state` (`succeeded`, `failed` or `unresolved`), `reason` |
+| `patch_remediation_rule.created` | `success` | An administrator or maintainer created a rule. Rules are created disabled | `rule_id`, `name`, `mode`, `scope_kind`, `scope_id`, `criteria`, `enabled` |
+| `patch_remediation_rule.updated` | `success` | A rule was changed. A change to what it selects or does disables it | Same keys, plus `definition_changed` |
+| `patch_remediation_rule.enabled` | `success` | A rule was enabled with the confirmation issued by this operator's preview of its current definition. The actor is the operator whose authority the rule uses | Same keys |
+| `patch_remediation_rule.disabled` | `success` | A rule was disabled | Same keys |
+| `patch_remediation_rule.deleted` | `success` | A rule was deleted. Items it staged remain | Same keys |
+| `patch_remediation_rule.evaluated` | `success` | A rule was evaluated, on a change in evidence, on the periodic sweep, or on request | `rule_id`, `rule`, `trigger`, `evaluated_at`, `staged`, `deduplicated`, `waiting`, `error` (set when the enabling operator no longer has authority) |
+
+See [patch remediation](patch-remediation.md).
+
 ### Third-party update discovery
 
 Administrator changes to the repositories trusted as sources of package updates. `target.kind` is `update_origin_trust` and `target.id` is the entry id. The stored origin never carries credentials, queries or fragments.

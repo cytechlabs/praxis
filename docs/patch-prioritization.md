@@ -140,9 +140,10 @@ A review is scoped to the evidence it was written against: the installed package
 
 Every accepted review is added to the finding's history with its decision, reason, reviewer and the evidence it was bound to. A new review never overwrites an earlier one. When the evidence changes, the current review is shown as reopened, and the history shows which earlier decisions applied to which evidence.
 
-A review annotates a finding. It cannot mark a package fixed, remove the finding from the counts, change its rank, or authorize remediation. Both actions are recorded in the audit trail, as described in the [audit schema](audit-schema.md).
+A review annotates a finding. It cannot mark a package fixed, remove the finding from the counts, change its rank, or authorize remediation. Remediation is a separate, governed step described in [patch remediation](patch-remediation.md). Both actions are recorded in the audit trail, as described in the [audit schema](audit-schema.md).
 
 ## Related pages
 
 - [Advisory feeds](advisory-feeds.md) describes where the evidence comes from and how fresh it is.
 - [Patch workflows](patch-workflows.md) describes the plans, approvals and windows that actually apply patches.
+- [Patch remediation](patch-remediation.md) describes how a confirmed finding becomes a governed update plan, by hand or by an operator-enabled rule, and how the result is verified.

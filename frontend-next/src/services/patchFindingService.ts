@@ -67,6 +67,7 @@ export type RemediationStatus =
   | 'skipped'
   | 'failed'
   | 'verification_pending'
+  | 'reboot_pending'
   | 'still_affected'
   | 'verified_fixed'
   | 'unknown';
@@ -81,6 +82,7 @@ export const REMEDIATION_VALUES: RemediationStatus[] = [
   'skipped',
   'failed',
   'verification_pending',
+  'reboot_pending',
   'still_affected',
   'verified_fixed',
   'unknown',
@@ -220,6 +222,13 @@ export interface FindingActivation {
   installed: boolean | null;
   active: boolean | null;
   restart_outstanding: boolean | null;
+  /** For a kernel package: the running kernel compared with the fixed version. */
+  kernel?: {
+    state: 'active' | 'reboot_pending' | 'unknown' | 'not_kernel';
+    running: string | null;
+    observed_at?: string | null;
+    reason: string | null;
+  } | null;
   note: string | null;
 }
 
@@ -728,6 +737,7 @@ export const REMEDIATION_LABELS: Record<RemediationStatus, string> = {
   skipped: 'Skipped',
   failed: 'Failed',
   verification_pending: 'Verification pending',
+  reboot_pending: 'Reboot pending',
   still_affected: 'Still affected',
   verified_fixed: 'Verified fixed',
   unknown: 'Result unknown',
@@ -743,6 +753,7 @@ export const REMEDIATION_TONE: Record<RemediationStatus, AdvisoryTone> = {
   skipped: 'warning',
   failed: 'danger',
   verification_pending: 'warning',
+  reboot_pending: 'warning',
   still_affected: 'danger',
   verified_fixed: 'success',
   unknown: 'warning',

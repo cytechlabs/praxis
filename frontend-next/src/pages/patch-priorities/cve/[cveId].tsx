@@ -12,6 +12,7 @@ import { ArrowLeft } from 'lucide-react';
 import MainLayout from '@/components/MainLayout';
 import CveLookupBox from '@/components/patch-findings/CveLookupBox';
 import FindingsTable from '@/components/patch-findings/FindingsTable';
+import RemediationPanel from '@/components/patch-remediation/RemediationPanel';
 import { Badge, Button, LoadingState, nativeSelectClass, PageHeader } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import { useAuth } from '@/context/AuthContext';
@@ -373,6 +374,12 @@ const CveLookupPage: React.FC = () => {
                 Next page
               </Button>
             </div>
+            {data.status !== 'not_in_catalog' && (
+              <div className="mb-4">
+                <h2 className="mb-2 text-base font-medium text-content">Remediation</h2>
+                <RemediationPanel cveId={data.cve_id} canStage={canWrite} />
+              </div>
+            )}
             {data.item_kind === 'host' ? (
               <HostItems hosts={data.items as CveLookupHost[]} />
             ) : (

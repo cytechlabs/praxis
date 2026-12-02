@@ -1,11 +1,13 @@
 ---
 title: Remediation workflow
-description: The governed request, approve, plan, acknowledge, and dispatch lifecycle that turns a failing check into a fix.
+description: The governed request, approve, plan, acknowledge, and dispatch lifecycle that turns a failing compliance check into a fix.
 ---
 
-The compliance remediation workflow turns a failing compliance evidence row into a tracked, auditable plan of intent, without running anything on a host.
+The compliance remediation workflow turns a failing compliance evidence row into a tracked, auditable plan, and lets an administrator dispatch that plan's single package change through the governed patch transport.
 
-**Praxis does not execute remediation.** The remediation substrate is a non-executing workflow: it records what an operator intends to fix, who approved it, what the fix *would* do, and whether that plan is ready to run. The readiness gate described below is a contract that an executor can consult, not a dispatcher.
+Building, approving and acknowledging never touch a host. The only step that changes a host is **dispatch**: an administrator dispatches a pending execution attempt for an acknowledged, ready, package plan, and the readiness gate is checked again at that moment. Nothing dispatches by itself when a request is approved or a plan is acknowledged.
+
+Compliance remediation covers one package change per attempt. To remediate host CVEs from patch findings, with plans, rings, windows and optional operator-enabled rules, see [patch remediation](patch-remediation.md).
 
 This document covers the operator-facing surface of the workflow. For auditor-facing evidence mapping see [`compliance-map.md`](compliance-map.md). For the wire format of the audit events fired along the way see [`audit-schema.md`](audit-schema.md).
 
@@ -39,10 +41,16 @@ acknowledged plan
       │
       ▼
 ready_for_execution gate
-  (metadata only; nothing dispatches on it)
+  (metadata only; the gate itself dispatches nothing)
 ```
 
-Every transition emits an audit event via the existing `safe_emit` pipeline. No transition runs commands, dispatches jobs, refreshes facts, scans packages, mutates a host, installs or removes packages, reboots, rolls back, or auto-executes after approval.
+Past the gate, an administrator creates and dispatches execution attempts:
+
+```
+create attempt -> pending -> dispatch -> dispatched -> succeeded | failed
+```
+
+Every transition emits an audit event via the existing `safe_emit` pipeline. Approving, acknowledging and creating an attempt run no commands. Dispatch runs one package install, remove or upgrade through the governed patch transport. Nothing refreshes facts, scans packages, reboots, rolls back, or auto-executes after approval.
 
 ---
 
@@ -121,7 +129,15 @@ The plan read envelope surfaces a derived `ready_for_execution` boolean. It is *
 - the plan is not stale;
 - the plan kind is one that can be acted on, meaning one of `package_install_preview`, `package_remove_preview`, or `package_upgrade_preview`. Review-required and unsupported kinds always read `ready_for_execution=false`.
 
-The gate consults the live check definition (to recompute staleness) but never touches a host. The flag is the contract an executor would read; on its own it dispatches nothing.
+The gate consults the live check definition (to recompute staleness) but never touches a host. The flag is the condition an execution attempt must meet; on its own it dispatches nothing.
+
+### 4a. Execution attempts and dispatch
+
+An administrator creates an execution attempt for a ready plan. The attempt is a durable record in state `pending` and the gate is checked again when it is written, so a page that was loaded before the plan went stale cannot replay an earlier `ready_for_execution`.
+
+Dispatching a `pending` attempt (admin only) checks the gate again, derives the single package operation for one package on one host, and sends it through the governed patch transport. The attempt is recorded as `dispatched` before the transport call, so a hang still leaves a durable record, and then as `succeeded` or `failed` with the exit code, duration, bounded output and a stable failure reason. An administrator can also dispatch every `pending` attempt of one request in a bounded batch; each attempt still goes through the same checks and emits its own events.
+
+Audit events: `compliance_remediation_execution.created`, `.dispatched`, `.succeeded`, `.failed` and `.batch_dispatched`.
 
 ### 5. Read-only rollups
 
@@ -150,11 +166,12 @@ Operators reading the inventory will see specific lifecycle states. The most com
 
 ## What the remediation workflow is not
 
-- **Not a runner.** No SSH, no subprocess, no package install/remove, no facts refresh, no package scan, no OpenSCAP, no rollback, no reboot, no approval auto-execution.
-- **Not a dispatcher.** Approving a request or acknowledging a plan only flips metadata; nothing is queued, scheduled, or enqueued as a side effect.
+- **Not a fleet runner.** Dispatch applies one package change per attempt through the governed patch transport. There is no raw SSH or subprocess path, no facts refresh, no package scan, no OpenSCAP, no rollback, no reboot, and no approval auto-execution.
+- **Not automatic.** Approving a request, acknowledging a plan or creating an attempt only records intent; nothing is queued or scheduled as a side effect. Only an administrator's dispatch reaches a host.
+- **Not a rollout engine.** It has no rings, waves, maintenance windows or rules. Use [patch remediation](patch-remediation.md) and patch update plans for that.
 - **Not a content store.** File-restore and command-style checks produce `*_review_required` previews; Praxis does not currently store the source content needed to automate them.
 - **Not a notification system.** The remediation workflow emits audit events but does not push inbox notifications, chat messages, or email. Operators consume the audit log and the rollup endpoints.
-- **Not a frontend.** No dashboard widgets, exports, or UI affordances: the workflow is backend, API, and data-model substrate plus this documentation.
+- **Not a verifier of outcome.** A successful dispatch records that the package manager exited cleanly. Whether the check now passes is shown by the next compliance evaluation.
 
 ---
 
@@ -162,3 +179,4 @@ Operators reading the inventory will see specific lifecycle states. The most com
 
 - [Compliance evidence map](compliance-map.md): how remediation audit events line up with SOC 2, PCI, and HIPAA control families.
 - [Audit event schema](audit-schema.md): wire format and stable context keys for every audit action listed above.
+- [Patch remediation](patch-remediation.md): remediating host CVEs through governed patch plans, by hand or by rule.
