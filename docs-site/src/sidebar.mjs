@@ -38,6 +38,7 @@ export const sidebar = [
       { slug: 'packages' },
       { slug: 'patch-workflows' },
       { slug: 'advisory-feeds' },
+      { slug: 'patch-prioritization' },
       { slug: 'third-party-updates' },
       { slug: 'jobs-and-scheduling' },
       { slug: 'ssh-and-security' },

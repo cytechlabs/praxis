@@ -64,6 +64,7 @@ from .patch_advisories import router as patch_advisories_router
 from .patch_advisory_enrichment import router as patch_advisory_enrichment_router
 from .patch_advisory_feeds import router as patch_advisory_feeds_router
 from .patch_executions import router as patch_executions_router
+from .patch_findings import router as patch_findings_router
 from .patch_policies import router as patch_policies_router
 from .patch_rings import router as patch_rings_router
 from .patch_update_plans import router as patch_update_plans_router
@@ -79,6 +80,7 @@ from .ssh_identity import router as ssh_identity_router
 from .ssh_security import router as ssh_security_router
 from .system_compare import router as system_compare_router
 from .system_patch_advisories import router as system_patch_advisories_router
+from .system_patch_findings import router as system_patch_findings_router
 from .system_patch_policy import router as system_patch_policy_router
 from .system_patch_ring import router as system_patch_ring_router
 from .system_status import router as system_status_router
@@ -147,6 +149,7 @@ __all__ = [
     "patch_advisories_router",
     "patch_advisory_enrichment_router",
     "patch_advisory_feeds_router",
+    "patch_findings_router",
     "patch_executions_router",
     "patch_policies_router",
     "patch_rings_router",
@@ -169,6 +172,7 @@ __all__ = [
     "ssh_security_router",
     "system_compare_router",
     "system_patch_advisories_router",
+    "system_patch_findings_router",
     "system_patch_policy_router",
     "system_patch_ring_router",
     "system_status_router",

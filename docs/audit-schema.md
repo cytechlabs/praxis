@@ -213,6 +213,17 @@ Publisher advisory feed configuration and refresh outcomes. `target.kind` is `pa
 
 A manual refresh carries the requesting operator as `actor`; scheduled refreshes and the freshness watchdog have no actor. See [advisory feeds](advisory-feeds.md).
 
+### Patch findings
+
+Operator actions on a host's patch findings. `target.kind` is `system` and `target.id` is the host id. Neither action changes a verdict, marks a package fixed, or starts a remediation. Context never carries the free-text review reason; that stays with the review itself.
+
+| Action | `outcome` | When it fires | `context` keys |
+|---|---|---|---|
+| `patch_finding.reviewed` | `success` | An administrator or maintainer recorded a reasoned review of a potentially vulnerable finding, bound to the evidence digest and review the operator was shown. A refused or stale review is not recorded | `finding_key`, `package`, `arch`, `decision` (`likely_affected` / `likely_not_affected` / `needs_investigation`), `replaced_review` (whether an earlier review for the same finding was superseded), `previous_decision`, `supersedes_event_id`, `event_id` (the history entry), `evidence_basis` (the digest the review was written against), `review_id`, `verdict` (always `potentially_vulnerable`) |
+| `patch_finding.recheck_requested` | `success` or `failure` | An administrator or maintainer asked for the host's installed packages to be collected again. `failure` when the scan could not run, in which case the previous evidence is unchanged | `scan_status` |
+
+See [patch prioritization](patch-prioritization.md).
+
 ### Third-party update discovery
 
 Administrator changes to the repositories trusted as sources of package updates. `target.kind` is `update_origin_trust` and `target.id` is the entry id. The stored origin never carries credentials, queries or fragments.

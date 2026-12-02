@@ -125,6 +125,8 @@ Common reasons a finding is Unknown, and what to do:
 | The fix is for an RPM module stream | Hosts do not report their enabled module streams. | Assess modular packages another way. |
 | Version compare failed | A version does not parse under the distribution's grammar. | Check the installed version string on the host. |
 
+To see the evidence ranked by risk, with each host's next action, see [patch prioritization](patch-prioritization.md).
+
 ## Exploitation and CVE record enrichment
 
 Two further sources are off by default and appear next to the advisory feeds under **Update > Patch Advisories > Sources**. They share the advisory feeds' schedule, freshness, single-flight refresh, offline mode and audit trail, and they never decide whether a host is affected. That stays with the vendor package evidence described above.
