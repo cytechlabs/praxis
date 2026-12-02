@@ -1015,12 +1015,14 @@ def test_scope_change_resets_resume_state(db, events):
     assert source.validators is None and source.cursor == {"allow_shrink": True}
 
 
-def test_three_sources_exist_and_start_disabled(db):
+def test_every_source_exists_and_starts_disabled(db):
     sources = feed_sync.ensure_sources(db)
     assert {s.source_kind for s in sources} == {
         SOURCE_KIND_DEBIAN_SECURITY,
         SOURCE_KIND_UBUNTU_USN,
         SOURCE_KIND_REDHAT_UPDATEINFO,
+        "cisa_kev",
+        "cve_list_v5",
     }
     assert all(not s.enabled and s.freshness_state == "disabled" for s in sources)
 

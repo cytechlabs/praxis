@@ -25,18 +25,20 @@ import {
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import { humanizeLabel } from '@/utils/humanize';
 import {
-  type AdvisorySourceKind,
   FEED_FRESHNESS_LABELS,
   FEED_FRESHNESS_TONE,
   FEED_INTERVAL_MAX_HOURS,
   FEED_INTERVAL_MIN_HOURS,
+  FEED_KIND_LABELS,
   FEED_RUN_STATUS_LABELS,
   FEED_RUN_STATUS_TONE,
   type FeedRun,
   type FeedSource,
+  type FeedSourceKind,
+  importFeedDocument,
+  isEnrichmentSource,
   listAdvisoryFeedRuns,
   listAdvisoryFeeds,
-  SOURCE_KIND_LABELS,
   syncAdvisoryFeed,
   updateAdvisoryFeed,
 } from '@/services/patchAdvisoryService';
@@ -144,6 +146,35 @@ function stillFollowing(
 const errorText = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
 
+function readFileText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('The file could not be read.'));
+    reader.readAsText(file);
+  });
+}
+
+/** What a source's records are called, and what leaving the source is called. */
+const RECORD_NOUNS: Record<
+  FeedSourceKind,
+  { records: string; withdrawn: string }
+> = {
+  ubuntu_usn: { records: 'Advisories', withdrawn: 'withdrawn' },
+  debian_security: { records: 'Advisories', withdrawn: 'withdrawn' },
+  redhat_updateinfo: { records: 'Advisories', withdrawn: 'withdrawn' },
+  cisa_kev: { records: 'Listings', withdrawn: 'delisted' },
+  cve_list_v5: { records: 'Records', withdrawn: 'rejected' },
+};
+
+/** What an import accepts, shown beside the control. */
+const IMPORT_HINTS: Partial<Record<FeedSourceKind, string>> = {
+  cisa_kev:
+    'Import the catalog file as CISA publishes it (known_exploited_vulnerabilities.json). Works offline.',
+  cve_list_v5:
+    'Import CVE Record Format 5 JSON: one record, a list of records, or an object with a records list. Works offline.',
+};
+
 interface FeedCardProps {
   source: FeedSource;
   pageOffline: boolean;
@@ -199,13 +230,39 @@ const FeedCard: React.FC<FeedCardProps> = ({
     setReleaseText(savedReleases);
   }, [source.interval_hours, savedReleases]);
 
+  const enrichment = isEnrichmentSource(source.source_kind);
   const releases = parseReleases(releaseText);
-  const problem = releaseProblem(releases);
+  const problem = enrichment ? null : releaseProblem(releases);
   const dirty =
     intervalHours !== source.interval_hours ||
-    releases.join(',') !== source.scope.releases.join(',');
+    (!enrichment && releases.join(',') !== source.scope.releases.join(','));
 
-  const label = SOURCE_KIND_LABELS[source.source_kind] ?? source.label;
+  const label = FEED_KIND_LABELS[source.source_kind] ?? source.label;
+  const nouns = RECORD_NOUNS[source.source_kind];
+  const [importing, setImporting] = useState(false);
+  const [importNote, setImportNote] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  const importFile = async (file: File | undefined) => {
+    if (!file) return;
+    setImporting(true);
+    setImportNote(null);
+    setImportError(null);
+    try {
+      const result = await importFeedDocument(
+        source.source_kind,
+        await readFileText(file),
+      );
+      setImportNote(
+        `Imported: ${result.imported} new, ${result.refreshed} updated, ${result.unchanged} unchanged, ${result.withdrawn} ${nouns.withdrawn}${result.errors ? `, ${result.errors} unusable` : ''}.`,
+      );
+      onSynced();
+    } catch (e) {
+      setImportError(errorText(e));
+    } finally {
+      setImporting(false);
+    }
+  };
   const running = source.running_run_id !== null;
   const syncBlockedReason = !source.enabled
     ? 'Enable this feed to refresh it.'
@@ -313,35 +370,43 @@ const FeedCard: React.FC<FeedCardProps> = ({
               ))}
             </select>
           </div>
-          <div>
-            <Input
-              label="Release scope"
-              id={`${controlId}-releases`}
-              value={releaseText}
-              disabled={!isAdmin || saving}
-              placeholder="e.g. bookworm, trixie"
-              error={problem ?? undefined}
-              onChange={(e) => setReleaseText(e.target.value)}
-            />
-            {!problem && (
-              <p className="mt-1 text-xs text-content-subtle">
-                Comma separated release names. Leave empty for the default
-                scope.
-              </p>
-            )}
-            {source.scope.releases.length > 0 && (
-              <div className="mt-1 flex flex-wrap gap-1" aria-label="Saved releases">
-                {source.scope.releases.map((r) => (
-                  <span
-                    key={r}
-                    className="inline-flex items-center rounded border border-border-strong bg-surface-raised/40 px-1.5 py-0.5 font-mono text-xs text-content"
-                  >
-                    {r}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
+          {enrichment ? (
+            <div className="text-xs text-content-subtle">
+              {source.source_kind === 'cisa_kev'
+                ? 'The whole catalog is read on every refresh and a CVE is joined by its exact identifier.'
+                : 'Each refresh reads a bounded number of changed records and resumes where it stopped.'}
+            </div>
+          ) : (
+            <div>
+              <Input
+                label="Release scope"
+                id={`${controlId}-releases`}
+                value={releaseText}
+                disabled={!isAdmin || saving}
+                placeholder="e.g. bookworm, trixie"
+                error={problem ?? undefined}
+                onChange={(e) => setReleaseText(e.target.value)}
+              />
+              {!problem && (
+                <p className="mt-1 text-xs text-content-subtle">
+                  Comma separated release names. Leave empty for the default
+                  scope.
+                </p>
+              )}
+              {source.scope.releases.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1" aria-label="Saved releases">
+                  {source.scope.releases.map((r) => (
+                    <span
+                      key={r}
+                      className="inline-flex items-center rounded border border-border-strong bg-surface-raised/40 px-1.5 py-0.5 font-mono text-xs text-content"
+                    >
+                      {r}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {isAdmin && (
@@ -351,10 +416,11 @@ const FeedCard: React.FC<FeedCardProps> = ({
               variant="secondary"
               disabled={!dirty || problem !== null || saving}
               onClick={() =>
-                save({
-                  interval_hours: intervalHours,
-                  scope: { releases },
-                })
+                save(
+                  enrichment
+                    ? { interval_hours: intervalHours }
+                    : { interval_hours: intervalHours, scope: { releases } },
+                )
               }
             >
               Save changes
@@ -396,8 +462,8 @@ const FeedCard: React.FC<FeedCardProps> = ({
               '-'
             )}
           </Detail>
-          <Detail label="Advisories">
-            {source.counts.advisories} ({source.counts.withdrawn} withdrawn)
+          <Detail label={nouns.records}>
+            {source.counts.advisories} ({source.counts.withdrawn} {nouns.withdrawn})
           </Detail>
           <Detail label="Stale deadline">
             {source.freshness.deadline_at ? (
@@ -446,8 +512,9 @@ const FeedCard: React.FC<FeedCardProps> = ({
         {source.freshness.state === 'stale' && source.freshness.stale_since && (
           <p className="mt-3 text-xs text-warning">
             Stale since <FormattedTimestamp value={source.freshness.stale_since} />.
-            Hosts are assessed against older advisory data until a refresh
-            succeeds.
+            {enrichment
+              ? 'The last loaded data keeps being used, marked with its age, until a refresh succeeds.'
+              : 'Hosts are assessed against older advisory data until a refresh succeeds.'}
           </p>
         )}
 
@@ -478,6 +545,42 @@ const FeedCard: React.FC<FeedCardProps> = ({
           <p className="mt-3 text-xs text-content-subtle">
             Advisory feed offline mode is on for this feed.
           </p>
+        )}
+
+        {canSync && enrichment && (
+          <div className="mt-4" data-testid={`${controlId}-import`}>
+            <label
+              htmlFor={`${controlId}-import-file`}
+              className="block text-xs font-medium uppercase tracking-wider text-content-muted"
+            >
+              Import from file
+            </label>
+            <input
+              id={`${controlId}-import-file`}
+              type="file"
+              accept=".json,application/json"
+              disabled={importing}
+              className="mt-1 block text-sm text-content"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                void importFile(file);
+              }}
+            />
+            <p className="mt-1 text-xs text-content-subtle">
+              {IMPORT_HINTS[source.source_kind]}
+            </p>
+            {importNote && (
+              <p role="status" className="mt-1 text-xs text-content">
+                {importNote}
+              </p>
+            )}
+            {importError && (
+              <p role="alert" className="mt-1 text-xs text-danger">
+                {importError}
+              </p>
+            )}
+          </div>
         )}
 
         {canSync && (
@@ -698,8 +801,7 @@ const AdvisoryFeedSources: React.FC<Props> = ({
                           <FormattedTimestamp value={run.started_at} />
                         </td>
                         <td className="px-2 py-1 text-content">
-                          {SOURCE_KIND_LABELS[run.source_kind as AdvisorySourceKind] ??
-                            run.source_kind}
+                          {FEED_KIND_LABELS[run.source_kind] ?? run.source_kind}
                         </td>
                         <td className="px-2 py-1 text-content">
                           {humanizeLabel(run.trigger)}

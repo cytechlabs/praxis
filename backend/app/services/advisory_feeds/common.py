@@ -27,6 +27,10 @@ MAX_OVAL_DECODED_BYTES = 512 * MIB
 # All release files of one refresh together; each is parsed and released in turn.
 MAX_OVAL_AGGREGATE_DECODED_BYTES = 1024 * MIB
 MAX_CSAF_DOCUMENT_BYTES = 48 * MIB
+MAX_KEV_BYTES = 32 * MIB
+# The publisher's change log covers about a month of changes and grows with it.
+MAX_CVE_DELTA_BYTES = 128 * MIB
+MAX_CVE_RECORD_BYTES = 8 * MIB
 
 # Longest advisory description kept on the advisory row.
 MAX_SUMMARY_CHARS = 4000
@@ -114,17 +118,34 @@ class FeedPlan:
     # withdrawals it describes, and how many deletions were left over the cap.
     deletions_cursor: Optional[Dict[str, Any]] = None
     deletions_remaining: int = 0
+    # What an enrichment source (CISA KEV, CVE records) parsed for this refresh.
+    # Advisory sources leave it empty and use ``batches``.
+    payload: Any = None
 
 
-_CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+# The characters trimmed from around a CVE identifier, and the identifier shape,
+# are spelled out (ASCII only) so Python and the SQL that joins stored
+# identifiers (``kev.py``) apply exactly the same rule.
+CVE_ID_WHITESPACE = " \t\n\r\f\v"
+CVE_ID_PATTERN = r"CVE-[0-9]{4}-[0-9]{4,}"
+_CVE_RE = re.compile(CVE_ID_PATTERN)
+
+
+def normalize_cve_id(value: Any) -> Optional[str]:
+    """``value`` trimmed of ASCII whitespace and upper-cased when it is then a
+    well-formed CVE identifier, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip(CVE_ID_WHITESPACE).upper()
+    return text if _CVE_RE.fullmatch(text) else None
 
 
 def clean_cve_ids(values: Any) -> List[str]:
     """Distinct, well-formed CVE identifiers in first-seen order."""
     seen: List[str] = []
     for value in values or []:
-        text = str(value).strip().upper()
-        if _CVE_RE.match(text) and text not in seen:
+        text = normalize_cve_id(value)
+        if text and text not in seen:
             seen.append(text)
     return seen
 

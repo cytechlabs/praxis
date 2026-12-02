@@ -682,12 +682,18 @@ def list_advisories(
     severity: Optional[str] = None,
     distro_family: Optional[str] = None,
     status: str = "active",
+    kev_listed: Optional[bool] = None,
     limit: int = 100,
     offset: int = 0,
 ) -> List[PatchAdvisory]:
     """List advisories newest-first by ``source_updated_at`` (then id).
 
-    ``status`` is ``active`` (default), ``withdrawn`` or ``all``.
+    ``status`` is ``active`` (default), ``withdrawn`` or ``all``. ``kev_listed``
+    keeps the advisories whose exploitation standing is ``listed`` (true) or
+    ``not_listed`` (false), joined by exact CVE identifier. ``not_listed`` is that
+    exact standing: an advisory with no CVE identifier, one whose listing the
+    catalog dropped, and every advisory while no catalog has been loaded are in
+    neither.
     """
     q = db.query(PatchAdvisory)
     if status == "active":
@@ -704,6 +710,10 @@ def list_advisories(
         q = q.filter(PatchAdvisory.severity == severity)
     if distro_family is not None:
         q = q.filter(PatchAdvisory.distro_family == distro_family)
+    if kev_listed is not None:
+        from .advisory_feeds.kev import standing_filter
+
+        q = q.filter(standing_filter(db, listed=kev_listed))
     return (
         q.order_by(
             PatchAdvisory.source_updated_at.desc().nullslast(),
@@ -1643,9 +1653,18 @@ def _catalog_covers(db: Session, distro_id: str, host_release: str) -> bool:
 
 _HOST_ASSESSMENT_LOCK_NAMESPACE = 0x4148  # ASCII "AH"
 
-# The one queue reason that is a coverage-only assessment; every other reason
-# (catalog, scope, import) is a full recompute of the host.
+# Queue reasons that ask for part of a host's work. Coverage is a coverage-only
+# assessment; enrichment refreshes the CVE record evidence; the combined reason
+# is both. Every other reason (catalog, scope, import) is a full recompute of the
+# host and already includes both parts.
 COVERAGE_REASON = "coverage"
+ENRICHMENT_QUEUE_REASON = "enrichment"
+COVERAGE_AND_ENRICHMENT_REASON = "coverage+enrichment"
+_PARTIAL_REASONS = (
+    COVERAGE_REASON,
+    ENRICHMENT_QUEUE_REASON,
+    COVERAGE_AND_ENRICHMENT_REASON,
+)
 
 
 def _lock_host_assessment(db: Session, system_id: int) -> None:
@@ -1691,6 +1710,32 @@ def _record_host_assessment(
 
 
 def compute_host_applicability(
+    db: Session,
+    system_id: int,
+    *,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    emit_audit: bool = True,
+) -> ApplicabilityResult:
+    """Materialize the applicability state for one host, then refresh the host's
+    CVE record evidence so a changed vendor verdict immediately re-ranks any
+    upstream match for the same CVE. See ``_compute_host_applicability``."""
+    result = _compute_host_applicability(
+        db,
+        system_id,
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        actor_ip=actor_ip,
+        emit_audit=emit_audit,
+    )
+    from .cve_enrichment_service import recompute_host_cve_matches
+
+    recompute_host_cve_matches(db, system_id)
+    return result
+
+
+def _compute_host_applicability(
     db: Session,
     system_id: int,
     *,
@@ -2216,17 +2261,21 @@ def enqueue_hosts(
         )
         queue = PatchAdvisoryRecomputeQueue.__table__
         # An already queued host gets a new generation, so a recompute that is
-        # running against the older catalog cannot acknowledge this work. A
-        # coverage-only request never replaces any full-recompute reason
-        # (catalog, scope or import); a full reason replaces whatever is queued.
+        # running against the older catalog cannot acknowledge this work. A full
+        # reason (catalog, scope or import) replaces whatever is queued and is
+        # never narrowed by a partial one. Two different partial requests, in
+        # either arrival order, are kept together as both.
+        incoming, queued = stmt.excluded.reason, queue.c.reason
         db.execute(
             stmt.on_conflict_do_update(
                 index_elements=["system_id"],
                 set_={
                     "generation": queue.c.generation + 1,
                     "reason": case(
-                        (stmt.excluded.reason == COVERAGE_REASON, queue.c.reason),
-                        else_=stmt.excluded.reason,
+                        (incoming.notin_(_PARTIAL_REASONS), incoming),
+                        (queued.notin_(_PARTIAL_REASONS), queued),
+                        (incoming == queued, queued),
+                        else_=COVERAGE_AND_ENRICHMENT_REASON,
                     ),
                     "attempts": 0,
                     "last_error": None,
@@ -2290,8 +2339,13 @@ def drain_recompute_queue(
             attempted.add(system_id)
             handled += 1
             try:
-                if reason == COVERAGE_REASON:
-                    assess_coverage_only(db, system_id)
+                if reason in _PARTIAL_REASONS:
+                    if reason != ENRICHMENT_QUEUE_REASON:
+                        assess_coverage_only(db, system_id)
+                    if reason != COVERAGE_REASON:
+                        from .cve_enrichment_service import recompute_host_cve_matches
+
+                        recompute_host_cve_matches(db, system_id)
                 else:
                     results.append(
                         compute_host_applicability(
@@ -2732,6 +2786,7 @@ def assessment_summary(
         "awaiting_vendor_fix": 0,
         "coverage_ratio": None,
         "last_assessment_at": None,
+        "kev": {"findings": 0, "hosts": 0},
     }
     if scope_system_ids is not None and not scope_system_ids:
         return zero
@@ -2817,7 +2872,36 @@ def assessment_summary(
         "awaiting_vendor_fix": awaiting,
         "coverage_ratio": round(len(assessed) / len(host_ids), 4),
         "last_assessment_at": get_last_assessment_at(db, assessed),
+        "kev": _kev_exposure(db, assessed),
     }
+
+
+def _kev_exposure(db: Session, system_ids: Set[int]) -> Dict[str, int]:
+    """Applicable findings, and the hosts holding them, whose advisory names a
+    CVE the CISA catalog currently lists. Prioritization only: the findings were
+    already decided by vendor package evidence."""
+    from sqlalchemy import func
+
+    from .advisory_feeds.kev import active_kev_ids, advisory_names
+
+    listed = active_kev_ids(db)
+    if not listed or not system_ids:
+        return {"findings": 0, "hosts": 0}
+    findings, hosts = (
+        _active_applicability(
+            db.query(
+                func.count(PatchAdvisoryHostApplicability.id),
+                func.count(func.distinct(PatchAdvisoryHostApplicability.system_id)),
+            )
+        )
+        .filter(
+            PatchAdvisoryHostApplicability.system_id.in_(system_ids),
+            PatchAdvisoryHostApplicability.state == APPLICABILITY_STATE_APPLICABLE,
+            advisory_names(listed, "exposure_ids"),
+        )
+        .one()
+    )
+    return {"findings": findings or 0, "hosts": hosts or 0}
 
 
 def count_host_advisories_by_state(db: Session, system_id: int) -> Dict[str, int]:

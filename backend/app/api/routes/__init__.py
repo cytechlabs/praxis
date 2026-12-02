@@ -61,6 +61,7 @@ from .onboarding import router as onboarding_router
 from .package_reports import router as package_reports_router
 from .packages import router as packages_router
 from .patch_advisories import router as patch_advisories_router
+from .patch_advisory_enrichment import router as patch_advisory_enrichment_router
 from .patch_advisory_feeds import router as patch_advisory_feeds_router
 from .patch_executions import router as patch_executions_router
 from .patch_policies import router as patch_policies_router
@@ -144,6 +145,7 @@ __all__ = [
     "package_reports_router",
     "packages_router",
     "patch_advisories_router",
+    "patch_advisory_enrichment_router",
     "patch_advisory_feeds_router",
     "patch_executions_router",
     "patch_policies_router",

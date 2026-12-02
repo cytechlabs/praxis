@@ -9,6 +9,9 @@ Operator surface over the scheduled advisory refresh:
 * ``POST "/{source_kind}/sync"`` - "Sync now" (admin or maintainer). The
   refresh runs in the background; a refresh already running is reported, not
   duplicated.
+* ``POST "/{source_kind}/import"`` - load a CISA KEV catalog or CVE records from
+  a file, with no network (admin or maintainer). It uses the refresh path, so
+  provenance, bounds and audit are the same.
 
 Mounted at ``/patch/advisories/feeds`` and included before the advisory router
 so the literal segments are never read as an advisory id.
@@ -16,13 +19,16 @@ so the literal segments are never read as an advisory id.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.schemas.patch_advisory_feeds import (
     FeedConfigUpdate,
+    FeedImportResponse,
     FeedListRead,
     FeedRunRead,
     FeedSourceRead,
@@ -31,10 +37,13 @@ from app.api.schemas.patch_advisory_feeds import (
 from app.core.auth import get_current_user, require_role
 from app.db.session import get_db
 from app.services.advisory_feeds import sync as feed_sync
-from app.services.advisory_feeds.common import is_offline_mode
-from app.services.patch_advisory_service import VALID_SOURCE_KINDS
+from app.services.advisory_feeds.common import MIB, FeedParseError, is_offline_mode
 
 router = APIRouter(tags=["patch-advisory-feeds"], redirect_slashes=False)
+
+# The largest file an import accepts, by source. The body is bounded while it is
+# read, before any of it is parsed.
+IMPORT_LIMITS = {"cisa_kev": 32 * MIB, "cve_list_v5": 32 * MIB}
 
 # Indirection so tests can observe a queued refresh without a real publisher.
 start_background_sync = feed_sync.run_sync_in_background
@@ -69,7 +78,7 @@ def _run_to_read(run, source_kind: Optional[str]) -> dict:
 
 
 def _require_kind(kind: str) -> str:
-    if kind not in VALID_SOURCE_KINDS:
+    if kind not in feed_sync.FEED_SOURCE_KINDS:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"unknown feed {kind!r}",
@@ -196,3 +205,87 @@ def sync_feed_now(
         "source_kind": source_kind,
         "run_id": None,
     }
+
+
+async def _read_bounded_body(request: Request, limit: int) -> bytes:
+    declared = request.headers.get("content-length", "")
+    if not declared.isdigit():
+        raise HTTPException(
+            status_code=status.HTTP_411_LENGTH_REQUIRED,
+            detail="the import must declare its size",
+        )
+    if int(declared) > limit:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"the import is larger than {limit // MIB} MiB",
+        )
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"the import is larger than {limit // MIB} MiB",
+            )
+    return bytes(body)
+
+
+def _import_document(db: Session, source_kind: str, body: bytes, actor: dict) -> dict:
+    try:
+        document = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="the import is not valid JSON",
+        ) from exc
+    try:
+        result = feed_sync.run_import(db, source_kind, document, **actor)
+    except (FeedParseError, feed_sync.FeedConfigError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    if result.already_running:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="a refresh or import of this source is already running",
+        )
+    if result.status == "failed":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=result.error or "the import failed",
+        )
+    return {
+        "source_kind": source_kind,
+        "status": result.status,
+        "run_id": result.run_id,
+        "imported": result.imported,
+        "refreshed": result.refreshed,
+        "unchanged": result.unchanged,
+        "withdrawn": result.withdrawn,
+        "errors": result.errors,
+    }
+
+
+@router.post("/{source_kind}/import", response_model=FeedImportResponse)
+async def import_feed_document(
+    source_kind: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_role("admin", "maintainer")),
+) -> Any:
+    """Load a document with no network: the KEV catalog JSON for ``cisa_kev``,
+    or CVE records (one record, a list, or ``{"records": [...]}``) for
+    ``cve_list_v5``. Works with the feed disabled and in offline mode."""
+    _require_kind(source_kind)
+    if source_kind not in IMPORT_LIMITS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="this feed is imported through Import advisories",
+        )
+    body = await _read_bounded_body(request, IMPORT_LIMITS[source_kind])
+    actor = {
+        "actor_user_id": current_user.id,
+        "actor_username": getattr(current_user, "username", None),
+        "actor_ip": _actor_ip(request),
+    }
+    return await run_in_threadpool(_import_document, db, source_kind, body, actor)

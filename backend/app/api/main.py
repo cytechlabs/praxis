@@ -89,6 +89,7 @@ from app.api.routes import (
     package_reports_router,
     packages_router,
     patch_advisories_router,
+    patch_advisory_enrichment_router,
     patch_advisory_feeds_router,
     patch_executions_router,
     patch_policies_router,
@@ -597,6 +598,13 @@ def create_app() -> FastAPI:
         patch_advisory_feeds_router,
         prefix="/patch/advisories/feeds",
         tags=["patch-advisory-feeds"],
+    )
+    # CISA KEV and CVE record browsing. Included before the advisory router so
+    # "/enrichment" is never parsed as an advisory id.
+    app_instance.include_router(
+        patch_advisory_enrichment_router,
+        prefix="/patch/advisories/enrichment",
+        tags=["patch-advisory-enrichment"],
     )
     # PRA-163 slice 4: advisory list / detail / fleet-counts.
     app_instance.include_router(

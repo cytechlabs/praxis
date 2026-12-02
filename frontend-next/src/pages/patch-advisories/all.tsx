@@ -15,6 +15,7 @@ import { Eye, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import MainLayout from '@/components/MainLayout';
 import AdvisoryAssessmentSummary from '@/components/patch-advisories/AdvisoryAssessmentSummary';
+import KevBadge from '@/components/patch-advisories/KevBadge';
 import { useAuth } from '@/context/AuthContext';
 import { Badge, LoadingState, nativeSelectClass, PageHeader } from '@/components/ui';
 import {
@@ -51,6 +52,8 @@ type Filters = {
   severity: AdvisorySeverity | '';
   distro_family: AdvisoryDistroFamily | '';
   status: AdvisoryStatusFilter;
+  /** Exploitation standing by exact CVE identifier (CISA KEV). */
+  kev: '' | 'true' | 'false';
 };
 
 const STATUS_FILTER_VALUES: AdvisoryStatusFilter[] = ['active', 'withdrawn', 'all'];
@@ -68,6 +71,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
     severity: '',
     distro_family: '',
     status: 'active',
+    kev: '',
   });
 
   // PRA-239: operator import panel state.
@@ -114,6 +118,9 @@ const PatchAdvisoriesListPage: React.FC = () => {
       status: STATUS_FILTER_VALUES.includes(fromQuery('status') as AdvisoryStatusFilter)
         ? (fromQuery('status') as AdvisoryStatusFilter)
         : 'active',
+      kev: ['true', 'false'].includes(fromQuery('kev'))
+        ? (fromQuery('kev') as 'true' | 'false')
+        : '',
     });
     // Run only on initial router-ready transition, not on every
     // filter mutation (which would create an infinite loop with the
@@ -129,6 +136,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
         severity: filters.severity || undefined,
         distro_family: filters.distro_family || undefined,
         status: filters.status,
+        kev: filters.kev === '' ? undefined : filters.kev === 'true',
         offset,
         limit: PAGE_SIZE,
       });
@@ -390,6 +398,20 @@ const PatchAdvisoriesListPage: React.FC = () => {
             </select>
           </label>
           <label className="text-xs text-content-muted">
+            Known exploited
+            <select
+              className={`mt-1 w-full rounded px-2 py-1 text-sm ${nativeSelectClass}`}
+              value={filters.kev}
+              onChange={(e) =>
+                setFilter({ kev: e.target.value as Filters['kev'] })
+              }
+            >
+              <option value="">Any</option>
+              <option value="true">Listed in CISA KEV</option>
+              <option value="false">Not on KEV</option>
+            </select>
+          </label>
+          <label className="text-xs text-content-muted">
             Status
             <select
               className={`mt-1 w-full rounded px-2 py-1 text-sm ${nativeSelectClass}`}
@@ -450,6 +472,7 @@ const PatchAdvisoriesListPage: React.FC = () => {
                           Withdrawn
                         </Badge>
                       )}
+                      <KevBadge prioritization={a.prioritization} className="ml-2" />
                       <div className="text-xs text-content-subtle">{a.title}</div>
                     </td>
                     <td className="px-4 py-2">

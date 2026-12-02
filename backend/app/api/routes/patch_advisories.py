@@ -115,6 +115,20 @@ def _advisory_to_read(advisory: PatchAdvisory) -> dict:
     }
 
 
+def _with_prioritization(db: Session, advisories) -> List[dict]:
+    """Advisory bodies with their KEV standing, joined by exact CVE identifier in
+    one query for the whole page."""
+    from app.services.advisory_feeds import kev
+
+    standing = kev.prioritization_for_cves(db, [a.cve_ids for a in advisories])
+    out = []
+    for advisory, extra in zip(advisories, standing):
+        body = _advisory_to_read(advisory)
+        body["prioritization"] = extra
+        out.append(body)
+    return out
+
+
 def _fixed_package_to_read(fp) -> dict:
     return {
         "id": fp.id,
@@ -179,6 +193,12 @@ def list_patch_advisories(
     severity: Optional[str] = None,
     distro_family: Optional[str] = None,
     advisory_status: str = Query("active", alias="status"),
+    kev: Optional[bool] = Query(
+        None,
+        description="true: advisories naming a CVE the CISA KEV catalog currently "
+        "lists. false: advisories whose standing is exactly not listed (a loaded "
+        "catalog, at least one CVE identifier, none listed or removed).",
+    ),
     offset: int = 0,
     limit: int = 100,
 ) -> Any:
@@ -225,10 +245,11 @@ def list_patch_advisories(
         severity=severity,
         distro_family=distro_family,
         status=advisory_status,
+        kev_listed=kev,
         limit=limit,
         offset=offset,
     )
-    return [_advisory_to_read(a) for a in rows]
+    return _with_prioritization(db, rows)
 
 
 # ---------------------------------------------------------------------------
@@ -263,11 +284,13 @@ def get_assessment_summary(
     """Affected coverage (scoped to the caller's fleet scope) and the last
     completed assessment, with each enabled feed's freshness so a stale
     publisher is visible next to the numbers it feeds."""
+    from app.services.advisory_feeds import kev
     from app.services.advisory_feeds import sync as feed_sync
 
     summary = patch_advisory_service.assessment_summary(
         db, scope_system_ids=scoped_system_ids(db, current_user)
     )
+    summary["kev"] = {**(summary.get("kev") or {}), "catalog": kev.catalog_state(db)}
     feeds = []
     for source in feed_sync.ensure_sources(db):
         view = feed_sync.source_status(db, source)
@@ -394,6 +417,6 @@ def get_patch_advisory(
             detail=f"patch advisory id={advisory_id} not found",
         )
     fixed = patch_advisory_service.list_fixed_packages(db, advisory_id)
-    body = _advisory_to_read(advisory)
+    body = _with_prioritization(db, [advisory])[0]
     body["fixed_packages"] = [_fixed_package_to_read(fp) for fp in fixed]
     return body

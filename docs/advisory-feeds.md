@@ -1,6 +1,6 @@
 ---
 title: Advisory feeds
-description: Keep Debian, Ubuntu and Red Hat security advisories current from the publishers, see how fresh they are, and understand the vendor, repository and installed evidence behind each host finding.
+description: Keep Debian, Ubuntu and Red Hat security advisories current from the publishers, add optional CISA exploitation and CVE record evidence, see how fresh each source is, and understand the evidence behind each host finding.
 ---
 
 Praxis can refresh its advisory catalog directly from the three upstream publishers, on a schedule or on demand, and join each advisory to your hosts. The same catalog can also be loaded by hand with **Import advisories**, which works with no network at all. Both paths feed one advisory store and one applicability engine, so a host's finding looks the same either way.
@@ -87,7 +87,7 @@ An imported advisory is owned by you; a feed refresh updates it if the same advi
 
 If your hosts reach a mirror of the publishers rather than the internet, set an `https` `base_url` in the feed's scope options. A mirror on a private address additionally needs `ADVISORY_FEED_ALLOW_PRIVATE_TARGETS=1` on the backend, which opens private targets for advisory feeds only.
 
-Network access needed when feeds are enabled: `security-tracker.debian.org`, `security-metadata.canonical.com` and `security.access.redhat.com`, over HTTPS.
+Network access needed when feeds are enabled: `security-tracker.debian.org`, `security-metadata.canonical.com` and `security.access.redhat.com`, over HTTPS. The optional enrichment sources below use `www.cisa.gov` (known exploited vulnerabilities) and `raw.githubusercontent.com` (CVE records).
 
 ## What a host finding tells you
 
@@ -125,6 +125,97 @@ Common reasons a finding is Unknown, and what to do:
 | The fix is for an RPM module stream | Hosts do not report their enabled module streams. | Assess modular packages another way. |
 | Version compare failed | A version does not parse under the distribution's grammar. | Check the installed version string on the host. |
 
+## Exploitation and CVE record enrichment
+
+Two further sources are off by default and appear next to the advisory feeds under **Update > Patch Advisories > Sources**. They share the advisory feeds' schedule, freshness, single-flight refresh, offline mode and audit trail, and they never decide whether a host is affected. That stays with the vendor package evidence described above.
+
+### CISA Known Exploited Vulnerabilities
+
+The source reads the CISA Known Exploited Vulnerabilities (KEV) catalog, `known_exploited_vulnerabilities.json`, as one complete snapshot, by default every 12 hours. An `https` mirror can be set with `base_url`.
+
+A listing is joined to advisories and findings **by exact CVE identifier only**. Case and surrounding ASCII whitespace (space, tab, line feed, carriage return, form feed, vertical tab) are ignored, and nothing else is trimmed, so a trailing letter or a non-ASCII space makes the value a different, unusable identifier. This holds in the displayed standing, the KEV filters, the coverage counts and the finding counts alike, including for identifiers an operator imported with stray spacing or in lower case; a product name, a prefix or a near match never joins. An advisory or finding is shown as one of:
+
+| Standing | Meaning |
+|---|---|
+| Known exploited | At least one CVE the advisory names is currently listed. This is a priority signal. |
+| Delisted from KEV | A CVE it names was listed and the catalog dropped it. It no longer prioritizes. |
+| Not on KEV | A catalog has been loaded, the advisory names at least one CVE, and none of them is listed or delisted. |
+| KEV unknown | No catalog has ever been loaded, so nothing can be called not listed. |
+| (nothing shown) | The advisory names no CVE identifier, so there is nothing to join on. |
+
+A listing informs prioritization and nothing else. A host whose vendor evidence says **Fixed** stays fixed when its CVE is listed, and a finding's state, required version and eligibility are unchanged. The standing appears in the advisory list (with a **Known exploited** filter: **Listed in CISA KEV** and **Not on KEV** each select exactly that standing, so an advisory with no CVE identifier, one with a delisted CVE, and every advisory before a catalog has been loaded are in neither) and detail, on each host finding, on the host's CVE record matches, and as a count of applicable findings in the activity menu.
+
+Provenance and freshness stay with every answer: the catalog version, its release time, when it was last loaded, whether it came from a refresh or an import, and its freshness. A catalog that has gone stale, or a deployment in offline mode, keeps answering from what was last loaded, marked with its age; nothing is cleared and nothing is called not listed on the strength of a missing refresh.
+
+The catalog is a full snapshot. An entry that is no longer listed keeps its row with the time it left and stops prioritizing, and a later listing restores it. Praxis refuses, and keeps the previous catalog, when the document is not valid JSON, lists nothing, declares a count that does not match its entries, has too many malformed entries, states no valid release time or one in the future, is older than the catalog already applied, or would remove more than half of the active listings. Listings that name a CVE no active advisory carries are stored and counted as **Unmatched** in the feed's coverage rather than dropped; **Joined to advisories** counts the rest.
+
+### CVE records
+
+The source reads structured CVE records in CVE Record Format 5 from the CVE List V5 repository, by default every 6 hours. It follows the repository's change log (`cves/deltaLog.json`), then reads each changed record from its conventional path under the configured `base_url`. A record URL is always built from the CVE identifier and the configured base, never taken from the publisher's data.
+
+- **Bounded.** Each refresh reads at most `max_documents_per_run` records (default 500, at most 5000), paced by `requests_per_second` (default 4), and resumes from a cursor. A backlog shows in the feed's status and is worked off over successive runs. `since_year` leaves older CVE identifiers out.
+- **Change stream, not history.** An online refresh covers the changes the publisher's log still holds, which is about a month. Older records, and any records you want before the first refresh, come in with **Import from file**.
+- **No record is skipped.** A record that cannot be fetched or read stops the refresh in front of it; the records before it are kept and the next run retries it. If the publisher's log no longer reaches back to where the last run stopped, the coverage shows `delta_log_gap`.
+- **A malformed change log fails the refresh.** A log that is not a list of deltas, a delta without a valid `fetchTime`, a change that names no valid CVE identifier, a `numberOfChanges` that disagrees with the `new` and `updated` lists, an `error` entry that is not a list, or a fetch time, change time or CVE year that cannot have happened yet is an error, and the run advances neither the feed's freshness nor its validators, so the next run reads the log in full. An empty log, or deltas that name no record, is valid: the run counts as a successful refresh that changed nothing.
+- **Corrections and rejections.** A changed record replaces the stored one only when its revision is provably not older. The revision is the record's latest `dateUpdated` or `dateRejected`, else its `datePublished`. A record that states none cannot replace a stored one, an older revision is ignored, and a publication never replaces a rejection of the same revision, so replaying an old mirror cannot bring back a rejected CVE. A timestamp that is not valid, or is more than a day in the future, makes the record an error. A rejected record is kept as rejected, with its reason and any replacement, and stops producing matches. In every case the hosts holding a package the record named are queued for reassessment in the same transaction.
+- **Scope follows stored records.** `since_year` decides which new records are read. A record that is already stored is still followed when its year is outside the scope, so a later correction or rejection reaches it and its findings are re-evaluated or retired; the feed's coverage counts these as `followed_outside_scope`.
+- **Nothing is silently cut.** A version statement, status-change list, affected-entry list or other list longer than what Praxis keeps, a version value that is longer than kept, and a version value that is not text, are stored flagged as incomplete. A flagged entry or statement is **Unknown**, never a result drawn from the part that was kept.
+
+Records are stored with their product and vendor identifiers, package names, CPE products, affected version statements with their version types, default status, platforms and the record's own revision. Replacement CVEs and GitHub advisory identifiers found in references are kept as aliases for reference only; an alias never joins anything.
+
+#### How a record becomes a host finding
+
+A product keyword only **nominates a candidate**. A host gets a match row only when an installed package could be named by the record, and the row is a statement of evidence, not a verdict:
+
+| Evidence | Meaning |
+|---|---|
+| In affected range | A credible identity matched and the installed version is inside an affected range. |
+| Outside affected range | A credible identity matched and the installed version is outside every affected range, or the record's own statement for the host's operating system says so. |
+| Unknown | The identity is not credible or the comparison would need a guess. The reason and the missing evidence are shown. |
+| Superseded | A distribution verdict for this exact installed build exists. It decides; the upstream result is kept in the evidence. |
+
+A **credible installed-package identity** is a record's `packageName`, or the product of an application CPE, equal to the installed package name or to the source package the inventory recorded. A match on the free-text product name alone stays unknown, and so does a package name that belongs to a language ecosystem collection (for example npm or PyPI) rather than a distribution. The range comparison such a candidate would give is kept as `would_be` so you can see it, never as a result. Package names are compared exactly after lower-casing and treating `_`, `-` and spaces alike; a Debian binary such as `xz-utils` is not the package `xz`.
+
+Versions are compared under the record's version type:
+
+| Version type | Handling |
+|---|---|
+| `semver` | Plain dotted numbers only, against the installed upstream version (epoch and distribution revision removed). A pre-release, a letter suffix or any other form is unsupported. |
+| `rpm`, `deb` (`dpkg`) | The distribution's own ordering, only against a package of the same family. An RPM bound with an epoch needs the installed epoch. |
+| `custom`, no version type, or anything else (`git`, `maven`, `python`, `otherwise`), or free text such as `all` or `< 2.32.0` | Unsupported: these name no ordering a host package can be placed in. |
+
+Whether a scheme can order the package is decided before the bounds are read, so an open range such as `0` up to `*` of an unsupported type, or of a family that does not apply to the host (an `rpm` range on a Debian package), is **Unknown** rather than "inside". An unsupported statement never clears a package. If a comparable range places the package inside an affected range and the unsupported statements could not clear it, the result stays **In affected range** with a caveat; otherwise it is **Unknown**. Overlapping affected and unaffected ranges, an `unknown` range status, no default status for an unlisted version, and a range limited to specific modules, program files or program routines are also **Unknown**, because the inventory records none of them.
+
+A scope can exclude a host only once the installed package is credibly the record's product. A keyword-only candidate stays **Unknown** whatever platforms or operating systems the record names. A match through the source package is compared on the source version the inventory recorded, and is **Unknown** when none was recorded.
+
+Platform, distribution and architecture qualifiers (`platforms`) are checked against the host's recorded distribution, release and the package's architecture. A record limited to other platforms, distributions, releases or architectures is **Outside affected range**. A qualifier that cannot be checked (an architecture the package does not record, a distribution of the same lineage but not the same, an unrecognised platform name, or one statement naming both a non-Linux system and Linux, such as "Windows and Linux") keeps the result **Unknown**. A record whose platform, operating system or version statements were not all stored (a list over the bounds, too many affected entries) never excludes a host and never decides an overlapping range, in either direction: what was not stored might be the statement that covers this host.
+
+Statements scoped to an operating system are checked against the host. An entry whose operating system CPE names another vendor, another release or an extended stream (for example `rhel_els` or `rhel_eus`) is **Outside affected range** for this host. For a host whose distribution cannot be matched to an operating system CPE (for example Fedora or Rocky Linux) the scoped statement is **Unknown**. When the record carries a statement scoped to the host's own operating system, that decides and the record's generic upstream ranges are shown as overridden.
+
+An upstream range cannot see fixes a distribution backported. An **In affected range** result with no distribution verdict says so in its caveats. When an active distribution advisory for the same CVE has a verdict (applicable, fixed or not applicable) made for the exact build installed now (version, epoch and architecture), at the advisory's current revision and against its current target for the host's release, the match is **Superseded** and shows that verdict. A verdict made for an earlier build, another architecture or release, another source package version (for a source target, even when the binary package is unchanged), an earlier revision or target of the advisory, or when the package was not installed, decides nothing: it is kept in the evidence as stale and the match shows the upstream result until the host is reassessed.
+
+Matches are recomputed when a record changes or is rejected, when a host's inventory or facts change, and whenever the host's distribution verdicts are recomputed. A match evaluated against an older revision of its record is shown as **Pending reassessment** until the host is reassessed. The host's matches are in the **Upstream CVE record matches** section of the host's patch advisories card, and at `GET /systems/{id}/cve-matches`. At most 5000 matches are kept per host.
+
+Not used: `cpeApplicability` and other additional containers of a record, product names that carry no package or CPE identity, and CVE identifiers found only in free text.
+
+### Import without the network
+
+**Import from file** on each enrichment source loads a document with no network access. It works with the source disabled and with offline mode on. Administrators and maintainers can import.
+
+- **CISA KEV:** the catalog file as CISA publishes it.
+- **CVE records:** one record, a list of records, or an object with a `records` list, in CVE Record Format 5. At most 5000 records and 32 MiB in one file.
+
+An import goes through the same parse, bounds, apply, provenance and audit path as a refresh. It is recorded as a manual run, its rows are marked as imported, the same-document and older-catalog rules apply, and it does not move a refresh's position. An unusable document is refused before anything is stored. The API is `POST /patch/advisories/feeds/{source_kind}/import` with the JSON document as the body. KEV entries and CVE records can be listed, by any signed-in user, at `/patch/advisories/enrichment`; a host's own matches follow the caller's fleet scope.
+
+### Scope options
+
+| Source | Options |
+|---|---|
+| CISA KEV | `base_url` |
+| CVE records | `since_year`, `max_documents_per_run`, `requests_per_second`, `base_url` |
+
+These sources have no release scope. A `base_url` must be an `https` URL under the same rules as the advisory feeds.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -135,6 +226,11 @@ Common reasons a finding is Unknown, and what to do:
 | Red Hat shows a backlog | The first sync is bounded per run and continues automatically; the backlog count falls each run. |
 | Hosts show no findings for a release | The publisher does not cover it, or the release is not in the feed's scope. |
 | Last error names an advisory id and a document problem | That one Red Hat document could not be read. The refresh stops there and retries it each run; the documents before it are kept. |
+| Last error says the catalog is older than the catalog already applied | The KEV file was older than the one already loaded. It was refused and the loaded catalog is kept. |
+| A CVE record source reports a backlog | Each run reads a bounded number of changed records and continues on later runs. |
+| A host shows a CVE record match as unknown | The record names a product but no package identity, uses a version type that cannot be compared (including `custom` or none), was stored incomplete, or is scoped to modules, routines, a platform or an operating system that cannot be checked. The evidence names which. |
+| Last error says the CVE change log is not valid | The publisher's change log could not be read whole. Nothing was applied and the next run reads it again. |
+| Last error says the catalog has no valid release timestamp | The KEV file states no usable `dateReleased`, or one in the future. It was refused and the loaded catalog is kept. |
 
 ## Rolling back
 

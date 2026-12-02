@@ -73,6 +73,9 @@ class PatchAdvisoryRead(BaseModel):
     withdrawn_at: Optional[datetime] = None
     vendor_observed_at: Optional[datetime] = None
     withdrawn_reason: Optional[str] = None
+    # Exploitation standing joined by exact CVE identifier. Informs
+    # prioritization only; applicability is decided by vendor package evidence.
+    prioritization: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
 
@@ -111,6 +114,7 @@ class HostAdvisoryRowRead(BaseModel):
     advisory_revision: Optional[str] = None
     # Separate vendor, repository and installed evidence behind ``state``.
     evidence: Optional[Dict[str, Any]] = None
+    prioritization: Optional[Dict[str, Any]] = None
     advisory: PatchAdvisoryRead
 
     class Config:
@@ -275,3 +279,28 @@ class AssessmentSummaryRead(BaseModel):
     coverage_ratio: Optional[float] = None
     last_assessment_at: Optional[datetime] = None
     feeds: List[Dict[str, Any]] = []
+    kev: Optional[Dict[str, Any]] = None
+
+
+class HostCveMatchRead(BaseModel):
+    """What a published CVE record says about one installed package of a host.
+
+    ``state`` describes the evidence: ``in_range``, ``out_of_range``,
+    ``unknown`` or ``superseded`` (a distribution verdict for the exact installed
+    build takes precedence). It is not a vendor verdict.
+    """
+
+    id: int
+    system_id: int
+    cve_id: str
+    package_name: str
+    package_arch: Optional[str] = None
+    installed_version: Optional[str] = None
+    state: str
+    reason: Optional[str] = None
+    evidence: Optional[Dict[str, Any]] = None
+    record_revision: Optional[str] = None
+    evaluated_at: datetime
+    pending_reassessment: Optional[str] = None
+    record: Dict[str, Any]
+    prioritization: Optional[Dict[str, Any]] = None
