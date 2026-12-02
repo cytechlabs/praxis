@@ -2407,6 +2407,160 @@ class CveHostMatch(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+class PatchFindingTimeline(Base):  # pylint: disable=too-few-public-methods
+    """Praxis's own observations about one finding on one host.
+
+    ``finding_key`` is the exact CVE identifier, or an advisory marker for an
+    advisory that names no CVE. Every time is when Praxis observed something, not
+    a vendor or publisher date. A row is one package and architecture; the
+    host-and-CVE earliest detection and earliest fix are the minimums across the
+    host's rows for that CVE and are never moved later by a second package or a
+    recurrence. On this row:
+
+    * ``first_detected_at`` is the first evaluation that found this package
+      affected (or potentially vulnerable) and is never moved.
+    * ``fix_first_available_at`` is the first fresh listing of the host's own
+      repositories that offered this package a qualifying candidate, and is
+      likewise kept for good.
+    * ``episode_started_at`` and ``episode_fix_first_available_at`` belong to the
+      current episode. A finding that stops applying is marked resolved; if it
+      applies again the episode number advances and only the episode fields are
+      taken again.
+    """
+
+    __tablename__ = "patch_finding_timelines"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    episode = Column(Integer, nullable=False, default=1, server_default="1")
+    first_detected_at = Column(DateTime, nullable=False)
+    # When the current episode began, and the first fresh listing that offered a
+    # fix during it. Both are retaken when a resolved finding returns.
+    episode_started_at = Column(DateTime, nullable=True)
+    fix_first_available_at = Column(DateTime, nullable=True)
+    fix_available_version = Column(String(255), nullable=True)
+    fix_last_observed_at = Column(DateTime, nullable=True)
+    episode_fix_first_available_at = Column(DateTime, nullable=True)
+    episode_fix_available_version = Column(String(255), nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+            name="uq_patch_finding_timelines_target",
+        ),
+        CheckConstraint("episode >= 1", name="patch_finding_timelines_episode_min"),
+        Index("ix_patch_finding_timelines_system", "system_id"),
+        Index("ix_patch_finding_timelines_key", "finding_key"),
+    )
+
+
+class PatchFindingReview(Base):  # pylint: disable=too-few-public-methods
+    """An operator's reasoned review of one potential match.
+
+    A review annotates the finding and never decides it: it cannot mark a
+    package fixed, change the verdict, or authorize remediation. It is scoped to
+    the evidence it was written against: ``evidence_fingerprint`` holds the
+    installed package identity, the record and advisory revisions and the host's
+    distribution at that time, and the review reopens when any of them changes.
+    """
+
+    __tablename__ = "patch_finding_reviews"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    decision = Column(String(24), nullable=False)
+    reason = Column(Text, nullable=False)
+    evidence_fingerprint = Column(JSONB, nullable=False)
+    reviewed_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    reviewer_username = Column(String(150), nullable=True)
+    reviewed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+            name="uq_patch_finding_reviews_target",
+        ),
+        CheckConstraint(
+            "decision IN ('likely_affected', 'likely_not_affected', "
+            "'needs_investigation')",
+            name="patch_finding_reviews_decision_vocab",
+        ),
+        Index("ix_patch_finding_reviews_system", "system_id"),
+    )
+
+
+class PatchFindingReviewEvent(Base):  # pylint: disable=too-few-public-methods
+    """Append-only record of every review submitted for a potential match.
+
+    ``PatchFindingReview`` holds the current review for a finding; this table
+    keeps each decision, its reason and the evidence fingerprint it was bound to,
+    so replacing a review never discards what an earlier reviewer decided.
+    Rows are never updated or deleted by the application.
+    """
+
+    __tablename__ = "patch_finding_review_events"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    decision = Column(String(24), nullable=False)
+    reason = Column(Text, nullable=False)
+    evidence_fingerprint = Column(JSONB, nullable=False)
+    evidence_basis = Column(String(64), nullable=False)
+    supersedes_event_id = Column(Integer, nullable=True)
+    reviewed_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    reviewer_username = Column(String(150), nullable=True)
+    reviewed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('likely_affected', 'likely_not_affected', "
+            "'needs_investigation')",
+            name="patch_finding_review_events_decision_vocab",
+        ),
+        Index(
+            "ix_patch_finding_review_events_target",
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+        ),
+    )
+
+
 class PatchUpdatePlan(Base):  # pylint: disable=too-few-public-methods
     """Dry-run patch update plan (PRA-164 slice 1).
 

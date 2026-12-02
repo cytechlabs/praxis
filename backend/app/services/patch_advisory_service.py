@@ -1732,7 +1732,23 @@ def compute_host_applicability(
     from .cve_enrichment_service import recompute_host_cve_matches
 
     recompute_host_cve_matches(db, system_id)
+    _observe_findings(db, system_id)
     return result
+
+
+def _observe_findings(db: Session, system_id: int) -> None:
+    """Record what Praxis now observes about the host's findings (first
+    detected, fix first offered). Isolated: the timeline is history about a
+    finished evaluation, so a failure here is logged and never undoes it."""
+    from .patch_findings_service import observe_host
+
+    try:
+        observe_host(db, system_id)
+    except Exception as exc:  # pylint: disable=broad-except
+        db.rollback()
+        logger.warning(
+            "finding timeline update failed for system %s: %s", system_id, exc
+        )
 
 
 def _compute_host_applicability(
@@ -2346,6 +2362,9 @@ def drain_recompute_queue(
                         from .cve_enrichment_service import recompute_host_cve_matches
 
                         recompute_host_cve_matches(db, system_id)
+                    # An evidence-only or coverage-only recompute can open a
+                    # finding as well as a full one, so it is observed too.
+                    _observe_findings(db, system_id)
                 else:
                     results.append(
                         compute_host_applicability(
@@ -2763,6 +2782,42 @@ def get_last_assessment_at(
     return query.scalar()
 
 
+def assessed_system_ids(db: Session, host_ids: Set[int]) -> Set[int]:
+    """The hosts among ``host_ids`` that count as assessed.
+
+    Coverage is read from the catalog as it is now, so a release whose last
+    target was withdrawn stops counting at once, without waiting for every host
+    to be reassessed. Assessed means a completed assessment, made from a
+    completed package inventory, that found the catalog covering the host's
+    release, and that the catalog still covers. A host with only facts, one whose
+    assessment was made while its release was uncovered (even if the recompute
+    that would refresh it is still queued) and one never inventoried are not
+    counted.
+    """
+    if not host_ids:
+        return set()
+    covered_pairs = _catalog_coverage(db)
+    return {
+        row.system_id
+        for row in db.query(
+            PatchAdvisoryHostAssessment.system_id,
+            PatchAdvisoryHostAssessment.distro_id,
+            PatchAdvisoryHostAssessment.release,
+        ).filter(
+            PatchAdvisoryHostAssessment.system_id.in_(host_ids),
+            PatchAdvisoryHostAssessment.covered.is_(True),
+            PatchAdvisoryHostAssessment.inventory_at.isnot(None),
+        )
+        if row.distro_id
+        and row.release
+        and any(
+            distro == row.distro_id
+            and _release_affirmative(row.distro_id, row.release, target_release)
+            for distro, target_release in covered_pairs
+        )
+    }
+
+
 def assessment_summary(
     db: Session, scope_system_ids: Optional[Set[int]] = None
 ) -> Dict[str, Any]:
@@ -2797,34 +2852,7 @@ def assessment_summary(
     host_ids = {row[0] for row in systems.all()}
     if not host_ids:
         return zero
-    # Coverage is read from the catalog as it is now, so a release whose last
-    # target was withdrawn stops counting at once, without waiting for every
-    # host to be reassessed.
-    covered_pairs = _catalog_coverage(db)
-    # Assessed means a completed assessment, made from a completed package
-    # inventory, that found the catalog covering the host's release, and that
-    # the catalog still covers. A host with only facts, one whose assessment was
-    # made while its release was uncovered (even if the recompute that would
-    # refresh it is still queued) and one never inventoried are not counted.
-    assessed = {
-        row.system_id
-        for row in db.query(
-            PatchAdvisoryHostAssessment.system_id,
-            PatchAdvisoryHostAssessment.distro_id,
-            PatchAdvisoryHostAssessment.release,
-        ).filter(
-            PatchAdvisoryHostAssessment.system_id.in_(host_ids),
-            PatchAdvisoryHostAssessment.covered.is_(True),
-            PatchAdvisoryHostAssessment.inventory_at.isnot(None),
-        )
-        if row.distro_id
-        and row.release
-        and any(
-            distro == row.distro_id
-            and _release_affirmative(row.distro_id, row.release, target_release)
-            for distro, target_release in covered_pairs
-        )
-    }
+    assessed = assessed_system_ids(db, host_ids)
     counts = {s: 0 for s in VALID_APPLICABILITY_STATES}
     for state, count in (
         _active_applicability(

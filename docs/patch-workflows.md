@@ -19,7 +19,7 @@ Praxis separates *inventory* (what is installed and updatable, covered in [packa
 
 ## Patch advisories
 
-`Update > Patch Advisories` holds native distribution advisories - Ubuntu USN, Debian security (DSA), and Red Hat updateinfo (RHSA). Praxis joins each advisory's fixed-package targets against host facts and installed packages to compute **per-host applicability** (`applicable` / `fixed` / `not_applicable` / `unknown`).
+`Update > Patch Advisories` holds native distribution advisories - Ubuntu USN, Debian security (DSA), and Red Hat updateinfo (RHSA). Praxis joins each advisory's fixed-package targets against host facts and installed packages to compute **per-host applicability** (`applicable` / `fixed` / `not_applicable` / `unknown`). To rank the findings by risk and follow each host's next action, see [patch prioritization](patch-prioritization.md).
 
 Advisories arrive two ways, and both feed the same applicability engine:
 

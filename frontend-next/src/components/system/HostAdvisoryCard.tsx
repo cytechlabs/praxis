@@ -19,6 +19,7 @@ import { toast } from 'sonner';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
 import AdvisoryEvidence from '@/components/patch-advisories/AdvisoryEvidence';
 import HostCveMatches from '@/components/patch-advisories/HostCveMatches';
+import HostPatchFindings from '@/components/patch-findings/HostPatchFindings';
 import KevBadge from '@/components/patch-advisories/KevBadge';
 import {
   APPLICABILITY_STATE_LABELS,
@@ -256,6 +257,7 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
             </table>
           </div>
         )}
+        <HostPatchFindings systemId={systemId} />
         <HostCveMatches systemId={systemId} />
       </div>
     );

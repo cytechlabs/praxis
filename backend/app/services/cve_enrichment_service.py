@@ -794,7 +794,11 @@ def _match_evidence(
             "arch": package.architecture,
             "source_name": package.source_name,
             "source_version": package.source_version,
+            "epoch": package.epoch,
+            "package_type": package.package_type,
             "family": scheme,
+            "distro_id": host_os[0],
+            "release": host_os[1],
         },
     }
     return state, reason, evidence

@@ -92,6 +92,7 @@ from app.api.routes import (
     patch_advisory_enrichment_router,
     patch_advisory_feeds_router,
     patch_executions_router,
+    patch_findings_router,
     patch_policies_router,
     patch_rings_router,
     patch_update_plans_router,
@@ -107,6 +108,7 @@ from app.api.routes import (
     ssh_security_router,
     system_compare_router,
     system_patch_advisories_router,
+    system_patch_findings_router,
     system_patch_policy_router,
     system_patch_ring_router,
     system_status_router,
@@ -617,6 +619,18 @@ def create_app() -> FastAPI:
         system_patch_advisories_router,
         prefix="/systems",
         tags=["system-patch-advisories"],
+    )
+    # Findings ranked by explainable risk: fleet priorities, CVE lookup, and the
+    # per-host findings, recheck and review.
+    app_instance.include_router(
+        patch_findings_router,
+        prefix="/patch/findings",
+        tags=["patch-findings"],
+    )
+    app_instance.include_router(
+        system_patch_findings_router,
+        prefix="/systems",
+        tags=["system-patch-findings"],
     )
     # PRA-165 slice 1: compliance policy framework substrate. CRUD,
     # typed check definitions, starter-pack seed, audit emission only.

@@ -84,6 +84,7 @@ export const WORKSPACES: Workspace[] = [
       { id: 'repository-status', label: 'Repository Status', path: '/package-management/repository-status', icon: <Package size={sz} /> },
       { id: 'patch-policies', label: 'Patch Policies', path: '/patch-policies/all', icon: <Shield size={sz} />, match: ['/patch-policies'], keywords: 'fleet default binding' },
       { id: 'patch-advisories', label: 'Patch Advisories', path: '/patch-advisories/all', icon: <Shield size={sz} />, match: ['/patch-advisories'], keywords: 'usn dsa rhsa cve applicable' },
+      { id: 'patch-priorities', label: 'Patch Priorities', path: '/patch-priorities', icon: <Shield size={sz} />, match: ['/patch-priorities'], keywords: 'risk rank kev exploited cve lookup potentially vulnerable next action' },
       { id: 'update-plans', label: 'Update Plans', path: '/patch-update-plans/all', icon: <ClipboardList size={sz} />, match: ['/patch-update-plans'] },
     ],
     actions: [

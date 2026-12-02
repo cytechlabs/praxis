@@ -17,6 +17,28 @@ const service = vi.hoisted(() => ({
   listHostCveMatches: vi.fn().mockResolvedValue([]),
 }));
 
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ canWrite: true, isAdmin: true }),
+}));
+
+vi.mock('@/services/patchFindingService', async () => {
+  const actual = await vi.importActual<
+    typeof import('@/services/patchFindingService')
+  >('@/services/patchFindingService');
+  return {
+    ...actual,
+    getHostFindings: vi.fn().mockResolvedValue({
+      host: null,
+      items: [],
+      counts: {
+        findings: {},
+        hosts: {},
+        host_findings: {},
+      },
+    }),
+  };
+});
+
 vi.mock('@/services/patchAdvisoryService', async () => {
   const actual = await vi.importActual<
     typeof import('@/services/patchAdvisoryService')
