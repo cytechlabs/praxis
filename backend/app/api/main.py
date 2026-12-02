@@ -94,6 +94,7 @@ from app.api.routes import (
     patch_executions_router,
     patch_findings_router,
     patch_policies_router,
+    patch_remediation_router,
     patch_rings_router,
     patch_update_plans_router,
     recordings_router,
@@ -631,6 +632,12 @@ def create_app() -> FastAPI:
         system_patch_findings_router,
         prefix="/systems",
         tags=["system-patch-findings"],
+    )
+    # Governed CVE remediation: proposals, plans, rules, why-waiting detail.
+    app_instance.include_router(
+        patch_remediation_router,
+        prefix="/patch/remediation",
+        tags=["patch-remediation"],
     )
     # PRA-165 slice 1: compliance policy framework substrate. CRUD,
     # typed check definitions, starter-pack seed, audit emission only.

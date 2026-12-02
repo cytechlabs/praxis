@@ -98,4 +98,5 @@ The frozen plan preview always reflects the approval snapshot, not live package 
 
 - **Packages** - inventory, available/security updates, and the support matrix for which package families are serviceable.
 - **Compliance Workflows** - turn failing evidence into approved remediation.
+- **Patch remediation** - turn confirmed host CVEs into governed update plans, by hand or by an operator-enabled rule: [patch remediation](patch-remediation.md).
 - Linux support matrix: [supported distributions](support-matrix.md). Hardening: [production hardening](production-hardening.md).

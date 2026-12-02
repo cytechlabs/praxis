@@ -6,6 +6,7 @@
  */
 import React, { useState } from 'react';
 import { toast } from 'sonner';
+import WhyWaiting from '@/components/patch-remediation/WhyWaiting';
 import { Badge, Button, nativeSelectClass } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import {
@@ -360,6 +361,14 @@ const FindingDetail: React.FC<Props> = ({ finding, canReview, onReviewed }) => {
           Patch approval and execution policy decide what is applied. This view never
           authorizes remediation.
         </p>
+        {finding.verdict === 'confirmed_affected' && (
+          <WhyWaiting
+            systemId={finding.system_id}
+            findingKey={finding.finding_key}
+            packageName={finding.package.name}
+            arch={finding.package.arch ?? ''}
+          />
+        )}
       </section>
 
       {finding.verdict === 'potentially_vulnerable' && (

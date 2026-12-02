@@ -69,9 +69,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..db.models import (
+    Package,
     PatchAdvisory,
     PatchUpdateExecution,
     PatchUpdateExecutionHost,
@@ -1106,10 +1108,41 @@ def _revalidate_candidates(
     for sp in selected_packages:
         version = sp.available_version_snapshot
         path = _policy_path(db, sp)
+        identity_specs: List[Tuple[str, str]] = []
+        if (sp.details or {}).get("scope_kind") == "remediation":
+            # A CVE remediation row is installed only while current evidence
+            # still shows the approved candidate meets each fixed version.
+            from . import patch_remediation_service
+
+            stale = patch_remediation_service.revalidate_row(db, system, sp)
+            identity_blockers: List[Dict[str, str]] = []
+            if not stale:
+                identity_blockers, identity_specs = (
+                    patch_remediation_service.revalidate_identities(db, system, sp)
+                )
+            live_blockers: List[Dict[str, str]] = []
+            if not stale and not identity_blockers:
+                # The inventory is a record, not the host: holds set out of band
+                # and a candidate that moved since the last scan are visible
+                # only by asking the package manager now.
+                live_blockers = _live_probe(system, sp, dispatch_callable)
+            if stale or identity_blockers or live_blockers:
+                failures.append(
+                    {
+                        "package": sp.package_name,
+                        "version": version,
+                        "blockers": stale or identity_blockers or live_blockers,
+                    }
+                )
+                continue
         governed_now, views = candidates.current_governance(
             db, system.id, sp.package_name
         )
         if path != candidates.POLICY_REPOSITORY and not governed_now:
+            if (sp.details or {}).get("scope_kind") == "remediation":
+                # An ordinary distribution package still installs only the
+                # identities that were approved and just proved.
+                specs.setdefault(sp.id, []).extend(identity_specs)
             continue
         blockers: List[Dict[str, str]] = []
         approved = (sp.details or {}).get("candidates") or []
@@ -1201,6 +1234,132 @@ def _revalidate_candidates(
     return failures, specs
 
 
+def _live_probe(
+    system: System,
+    sp: PatchUpdatePlanSelectedPackage,
+    dispatch_callable: DispatchCallable,
+) -> List[Dict[str, str]]:
+    """Ask the host, immediately before the change, whether each approved
+    identity is still unheld, still at the approved installed revision and still
+    the exact candidate the package manager would install. Any identity the host
+    cannot confirm blocks the row."""
+    blockers: List[Dict[str, str]] = []
+    approved = (sp.details or {}).get("candidates") or []
+    version = sp.available_version_snapshot
+    if not approved or not version:
+        return blockers
+    for snapshot in approved:
+        manager = snapshot.get("package_manager")
+        argvs = (
+            candidates.live_argvs(manager, sp.package_name, snapshot)
+            if manager
+            else None
+        )
+        if argvs is None:
+            blockers.append(
+                {
+                    "code": candidates.BLOCK_PROBE_FAILED,
+                    "message": "no live check exists for this package identity",
+                }
+            )
+            continue
+        outputs: List[str] = []
+        failed = False
+        for argv in argvs:
+            try:
+                result = dispatch_callable(system, argv)
+            except Exception:  # pylint: disable=broad-except
+                result = DispatchResult(exit_code=-1, error=ERROR_CODE_TRANSPORT_ERROR)
+            tolerated = (
+                argv[:3] == ["dnf", "-q", "versionlock"]
+                and result.exit_code != 0
+                and not result.error
+                and any(
+                    marker in (result.stderr or "").lower()
+                    or marker in (result.stdout or "").lower()
+                    for marker in candidates.VERSIONLOCK_ABSENT
+                )
+            )
+            if tolerated:
+                outputs.append("")
+                continue
+            # A dry run that stops at the confirmation prompt exits non-zero by
+            # design, having shown the transaction it would have made.
+            dry_run_shown = (
+                argv[:2] == ["dnf", "--assumeno"]
+                and not result.error
+                and candidates.DNF_ABORTED
+                in ((result.stdout or "") + (result.stderr or "")).lower()
+            )
+            if dry_run_shown:
+                outputs.append(result.stdout or "")
+                continue
+            if result.error or result.exit_code != 0:
+                failed = True
+                break
+            outputs.append(result.stdout or "")
+        if failed:
+            blockers.append(
+                {
+                    "code": candidates.BLOCK_PROBE_FAILED,
+                    "message": "the host could not confirm the holds and the "
+                    "candidate for this package",
+                }
+            )
+            continue
+        blockers.extend(
+            candidates.evaluate_live(
+                manager=manager,
+                name=sp.package_name,
+                version=version,
+                snapshot=snapshot,
+                outputs=outputs,
+            )
+        )
+    unique: List[Dict[str, str]] = []
+    for blocker in blockers:
+        if blocker not in unique:
+            unique.append(blocker)
+    return unique
+
+
+def _mutation_intent(
+    db: Session,
+    system_id: int,
+    cmd: List[str],
+    package_specs: List[Tuple[str, Optional[str]]],
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+) -> Dict[str, Any]:
+    """The command and the installed identities it starts from, so a later
+    pass can tell from fresh evidence whether the command took effect."""
+    names = sorted({sp.package_name for sp in selected_packages})
+    installed = (
+        db.query(Package)
+        .filter(Package.system_id == system_id, Package.name.in_(names))
+        .order_by(Package.name, Package.architecture)
+        .all()
+        if names
+        else []
+    )
+    return {
+        "recorded_at": datetime.utcnow().isoformat() + "Z",
+        "argv": list(cmd),
+        "specs": [[name, version] for name, version in package_specs],
+        "installed_before": [
+            {
+                "name": p.name,
+                "arch": p.architecture,
+                "epoch": p.epoch,
+                "version": p.installed_version,
+                "observed_at": (
+                    p.last_audited.isoformat() + "Z" if p.last_audited else None
+                ),
+            }
+            for p in installed
+        ],
+    }
+
+
 def _probe_candidate(
     system: System,
     sp: PatchUpdatePlanSelectedPackage,
@@ -1250,6 +1409,20 @@ def _probe_candidate(
 # re-dispatching them.
 OUTCOME_SKIPPED_CLAIM = "skipped_claim"
 
+# ``_process_host`` outcomes that mean the host was not touched and stays
+# ``pending``: the execution is already running as many hosts as it may in this
+# wave, or the last check before the change did not pass.
+OUTCOME_AT_CAPACITY = "at_capacity"
+OUTCOME_DEFERRED = "deferred"
+# The execution was paused, cancelled or finished by another session after the
+# caller last looked: nothing was claimed and nothing is sent.
+OUTCOME_NOT_RUNNING = "not_running"
+PAUSE_REASON_AT_CAPACITY = "max_parallel_reached"
+PAUSE_REASON_RECHECK_FAILED = "recheck_failed"
+DEFERRED_PAUSE_REASONS = frozenset(
+    {PAUSE_REASON_AT_CAPACITY, PAUSE_REASON_RECHECK_FAILED}
+)
+
 
 def _process_host(
     db: Session,
@@ -1260,6 +1433,8 @@ def _process_host(
     actor_username: Optional[str],
     actor_ip: Optional[str],
     dispatch_callable: DispatchCallable,
+    clock: Optional[Callable[[], datetime]] = None,
+    automatic: bool = False,
 ) -> Dict[str, Any]:
     """Dispatch a single host. Updates host state + per-package
     rows + emits audit events. Returns a summary dict for the
@@ -1277,6 +1452,66 @@ def _process_host(
     # we return a ``skipped_claim`` sentinel so the caller neither issues
     # the command nor double-counts the host. Mirrors the reboot
     # dispatcher's atomic-claim pattern.
+    # Capacity is judged under a lock on the execution row, so independent
+    # dispatchers (another worker, an operator, a scheduler pass) cannot each
+    # see room that the others have already used. Hosts already ``running`` in
+    # this wave count, including any a crash left behind, and a host of a later
+    # wave waits for running hosts of the earlier ones.
+    # What earlier hosts of this batch recorded is committed before this host's
+    # transaction begins, so that giving this host up (a rollback that drops its
+    # uncommitted claim) can never take another host's result with it.
+    db.commit()
+    locked = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution.id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    # The caller read the execution as running some time ago; a pause (an
+    # operator's or a threshold auto-pause by another dispatcher), a cancel or a
+    # finish may have committed since. The state is judged here, on the row this
+    # transaction now holds locked and has just reloaded, immediately before the
+    # host is claimed, so a host is never claimed, probed or sent a command by a
+    # run that is no longer running.
+    if locked is not None and locked.state != EXECUTION_STATE_RUNNING:
+        state = locked.state
+        db.commit()
+        return {
+            "execution_host_id": execution_host.id,
+            "system_id": execution_host.system_id_snapshot,
+            "outcome": OUTCOME_NOT_RUNNING,
+            "execution_state": state,
+        }
+    running_rows = (
+        db.query(
+            PatchUpdateExecutionHost.wave_index,
+            func.count(PatchUpdateExecutionHost.id),
+        )
+        .filter(
+            PatchUpdateExecutionHost.execution_id == execution.id,
+            PatchUpdateExecutionHost.state == EXECUTION_HOST_STATE_RUNNING,
+        )
+        .group_by(PatchUpdateExecutionHost.wave_index)
+        .all()
+    )
+    running_here = sum(
+        n for wave, n in running_rows if wave == execution_host.wave_index
+    )
+    running_earlier = sum(
+        n for wave, n in running_rows if wave < execution_host.wave_index
+    )
+    if (
+        locked is None
+        or running_here >= locked.max_parallel_per_wave
+        or running_earlier > 0
+    ):
+        db.commit()
+        return {
+            "execution_host_id": execution_host.id,
+            "system_id": execution_host.system_id_snapshot,
+            "outcome": OUTCOME_AT_CAPACITY,
+        }
     now_started = datetime.utcnow()
     claimed = (
         db.query(PatchUpdateExecutionHost)
@@ -1475,6 +1710,45 @@ def _process_host(
             "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
         }
 
+    remediation_rows = [
+        sp
+        for sp in selected_packages
+        if (sp.details or {}).get("scope_kind") == "remediation"
+    ]
+    if remediation_rows:
+        # The last look before the host changes, after every probe of the host
+        # and sampled from the clock now, so a window that closed while earlier
+        # hosts ran is seen by this one. It runs inside the transaction that
+        # holds the claim; a failure rolls that transaction back, so a claim for
+        # work that does not go ahead is never committed, and a crash at any
+        # point leaves the host pending. ``automatic`` is the caller's
+        # provenance: unattended work that has lost its rule is never retried as
+        # if an operator had asked for it.
+        from . import patch_remediation_reconcile_service as remediation_gate
+
+        blocked = remediation_gate.host_recheck(
+            db,
+            execution=execution,
+            execution_host=execution_host,
+            selected=remediation_rows,
+            actor_user_id=actor_user_id,
+            now=(clock or datetime.utcnow)(),
+            automatic=automatic,
+        )
+        if blocked is not None:
+            host_id = execution_host.id
+            plan_host = execution_host.plan_host_id
+            system_snapshot = execution_host.system_id_snapshot
+            names = [sp.package_name for sp in remediation_rows]
+            db.rollback()
+            remediation_gate.record_host_deferral(db, plan_host, names, blocked)
+            return {
+                "execution_host_id": host_id,
+                "system_id": system_snapshot,
+                "outcome": OUTCOME_DEFERRED,
+                "reason": blocked.get("code"),
+            }
+
     package_specs: List[Tuple[str, Optional[str]]] = []
     for sp in selected_packages:
         package_specs.extend(
@@ -1483,6 +1757,15 @@ def _process_host(
             )
         )
     cmd = build_command_for_family(package_family, package_specs)
+
+    # Record what is about to be submitted, and commit it with the claim, before
+    # the remote call. A crash after the host accepted the command then leaves a
+    # running host with an intent instead of a rolled-back claim that would be
+    # dispatched a second time.
+    execution_host.mutation_intent = _mutation_intent(
+        db, system.id, cmd, package_specs, selected_packages
+    )
+    db.commit()
 
     # Hand off to the adapter. Catch broad exceptions defensively so
     # one host's transport blowup cannot crash the rest of the batch.
@@ -1606,6 +1889,8 @@ def dispatch_next_batch(
     actor_username: Optional[str] = None,
     actor_ip: Optional[str] = None,
     dispatch_callable: Optional[DispatchCallable] = None,
+    clock: Optional[Callable[[], datetime]] = None,
+    automatic: bool = False,
 ) -> DispatchBatchSummary:
     """Dispatch the next eligible batch of pending hosts for an
     execution.
@@ -1753,7 +2038,26 @@ def dispatch_next_batch(
             actor_username=actor_username,
             actor_ip=actor_ip,
             dispatch_callable=dispatch_callable,
+            clock=clock,
+            automatic=automatic,
         )
+        if host_summary["outcome"] == OUTCOME_NOT_RUNNING:
+            summary.dispatched_count -= 1
+            summary.pause_reason = (
+                f"execution transitioned to {host_summary['execution_state']!r} "
+                "mid-batch"
+            )
+            break
+        if host_summary["outcome"] in (OUTCOME_AT_CAPACITY, OUTCOME_DEFERRED):
+            # The host was not touched and stays pending. Nothing further is
+            # tried in this batch: the reason is the same for the rest.
+            summary.dispatched_count -= 1
+            summary.pause_reason = (
+                PAUSE_REASON_AT_CAPACITY
+                if host_summary["outcome"] == OUTCOME_AT_CAPACITY
+                else PAUSE_REASON_RECHECK_FAILED
+            )
+            break
         if host_summary["outcome"] == OUTCOME_SKIPPED_CLAIM:
             # PRA-180 PATCH-01: a concurrent dispatcher claimed this host
             # between the batch SELECT and our claim. It was not dispatched
@@ -1842,3 +2146,48 @@ def list_host_packages(
         )
         .all()
     )
+
+
+def selected_packages_for_host(
+    db: Session, plan_host_id: int
+) -> List[PatchUpdatePlanSelectedPackage]:
+    """The packages the plan selected for one host, as the dispatch sees them."""
+    return _selected_packages_for_host(db, plan_host_id)
+
+
+def settle_interrupted_host(
+    db: Session,
+    execution_host: PatchUpdateExecutionHost,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    *,
+    succeeded: bool,
+    now: datetime,
+) -> None:
+    """Record the outcome of a host whose dispatch was interrupted, from package
+    evidence collected afterwards. The caller decides ``succeeded``; nothing is
+    dispatched again."""
+    package_family = _resolve_package_family(db, execution_host.plan_host_id)
+    execution_host.completed_at = now
+    if succeeded:
+        execution_host.state = "succeeded"
+        outcome, code = PACKAGE_OUTCOME_SUCCEEDED, None
+    else:
+        execution_host.state = "failed"
+        outcome, code = PACKAGE_OUTCOME_FAILED, "interrupted"
+        execution_host.error_details = {
+            "code": "interrupted",
+            "message": "dispatch was interrupted and fresh package evidence "
+            "does not show the update installed",
+        }
+    _record_per_package_outcomes(
+        db,
+        execution_host=execution_host,
+        selected_packages=selected_packages,
+        package_family=package_family,
+        outcome=outcome,
+        error_code=code,
+        preflight_versions=_preflight_versions_for_host(
+            db, execution_host.plan_host_id
+        ),
+    )
+    db.commit()

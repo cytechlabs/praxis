@@ -61,6 +61,7 @@ from ..db.models import (
     System,
     SystemMetadata,
 )
+from . import patch_activation
 from . import patch_advisory_service as advisories_svc
 from . import patch_priority_scoring as scoring
 from .advisory_feeds import kev
@@ -136,6 +137,8 @@ REMEDIATION_HELD = "held"
 REMEDIATION_SKIPPED = "skipped"
 REMEDIATION_FAILED = "failed"
 REMEDIATION_VERIFICATION_PENDING = "verification_pending"
+# The fixed package is installed while the vulnerable kernel is still running.
+REMEDIATION_REBOOT_PENDING = "reboot_pending"
 REMEDIATION_STILL_AFFECTED = "still_affected"
 REMEDIATION_VERIFIED_FIXED = "verified_fixed"
 # A finished run whose result Praxis cannot establish stays unknown.
@@ -830,6 +833,7 @@ def _load_remediation(
     db: Session,
     accs: Dict[Tuple[int, str, str, str], _Acc],
     scope: Optional[Set[int]],
+    exact_rows: Optional[Set[int]] = None,
 ) -> Dict[Tuple[int, str], List[Dict[str, Any]]]:
     """Candidate plan and execution records for each (host, package), newest
     first. Only records the viewer may see are returned: a plan or execution that
@@ -862,6 +866,8 @@ def _load_remediation(
             .all()
         )
         for selected, plan_host, plan in rows:
+            if exact_rows is not None and selected.id not in exact_rows:
+                continue
             raw[(plan_host.system_id, selected.package_name)].append(
                 (selected, plan_host, plan)
             )
@@ -977,9 +983,25 @@ def _correlate(
     prepared for; a different package, advisory, architecture, fix or build never
     stands in for this finding."""
     selected = rec["selected"]
-    if selected.advisory_id_snapshot not in advisory_ids:
-        return "it was selected for a different advisory"
     details = selected.details or {}
+    grouped = (details.get("remediation") or {}).get("cves")
+    if grouped is not None:
+        # A grouped package change names every CVE it expects to fix, each with
+        # its own advisories and fixed version.
+        match = [
+            c
+            for c in grouped
+            if c.get("expected") == "fixed"
+            and advisory_ids & set(c.get("advisory_ids") or [])
+        ]
+        if not match:
+            return "it was selected for a different advisory"
+        if fixed_version is not None and all(
+            c.get("fixed_version") != fixed_version for c in match
+        ):
+            return "it was approved for a different fix version"
+    elif selected.advisory_id_snapshot not in advisory_ids:
+        return "it was selected for a different advisory"
     archs = details.get("architectures") or []
     if archs and arch not in archs:
         return "it was selected for other architectures"
@@ -1123,6 +1145,97 @@ def _remediation(
     if verdict == VERDICT_CONFIRMED:
         return done(REMEDIATION_STILL_AFFECTED, None)
     return done(REMEDIATION_UNKNOWN, "the post-run evidence does not decide it")
+
+
+# -- kernel activation -----------------------------------------------------------
+
+
+def _running_kernel(
+    db: Session,
+    *,
+    host: _Host,
+    package: Optional[Package],
+    scheme: Optional[str],
+    fixed_version: Optional[str],
+    record: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Whether the kernel the host runs is the fixed one, from collected evidence.
+
+    The evidence must postdate the update run, and the reboot that followed it
+    when one was needed, so facts gathered before either cannot vouch for what is
+    running now."""
+    host_run = record["execution_host"] if record else None
+    reboot = record["reboot"] if record else None
+    not_before = host_run.completed_at if host_run is not None else None
+    rebooted = False
+    if reboot is not None and reboot.state in _OPEN_REBOOT_STATES:
+        return {
+            "state": patch_activation.REBOOT_PENDING,
+            "running": host.facts.kernel_version if host.facts else None,
+            "observed_at": None,
+            "reason": "a reboot of this host is queued and has not completed",
+        }
+    if reboot is not None and reboot.state == "healthy":
+        done = reboot.verified_at or reboot.completed_at
+        if done is not None and (not_before is None or done > not_before):
+            not_before = done
+            rebooted = True
+    names = {
+        (
+            f"linux-image-{host.facts.kernel_version}"
+            if host.facts and host.facts.kernel_version
+            else ""
+        ),
+        (
+            f"linux-image-unsigned-{host.facts.kernel_version}"
+            if host.facts and host.facts.kernel_version
+            else ""
+        ),
+    } - {""}
+    installed = (
+        list(
+            db.query(Package).filter(
+                Package.system_id == host.system.id, Package.name.in_(names)
+            )
+        )
+        if names
+        else []
+    )
+    return patch_activation.evaluate(
+        package_name=package.name if package is not None else "",
+        fixed_version=fixed_version,
+        scheme=scheme,
+        kernel_version=host.facts.kernel_version if host.facts else None,
+        kernel_observed_at=host.facts.collected_at if host.facts else None,
+        reboot_required=host.facts.reboot_required if host.facts else None,
+        installed_packages=installed,
+        compare=advisories_svc._compare_native,
+        not_before=not_before,
+        rebooted_since_install=rebooted,
+    )
+
+
+def _apply_kernel(remed: Dict[str, Any], kernel: Dict[str, Any]) -> Dict[str, Any]:
+    """A kernel fix counts as verified only once the running kernel is the fixed
+    one. Until then the package is installed but the host is still exposed, or
+    the result is pending verification because running-version evidence is
+    missing."""
+    if remed["status"] != REMEDIATION_VERIFIED_FIXED:
+        return remed
+    if kernel["state"] == patch_activation.ACTIVE:
+        return remed
+    if kernel["state"] == patch_activation.REBOOT_PENDING:
+        return {
+            **remed,
+            "status": REMEDIATION_REBOOT_PENDING,
+            "reason": "Fixed package installed - reboot pending",
+        }
+    return {
+        **remed,
+        "status": REMEDIATION_VERIFICATION_PENDING,
+        "reason": "the running kernel could not be shown to be the fixed one: "
+        + str(kernel.get("reason") or "no evidence"),
+    }
 
 
 # -- building -------------------------------------------------------------------
@@ -1509,6 +1622,7 @@ def build_snapshot(
     now: Optional[datetime] = None,
     viewer_scope: Any = _SAME,
     observing: bool = False,
+    exact_rows: Optional[Set[int]] = None,
 ) -> Snapshot:
     """Every finding of the hosts in ``system_ids`` (``None`` is tenant-wide).
 
@@ -1523,7 +1637,9 @@ def build_snapshot(
     longer describes the evidence is reported unknown with its reasons and the
     verdict it last had, never asserted as fixed or affected. ``observing`` is
     for the timeline writer, which runs right after a recompute and so ignores
-    queued recomputes."""
+    queued recomputes. ``exact_rows`` limits remediation correlation to those
+    selected-package rows (and so to their exact runs), for internal callers that
+    must judge one specific run rather than whichever plan matches best."""
     now = now or datetime.utcnow()
     scope = system_ids if viewer_scope is _SAME else viewer_scope
     hosts = _load_hosts(db, system_ids, now)
@@ -1545,7 +1661,7 @@ def build_snapshot(
         # Observation runs right after a recompute has refreshed the evidence,
         # while that recompute's queue entry may not be cleared yet.
         ctx["queued"] = {}
-    remediation = _load_remediation(db, accs, scope)
+    remediation = _load_remediation(db, accs, scope, exact_rows)
     backports = _fixed_target_backport(
         db, (row for acc in accs.values() for row, _ in acc.vendor)
     )
@@ -1753,17 +1869,57 @@ def build_snapshot(
             # The inventory predates a run that is under way or just finished, so
             # what was collected says nothing yet about what is installed now.
             installed_fixed = None
+        kernel = None
+        if installed_fixed is True and patch_activation.is_kernel_package(acc.package):
+            kernel = _running_kernel(
+                db,
+                host=host,
+                package=package,
+                scheme=scheme,
+                fixed_version=row.required_version if row is not None else None,
+                record=rem_record,
+            )
+        if kernel is not None:
+            remed = _apply_kernel(remed, kernel)
         activation = {
             "installed": installed_fixed,
             "active": (
                 None
                 if installed_fixed is not True
                 else (
-                    False if restart is True else (True if restart is False else None)
+                    (
+                        True
+                        if kernel["state"] == patch_activation.ACTIVE
+                        else (
+                            False
+                            if kernel["state"] == patch_activation.REBOOT_PENDING
+                            else None
+                        )
+                    )
+                    if kernel is not None
+                    else (
+                        False
+                        if restart is True
+                        else (True if restart is False else None)
+                    )
                 )
             ),
+            "kernel": kernel,
             "restart_outstanding": restart,
             "note": (
+                "Fixed package installed - reboot pending. The vulnerable kernel "
+                "is still running."
+                if kernel is not None
+                and kernel["state"] == patch_activation.REBOOT_PENDING
+                else (
+                    "The running kernel could not be shown to be the fixed one: "
+                    + str(kernel.get("reason") or "no evidence")
+                    if kernel is not None
+                    and kernel["state"] == patch_activation.UNKNOWN
+                    else None
+                )
+            )
+            or (
                 "The fixed package is installed but is not active until the host "
                 "restarts or reboots."
                 if installed_fixed is True and restart is True

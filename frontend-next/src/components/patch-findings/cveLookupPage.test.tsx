@@ -23,6 +23,9 @@ vi.mock('@/components/MainLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ canWrite: false }) }));
+vi.mock('@/components/patch-remediation/RemediationPanel', () => ({
+  default: ({ cveId }: { cveId: string }) => <div data-testid="remediation-panel">{cveId}</div>,
+}));
 vi.mock('@/services/patchFindingService', async () => {
   const actual = await vi.importActual<typeof import('@/services/patchFindingService')>(
     '@/services/patchFindingService',
@@ -105,6 +108,17 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('CVE lookup page', () => {
+  it('offers remediation for a CVE the catalog knows, and not for one it does not', async () => {
+    lookup.mockResolvedValue(result());
+    render(<CveLookupPage />);
+    expect((await screen.findByTestId('remediation-panel')).textContent).toBe('CVE-2023-4911');
+    cleanup();
+    lookup.mockResolvedValue(result({ status: 'not_in_catalog', items: [], total: 0 }));
+    render(<CveLookupPage />);
+    await screen.findByTestId('cve-range').catch(() => null);
+    expect(screen.queryByTestId('remediation-panel')).toBeNull();
+  });
+
   it('pages through the findings with previous and next controls', async () => {
     lookup.mockResolvedValue(result());
     render(<CveLookupPage />);

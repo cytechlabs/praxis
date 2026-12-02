@@ -1282,6 +1282,14 @@ def _finish_run(
     run.details = details or None
     db.commit()
     evaluate_freshness(db, source, now=now)
+    if ok and kind == "cisa_kev" and (result.imported or result.refreshed):
+        # A changed exploitation catalog changes which findings a rule selects,
+        # without any host recompute to carry the news.
+        from .. import patch_remediation_rules_service
+
+        patch_remediation_rules_service.evaluate_after_change(
+            db, None, trigger="exploitation_catalog"
+        )
 
     safe_emit(
         action=(

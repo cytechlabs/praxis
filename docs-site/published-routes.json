@@ -41,6 +41,7 @@
     "oidc-setup",
     "packages",
     "patch-prioritization",
+    "patch-remediation",
     "patch-workflows",
     "production-hardening",
     "remediation-workflow",

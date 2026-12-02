@@ -2561,6 +2561,156 @@ class PatchFindingReviewEvent(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+REMEDIATION_ACTIVE_STATUSES = (
+    "staged",
+    "awaiting_approval",
+    "approved",
+    "in_progress",
+    "verifying",
+    "held",
+)
+REMEDIATION_STATUSES = REMEDIATION_ACTIVE_STATUSES + (
+    "verified_fixed",
+    "still_affected",
+    "failed",
+    "canceled",
+    "superseded",
+)
+
+
+class PatchRemediationRule(Base):  # pylint: disable=too-few-public-methods
+    """An operator-enabled rule that remediates matching findings.
+
+    A rule selects findings (criteria) on hosts (fleet scope selector) and
+    either stages a plan for review (``mode='stage'``) or dispatches it
+    automatically when the effective policy and approval allow
+    (``mode='dispatch'``). A rule carries no policy of its own: every host
+    keeps the effective patch policy that governs approval, rings, windows,
+    failure limits and reboots. Rules are created disabled; enabling one
+    requires a current preview of its matches.
+    """
+
+    __tablename__ = "patch_remediation_rules"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    name = Column(String(128), nullable=False)
+    description = Column(Text, nullable=True)
+    enabled = Column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
+    mode = Column(String(16), nullable=False, default="stage", server_default="stage")
+    scope_kind = Column(String(16), nullable=False, default="all")
+    scope_id = Column(Integer, nullable=True)
+    criteria = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    created_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    updated_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    enabled_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    enabled_at = Column(DateTime, nullable=True)
+    disabled_at = Column(DateTime, nullable=True)
+    last_evaluated_at = Column(DateTime, nullable=True)
+    last_evaluation = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uq_patch_remediation_rules_name"),
+        CheckConstraint(
+            "mode IN ('stage', 'dispatch')", name="patch_remediation_rules_mode_vocab"
+        ),
+        CheckConstraint(
+            "scope_kind IN ('all', 'system', 'group', 'smart_group')",
+            name="patch_remediation_rules_scope_kind_vocab",
+        ),
+    )
+
+
+class PatchRemediationItem(Base):  # pylint: disable=too-few-public-methods
+    """One reviewable package change on one host, and where it stands.
+
+    The unit of deduplication: at most one active item exists for a host and
+    package, whoever asked for it (an operator, or any number of overlapping
+    rules), however many times evaluation repeats, and across restarts. It
+    names the CVEs the update is expected to fix, the actor or rules behind it,
+    the plan and execution that carry it and the verification result, so the
+    audit trail can link them. Verdicts are never stored here; they stay with
+    the evaluated evidence.
+    """
+
+    __tablename__ = "patch_remediation_items"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    status = Column(String(24), nullable=False)
+    origin = Column(String(16), nullable=False)
+    rule_ids = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    actor_user_id = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    actor_username = Column(String(150), nullable=True)
+    plan_id = Column(
+        Integer, ForeignKey("patch_update_plans.id", ondelete="SET NULL"), nullable=True
+    )
+    plan_host_id = Column(
+        Integer,
+        ForeignKey("patch_update_plan_hosts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    execution_id = Column(
+        Integer,
+        ForeignKey("patch_update_executions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    installed_version = Column(String(255), nullable=True)
+    candidate_version = Column(String(255), nullable=True)
+    cves = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    rationale = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    waiting = Column(JSONB, nullable=True)
+    verification = Column(JSONB, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_evaluated_at = Column(DateTime, nullable=True)
+    reconcile_checked_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('staged', 'awaiting_approval', 'approved', 'in_progress', "
+            "'verifying', 'held', 'verified_fixed', 'still_affected', 'failed', "
+            "'canceled', 'superseded')",
+            name="patch_remediation_items_status_vocab",
+        ),
+        CheckConstraint(
+            "origin IN ('manual', 'rule')", name="patch_remediation_items_origin_vocab"
+        ),
+        Index(
+            "uq_patch_remediation_items_active",
+            "system_id",
+            "package_name",
+            unique=True,
+            postgresql_where=sa_text(
+                "status IN ('staged', 'awaiting_approval', 'approved', "
+                "'in_progress', 'verifying', 'held')"
+            ),
+        ),
+        Index("ix_patch_remediation_items_plan", "plan_id"),
+        Index("ix_patch_remediation_items_status", "status"),
+    )
+
+
 class PatchUpdatePlan(Base):  # pylint: disable=too-few-public-methods
     """Dry-run patch update plan (PRA-164 slice 1).
 
@@ -3148,6 +3298,10 @@ class PatchUpdateExecutionHost(Base):  # pylint: disable=too-few-public-methods
     error_details = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # What the dispatcher is about to submit, committed with the claim and
+    # before the remote call. Present on a host that never finished means a
+    # mutation may have happened.
+    mutation_intent = Column(JSONB, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
