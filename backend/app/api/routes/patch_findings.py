@@ -7,6 +7,10 @@
   assessed are listed after the scored ones and carry no score.
 * ``GET "/outcomes"`` - findings grouped by next action, and the CVEs whose hosts
   do not share one outcome.
+* ``GET "/changes"`` - recent CVE status changes grouped by CVE: exposure
+  confirmed, vendor fix published, qualifying update available and post-update
+  verification, with in-scope host counts, the time of each original transition
+  and the latest state of the hosts involved.
 * ``GET "/coverage"`` - assessed and unassessed hosts, stale or missing
   inventory, supported distributions and the last feed refresh.
 * ``GET "/cve/{cve_id}"`` - one CVE across every distribution in the caller's
@@ -29,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
 from app.db.session import get_db
+from app.services import patch_cve_changes_service as cve_changes
 from app.services import patch_findings_service as findings
 from app.services import patch_priority_scoring as scoring
 from app.services.access_authorization_service import scoped_system_ids
@@ -153,6 +158,27 @@ def get_outcomes(
     return findings.outcome_groups(db, scoped_system_ids(db, current_user))
 
 
+@router.get("/changes", response_model=Dict[str, Any])
+def get_changes(
+    response: Response,
+    cve_id: Optional[str] = None,
+    limit: int = cve_changes.DEFAULT_CVES,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+) -> Any:
+    if not 1 <= limit <= cve_changes.MAX_CVES:
+        raise _unprocessable(f"limit must be 1..{cve_changes.MAX_CVES}")
+    cve = None
+    if cve_id is not None:
+        cve = normalize_cve_id(cve_id)
+        if cve is None:
+            raise _unprocessable("cve_id is not a CVE identifier")
+    _private(response)
+    return cve_changes.changes(
+        db, scoped_system_ids(db, current_user), limit=limit, cve_id=cve
+    )
+
+
 @router.get("/coverage", response_model=Dict[str, Any])
 def get_coverage(
     response: Response,
@@ -170,6 +196,8 @@ def lookup_cve(
     verdict: Optional[str] = None,
     outcome: Optional[str] = None,
     host_group: Optional[str] = None,
+    remediation: Optional[str] = None,
+    fix: Optional[str] = None,
     offset: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
@@ -179,8 +207,13 @@ def lookup_cve(
     _choice("verdict", verdict, findings.VALID_VERDICTS)
     _choice("outcome", outcome, findings.VALID_NEXT_ACTIONS)
     _choice("host_group", host_group, findings.LOOKUP_HOST_GROUPS)
+    _choice("remediation", remediation, _REMEDIATION)
+    _choice("fix", fix, findings.VALID_FIX_FILTERS)
     if host_group in ("unassessed", "not_current", "assessed_no_finding") and (
-        verdict is not None or outcome is not None
+        verdict is not None
+        or outcome is not None
+        or remediation is not None
+        or fix is not None
     ):
         raise _unprocessable(
             "verdict and outcome describe findings; a host group without "
@@ -196,6 +229,8 @@ def lookup_cve(
         verdict=verdict,
         outcome=outcome,
         host_group=host_group,
+        remediation=remediation,
+        fix=fix,
         offset=offset,
         limit=limit,
     )

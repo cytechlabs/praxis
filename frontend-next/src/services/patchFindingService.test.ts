@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   formatElapsed,
+  getCveChanges,
   getHostFindings,
   listFindings,
   lookupCve,
@@ -79,6 +80,26 @@ describe('findings client', () => {
     expect(fetchMock.mock.calls[2][0]).toBe(
       '/api/backend/patch/findings/cve/CVE-2023-4911?outcome=update_available',
     );
+    await lookupCve('CVE-2023-4911', { remediation: 'verification_pending' });
+    expect(fetchMock.mock.calls[3][0]).toBe(
+      '/api/backend/patch/findings/cve/CVE-2023-4911?remediation=verification_pending',
+    );
+    await lookupCve('CVE-2023-4911', { fix: 'published' });
+    expect(fetchMock.mock.calls[4][0]).toBe(
+      '/api/backend/patch/findings/cve/CVE-2023-4911?fix=published',
+    );
+  });
+
+  it('reads CVE status changes from the scoped route and surfaces a failure', async () => {
+    fetchMock.mockImplementation(async () =>
+      json(200, { items: [], total: 0, window_days: 30 }),
+    );
+    await getCveChanges({ limit: 8 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/backend/patch/findings/changes?limit=8');
+    await getCveChanges();
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/backend/patch/findings/changes');
+    fetchMock.mockImplementation(async () => json(500, { detail: 'broken' }));
+    await expect(getCveChanges()).rejects.toThrow(/broken/);
   });
 
   it('reads the host view from the host route', async () => {

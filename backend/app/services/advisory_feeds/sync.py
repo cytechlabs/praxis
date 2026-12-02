@@ -56,7 +56,7 @@ from ..patch_advisory_service import (
     withdraw_feed_advisories,
 )
 from ..scheduler_lock import claim_scheduler_job
-from . import cve_list, debian_tracker, kev, redhat_csaf, ubuntu_oval
+from . import cve_list, debian_tracker, freshness_notices, kev, redhat_csaf, ubuntu_oval
 from .common import (
     FeedError,
     FeedParseError,
@@ -572,9 +572,20 @@ def evaluate_freshness(
     """Derive the freshness state and, when it changed, persist the transition
     exactly once (compare-and-set) and audit stale/recovered edges."""
     now = now or datetime.utcnow()
+    # Serialize with every other writer of this source (a refresh success, a
+    # configuration change, another evaluation) and judge the row as it is now,
+    # not as this worker loaded it, so a stale reading cannot be recorded over a
+    # fresh one.
+    source = freshness_notices.lock_source(db, source)
     derived = derive_freshness(source, now)
     previous = source.freshness_state
     if derived == previous:
+        # No transition to record, but the outage record may still be behind: a
+        # source already stale when announcements were introduced, or one held
+        # idle while offline, is brought up to date here.
+        db.commit()
+        if emit:
+            freshness_notices.reconcile(db, source, now=now)
         return derived
     values: Dict[str, Any] = {"freshness_state": derived, "freshness_changed_at": now}
     if derived == "stale":
@@ -598,6 +609,8 @@ def evaluate_freshness(
         _emit_transition(AUDIT_FEED_STALE, source, now)
     elif emit and previous == "stale" and derived == "fresh":
         _emit_transition(AUDIT_FEED_RECOVERED, source, now)
+    if emit:
+        freshness_notices.reconcile(db, source, now=now)
     return derived
 
 

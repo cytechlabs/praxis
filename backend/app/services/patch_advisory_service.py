@@ -1474,6 +1474,14 @@ def _release_affirmative(
     return False
 
 
+def host_release_matches(
+    distro_id: str, host_release: str, target_release: str
+) -> bool:
+    """Whether a host on ``host_release`` is affirmatively matched by a catalog
+    target for ``target_release``: the rule assessment itself applies."""
+    return _release_affirmative(distro_id, host_release, target_release)
+
+
 def _release_rank(distro_id: str, host_release: str, target_release: str) -> int:
     """Exact (or aliased) release first, then a major-only operator target."""
     if target_release == host_release or _release_matches_alias(

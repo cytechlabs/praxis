@@ -17,6 +17,7 @@ import { apiFetch } from '@/utils/api';
 import { useAuth } from '@/context/AuthContext';
 import { eventVariant, eventTextClass } from '@/utils/eventPresentation';
 import AdvisoryAssessmentSummary from '@/components/patch-advisories/AdvisoryAssessmentSummary';
+import CveChangesPanel from '@/components/patch-findings/CveChangesPanel';
 
 interface FeedItem {
   id: string;
@@ -57,6 +58,8 @@ const itemHref = (item: FeedItem): string => {
   if (item.source === 'fleet_op') return '/monitoring-reporting/fleet-operations-history';
   if (item.source === 'job') return '/job-scheduling/job-history';
   if (item.source === 'package' && item.system_id) return `/system-management/system/${item.system_id}`;
+  if (item.source === 'notification' && item.event_type.startsWith('cve.')) return '/patch-priorities';
+  if (item.source === 'notification' && item.event_type.startsWith('feed.')) return '/patch-advisories/feeds';
   if (item.source === 'notification') return '/monitoring-reporting/alerts';
   return '/monitoring-reporting/activity-feed';
 };
@@ -185,6 +188,10 @@ const ActivitySidebar: React.FC = () => {
               </button>
             </div>
 
+            {/* Everything between the header and the footer link scrolls as one
+                column, so a long list of CVE changes never pushes the activity
+                feed out of reach. */}
+            <div className="flex-1 min-h-0 overflow-y-auto" data-testid="activity-scroll">
             {/* Fleet advisory coverage and the last completed assessment, limited
                 server-side to the hosts this user may see. */}
             <div className="px-3 pt-3" data-testid="activity-advisory-assessment">
@@ -197,7 +204,14 @@ const ActivitySidebar: React.FC = () => {
               <AdvisoryAssessmentSummary compact />
             </div>
 
-            <div className="flex-1 overflow-y-auto px-1.5 py-2">
+            {/* Recent CVE status changes grouped by CVE, limited server-side to
+                the hosts this user may see. It loads when the menu opens, so it
+                always shows the latest state. */}
+            <div className="px-3 pt-3">
+              <CveChangesPanel />
+            </div>
+
+            <div className="px-1.5 py-2">
               {items.length === 0 && !loading ? (
                 <div className="text-center text-xs text-content-subtle py-8 px-4">
                   No recent activity. Events will appear here as they happen.
@@ -245,6 +259,7 @@ const ActivitySidebar: React.FC = () => {
                   })}
                 </div>
               )}
+            </div>
             </div>
 
             <Link

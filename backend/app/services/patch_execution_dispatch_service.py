@@ -678,6 +678,43 @@ def _emit_unrecorded_wave_completions(
     return newly_completed
 
 
+def _record_cve_status(db: Session, execution_id: int) -> None:
+    """Record, per host, that the finished run now awaits verification, before
+    any post-update inventory arrives. Best effort: it never undoes the terminal
+    state it follows."""
+    from . import patch_cve_changes_service
+
+    try:
+        patch_cve_changes_service.record_execution(db, execution_id)
+    except Exception:  # pylint: disable=broad-except
+        db.rollback()
+        logger.exception("could not record CVE status for execution %s", execution_id)
+
+
+def _record_cve_status_for_host(
+    db: Session, execution_host: PatchUpdateExecutionHost
+) -> None:
+    """Record that a host whose update just succeeded now awaits verification.
+    Done as the host completes, ahead of any later wave, scan or inventory that
+    could supersede it. Best effort and isolated: a failure rolls back only this
+    recording."""
+    from . import patch_cve_changes_service
+
+    if execution_host.state != "succeeded" or not execution_host.system_id_snapshot:
+        return
+    host_id = execution_host.id
+    try:
+        # Isolated in a savepoint: a failure here discards only this recording,
+        # never the host's own just-recorded result in the same transaction.
+        with db.begin_nested():
+            patch_cve_changes_service.record_execution_host(
+                db, execution_host.system_id_snapshot, execution_host.plan_host_id
+            )
+        db.commit()
+    except Exception:  # pylint: disable=broad-except
+        logger.exception("could not record CVE status for execution host %s", host_id)
+
+
 def _maybe_finalize_execution(
     db: Session,
     *,
@@ -748,6 +785,7 @@ def _maybe_finalize_execution(
     # (the reboot service imports from this dispatch module's sibling
     # execution module).
     db.commit()
+    _record_cve_status(db, execution.id)
     from . import patch_reboot_service
 
     patch_reboot_service.auto_reconcile_on_terminal(
@@ -2067,6 +2105,7 @@ def dispatch_next_batch(
         summary.host_outcomes.append(host_summary)
         if host_summary["outcome"] == "succeeded":
             summary.succeeded_count += 1
+            _record_cve_status_for_host(db, host_row)
         else:
             summary.failed_count += 1
 
@@ -2191,3 +2230,4 @@ def settle_interrupted_host(
         ),
     )
     db.commit()
+    _record_cve_status_for_host(db, execution_host)

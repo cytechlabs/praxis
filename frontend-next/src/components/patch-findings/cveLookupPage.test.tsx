@@ -4,11 +4,18 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { CveLookup, CveLookupHost } from '@/services/patchFindingService';
 import { finding } from './fixtures';
 
-const route = vi.hoisted(() => ({ cveId: 'CVE-2023-4911' }));
+const route = vi.hoisted(() => ({
+  cveId: 'CVE-2023-4911',
+  view: undefined as string | undefined,
+}));
 const lookup = vi.hoisted(() => vi.fn());
 
 vi.mock('next/router', () => ({
-  useRouter: () => ({ query: { cveId: route.cveId }, isReady: true, push: vi.fn() }),
+  useRouter: () => ({
+    query: { cveId: route.cveId, view: route.view },
+    isReady: true,
+    push: vi.fn(),
+  }),
 }));
 vi.mock('next/head', () => ({ default: () => null }));
 vi.mock('next/link', () => ({
@@ -33,7 +40,7 @@ vi.mock('@/services/patchFindingService', async () => {
   return { ...actual, lookupCve: lookup };
 });
 
-import CveLookupPage from '@/pages/patch-priorities/cve/[cveId]';
+import CveLookupPage, { viewFromQuery } from '@/pages/patch-priorities/cve/[cveId]';
 
 const zero = {
   confirmed_affected: 0,
@@ -104,6 +111,7 @@ function hostItem(name: string): CveLookupHost {
 beforeEach(() => {
   lookup.mockReset();
   route.cveId = 'CVE-2023-4911';
+  route.view = undefined;
 });
 afterEach(cleanup);
 
@@ -260,5 +268,90 @@ describe('CVE lookup page', () => {
     });
     expect(screen.queryByText('first')).toBeNull();
     expect(screen.getAllByText('second').length).toBeGreaterThan(0);
+  });
+});
+
+describe('CVE lookup page filtered links', () => {
+  it('opens on the hosts a status-change link names', async () => {
+    route.view = 'verdict:confirmed_affected';
+    lookup.mockResolvedValue(result());
+    render(<CveLookupPage />);
+    await waitFor(() =>
+      expect(lookup).toHaveBeenCalledWith('CVE-2023-4911', {
+        verdict: 'confirmed_affected',
+        outcome: undefined,
+        remediation: undefined,
+        fix: undefined,
+        host_group: undefined,
+        offset: 0,
+        limit: 50,
+      }),
+    );
+    // The first request is already the filtered one; no unfiltered load precedes it.
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens exactly the hosts in a remediation state when a pending link names it', async () => {
+    route.view = 'remediation:verification_pending';
+    lookup.mockResolvedValue(result());
+    render(<CveLookupPage />);
+    await waitFor(() =>
+      expect(lookup).toHaveBeenCalledWith('CVE-2023-4911', {
+        verdict: undefined,
+        outcome: undefined,
+        remediation: 'verification_pending',
+        fix: undefined,
+        host_group: undefined,
+        offset: 0,
+        limit: 50,
+      }),
+    );
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const show = screen.getByLabelText('Show') as HTMLSelectElement;
+    expect(show.value).toBe('remediation:verification_pending');
+  });
+
+  it('opens exactly the hosts a vendor fix exists for when the link names it', async () => {
+    route.view = 'fix:published';
+    lookup.mockResolvedValue(result());
+    render(<CveLookupPage />);
+    await waitFor(() =>
+      expect(lookup).toHaveBeenCalledWith('CVE-2023-4911', {
+        verdict: undefined,
+        outcome: undefined,
+        remediation: undefined,
+        fix: 'published',
+        host_group: undefined,
+        offset: 0,
+        limit: 50,
+      }),
+    );
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText('Show') as HTMLSelectElement).value).toBe('fix:published');
+  });
+
+  it('reads each view a status change links to, and ignores one it does not offer', () => {
+    expect(viewFromQuery('fix:published')).toEqual({ kind: 'fix', value: 'published' });
+    expect(viewFromQuery('fix:other')).toEqual({ kind: 'all' });
+    expect(viewFromQuery('verdict:fixed')).toEqual({ kind: 'verdict', value: 'fixed' });
+    expect(viewFromQuery('outcome:update_available')).toEqual({
+      kind: 'outcome',
+      value: 'update_available',
+    });
+    expect(viewFromQuery('group:with_finding')).toEqual({
+      kind: 'group',
+      value: 'with_finding',
+    });
+    expect(viewFromQuery('remediation:still_affected')).toEqual({
+      kind: 'remediation',
+      value: 'still_affected',
+    });
+    expect(viewFromQuery('remediation:verified_fixed')).toEqual({
+      kind: 'remediation',
+      value: 'verified_fixed',
+    });
+    for (const bad of ['remediation:bogus', 'remediation:', '', 'verdict:bogus', 'outcome:nope', 'group:x', 'other:fixed', 'fixed']) {
+      expect(viewFromQuery(bad)).toEqual({ kind: 'all' });
+    }
   });
 });

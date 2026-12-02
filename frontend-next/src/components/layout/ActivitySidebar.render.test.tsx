@@ -4,7 +4,7 @@
 // a host-unreachable notification renders with the danger color, a package scan
 // completion does NOT, and notifications are no longer labeled "Alert".
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, waitFor, cleanup, within } from '@testing-library/react';
 
 const apiFetch = vi.fn();
 
@@ -100,9 +100,47 @@ const ASSESSMENT = {
   ],
 };
 
-function routeApi(assessment: () => Promise<unknown>) {
+const CHANGES = {
+  window_days: 30,
+  total: 1,
+  generated_at: '2026-12-02T10:00:00Z',
+  items: [
+    {
+      cve_id: 'CVE-2023-4911',
+      latest_change_at: '2026-12-02T09:00:00Z',
+      first_change_at: '2026-12-01T09:00:00Z',
+      href: '/patch-priorities/cve/CVE-2023-4911',
+      transitions: [
+        {
+          kind: 'exposure_confirmed',
+          label: 'Exposure confirmed',
+          hosts: 2,
+          current_hosts: 2,
+          first_at: '2026-12-01T09:00:00Z',
+          latest_at: '2026-12-01T09:00:00Z',
+          episodes: 1,
+          href: '/patch-priorities/cve/CVE-2023-4911?view=verdict:confirmed_affected',
+        },
+      ],
+      current: {
+        hosts: 2,
+        affected_hosts: 2,
+        hosts_with_update_offer: 0,
+        by_verdict: { confirmed_affected: 2 },
+        by_remediation: {},
+        by_next_action: {},
+      },
+    },
+  ],
+};
+
+function routeApi(
+  assessment: () => Promise<unknown>,
+  changes: () => Promise<unknown> = async () => ({ ok: true, json: async () => CHANGES }),
+) {
   apiFetch.mockImplementation(async (url: string) => {
     if (String(url).includes('/patch/advisories/assessment')) return assessment();
+    if (String(url).includes('/patch/findings/changes')) return changes();
     return { ok: true, json: async () => ({ items: ITEMS }) };
   });
 }
@@ -202,5 +240,58 @@ describe('ActivitySidebar advisory assessment', () => {
       expect(screen.getByText('Host unreachable: praxis-tserver01')).toBeTruthy(),
     );
     expect(await screen.findByRole('alert')).toBeTruthy();
+  });
+});
+
+
+describe('ActivitySidebar CVE status changes', () => {
+  it('shows the latest changes for the viewer from the scoped route when opened', async () => {
+    render(<ActivitySidebar />);
+    const group = await screen.findByTestId('cve-change-CVE-2023-4911');
+    expect(group.textContent).toContain('Exposure confirmed');
+    expect(group.textContent).toContain('2 hosts');
+    const urls = apiFetch.mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('/api/backend/patch/findings/changes'))).toBe(true);
+  });
+
+  it('keeps every section in one scrolling column between the header and the footer', async () => {
+    render(<ActivitySidebar />);
+    await screen.findByTestId('cve-change-CVE-2023-4911');
+    await waitFor(() =>
+      expect(screen.getByText('Host unreachable: praxis-tserver01')).toBeTruthy(),
+    );
+    const column = screen.getByTestId('activity-scroll');
+    // The column scrolls and may shrink below its content, so a long list of
+    // CVE changes cannot push the activity feed out of reach.
+    expect(column.className).toContain('overflow-y-auto');
+    expect(column.className).toContain('min-h-0');
+    expect(column.className).toContain('flex-1');
+    expect(within(column).getByTestId('activity-advisory-assessment')).toBeTruthy();
+    expect(within(column).getByTestId('cve-changes')).toBeTruthy();
+    expect(within(column).getByText('Host unreachable: praxis-tserver01')).toBeTruthy();
+    // The header and the footer link stay outside it.
+    const footer = screen.getByText(/view full activity feed/i);
+    expect(column.contains(footer)).toBe(false);
+    expect(column.contains(screen.getByLabelText('Refresh activity'))).toBe(false);
+  });
+
+  it('keeps the activity list working when the changes cannot be loaded', async () => {
+    routeApi(
+      async () => ({ ok: true, json: async () => ASSESSMENT }),
+      async () => ({
+        ok: false,
+        status: 500,
+        statusText: 'err',
+        json: async () => ({ detail: 'changes unavailable' }),
+        text: async () => '',
+      }),
+    );
+    render(<ActivitySidebar />);
+    await waitFor(() =>
+      expect(screen.getByText('Host unreachable: praxis-tserver01')).toBeTruthy(),
+    );
+    expect((await screen.findByTestId('cve-changes')).textContent).toContain(
+      'Could not refresh CVE changes',
+    );
   });
 });

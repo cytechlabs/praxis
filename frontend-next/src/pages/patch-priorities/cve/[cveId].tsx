@@ -28,6 +28,9 @@ import {
   NEXT_ACTION_LABELS,
   NEXT_ACTION_VALUES,
   type NextAction,
+  REMEDIATION_LABELS,
+  REMEDIATION_VALUES,
+  type RemediationStatus,
   normalizeCveId,
   VERDICT_LABELS,
   VERDICT_TONE,
@@ -41,7 +44,13 @@ export type LookupView =
   | { kind: 'all' }
   | { kind: 'verdict'; value: FindingVerdict }
   | { kind: 'outcome'; value: NextAction }
+  | { kind: 'remediation'; value: RemediationStatus }
+  | { kind: 'fix'; value: FixFilter }
   | { kind: 'group'; value: CveHostGroup };
+
+/** Hosts for which the vendor names a fixed version. */
+export type FixFilter = 'published';
+const FIX_LABELS: Record<FixFilter, string> = { published: 'Vendor fix published' };
 
 const GROUP_LABELS: Record<CveHostGroup, string> = {
   with_finding: 'Hosts with a finding',
@@ -58,11 +67,25 @@ function decodeView(text: string): LookupView {
   const [kind, value] = text.split(':');
   if (kind === 'verdict') return { kind, value: value as FindingVerdict };
   if (kind === 'outcome') return { kind, value: value as NextAction };
+  if (kind === 'remediation') return { kind, value: value as RemediationStatus };
+  if (kind === 'fix') return { kind, value: value as FixFilter };
   if (kind === 'group') return { kind, value: value as CveHostGroup };
   return { kind: 'all' };
 }
 
 const ALL: LookupView = { kind: 'all' };
+
+/** The view named by a `?view=kind:value` link, or every finding when the link
+ *  names nothing this page offers. */
+export function viewFromQuery(text: string): LookupView {
+  const view = decodeView(text);
+  if (view.kind === 'verdict' && FINDING_VERDICT_VALUES.includes(view.value)) return view;
+  if (view.kind === 'outcome' && NEXT_ACTION_VALUES.includes(view.value)) return view;
+  if (view.kind === 'remediation' && REMEDIATION_VALUES.includes(view.value)) return view;
+  if (view.kind === 'fix' && view.value in FIX_LABELS) return view;
+  if (view.kind === 'group' && view.value in GROUP_LABELS) return view;
+  return ALL;
+}
 
 const HostItems: React.FC<{ hosts: CveLookupHost[] }> = ({ hosts }) =>
   hosts.length === 0 ? (
@@ -104,9 +127,10 @@ const CveLookupPage: React.FC = () => {
   const { canWrite } = useAuth();
   const raw = typeof router.query.cveId === 'string' ? router.query.cveId : '';
   const cve = normalizeCveId(raw);
+  const viewParam = typeof router.query.view === 'string' ? router.query.view : '';
   const [data, setData] = useState<CveLookup | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<LookupView>(ALL);
+  const [view, setView] = useState<LookupView>(() => viewFromQuery(viewParam));
   const [offset, setOffset] = useState(0);
   const latest = useRef(0);
 
@@ -115,9 +139,12 @@ const CveLookupPage: React.FC = () => {
     latest.current += 1;
     setData(null);
     setError(null);
-    setView(ALL);
+    const next = viewFromQuery(viewParam);
+    // The same view keeps its identity, so a link that names the view the page
+    // already opened on does not repeat the request.
+    setView((held) => (encodeView(held) === encodeView(next) ? held : next));
     setOffset(0);
-  }, [cve]);
+  }, [cve, viewParam]);
 
   const load = useCallback(async () => {
     if (!cve) return;
@@ -126,6 +153,8 @@ const CveLookupPage: React.FC = () => {
       const result = await lookupCve(cve, {
         verdict: view.kind === 'verdict' ? view.value : undefined,
         outcome: view.kind === 'outcome' ? view.value : undefined,
+        remediation: view.kind === 'remediation' ? view.value : undefined,
+        fix: view.kind === 'fix' ? view.value : undefined,
         host_group: view.kind === 'group' ? view.value : undefined,
         offset,
         limit: PAGE_SIZE,
@@ -340,6 +369,20 @@ const CveLookupPage: React.FC = () => {
                     {NEXT_ACTION_VALUES.map((a) => (
                       <option key={a} value={`outcome:${a}`}>
                         {NEXT_ACTION_LABELS[a]}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Remediation">
+                    {REMEDIATION_VALUES.filter((r) => r !== 'none').map((r) => (
+                      <option key={r} value={`remediation:${r}`}>
+                        {REMEDIATION_LABELS[r]}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Vendor fix">
+                    {(Object.keys(FIX_LABELS) as FixFilter[]).map((f) => (
+                      <option key={f} value={`fix:${f}`}>
+                        {FIX_LABELS[f]}
                       </option>
                     ))}
                   </optgroup>
