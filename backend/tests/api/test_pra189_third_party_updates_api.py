@@ -21,6 +21,7 @@ from app.db.models import (
     Package,
     PackageUpdate,
     System,
+    Tag,
 )
 
 BASE = "/third-party-updates"
@@ -28,8 +29,10 @@ REPO = "https://packages.gitlab.com/gitlab/gitlab-ce/ubuntu"
 
 
 @pytest.fixture
-def hosts(db, seed_distro):
+def hosts(db, seed_distro, admin_user):
     group = Group(name="pra189-api-group", description="x")
+    declared = Tag(name="gitlab-single-node", created_by=admin_user.id)
+    db.add(declared)
     cred = Credential(name="pra189-api-cred", auth_method="ssh_key", username="root")
     db.add_all([group, cred])
     db.flush()
@@ -46,6 +49,7 @@ def hosts(db, seed_distro):
         )
         db.add(s)
         db.flush()
+        s.tags.append(declared)
         pkg = Package(
             system_id=s.id,
             name="gitlab-ce",

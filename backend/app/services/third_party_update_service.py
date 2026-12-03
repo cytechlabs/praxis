@@ -33,10 +33,11 @@ import shlex
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from ..db.models import Package, PackageUpdate, System, UpdateOriginTrust
 from . import application_mapping_service as mappings
+from . import gitlab_update_service
 from . import package_version_compare as native
 from . import update_origin_service as origins
 
@@ -120,8 +121,22 @@ def metadata_state(
     return METADATA_FRESH, ""
 
 
+# Product-specific assessors, by the name a mapping gives them. An assessor reads
+# inventory and stored evidence, adds blockers the generic checks cannot know,
+# and builds the read-only host checks that run before an install.
+_ASSESSORS = {"gitlab": gitlab_update_service}
+
+
+def _assessor(doc: Dict[str, Any]) -> Any:
+    name = doc.get("assessor")
+    return _ASSESSORS.get(name) if name else None
+
+
 def _application(
-    manager: Optional[str], pkg: Package, upd: PackageUpdate
+    manager: Optional[str],
+    pkg: Package,
+    upd: PackageUpdate,
+    system: Optional[System] = None,
 ) -> Optional[Dict[str, Any]]:
     found = mappings.find_mapping_for_package(manager, pkg.name)
     if found is None:
@@ -138,12 +153,39 @@ def _application(
         installed_epoch=pkg.epoch,
         candidate_epoch=upd.available_epoch,
     )
+    assessment = None
+    if doc.get("assessor"):
+        assessor = _assessor(doc)
+        session = object_session(pkg)
+        if assessor is None or session is None:
+            # A mapping that names an assessor is never judged without it.
+            assessment = {
+                "route": "blocked",
+                "blockers": [
+                    {
+                        "code": "not_qualified",
+                        "message": "the product assessment is unavailable for this candidate",
+                    }
+                ],
+                "fix_claim": None,
+            }
+        else:
+            assessment = assessor.assess(
+                session,
+                doc,
+                manager=manager or "",
+                pkg=pkg,
+                upd=upd,
+                system=system,
+                qualification=qualification,
+            )
     return {
         "mapping_id": doc["id"],
         "product": doc["product"],
         "edition": edition["name"],
         "capabilities": capabilities,
         "qualification": qualification,
+        "assessment": assessment,
     }
 
 
@@ -207,8 +249,18 @@ def installed_origin_view(pkg: Package, offered_repo: Optional[str]) -> Dict[str
     identity installed now; a version that merely also appears in a repository,
     or a record made for an earlier revision, is not evidence."""
     repo = pkg.install_origin_repo
-    identity = origins.rpm_identity(pkg.epoch, pkg.installed_version, pkg.architecture)
-    if not repo or identity is None or pkg.install_origin_identity != identity:
+    identity = origins.package_identity(
+        pkg.package_type, pkg.epoch, pkg.installed_version, pkg.architecture
+    )
+    # Only the package manager's own history is origin history here. A record
+    # another component made from a governed installation is judged by that
+    # component, with its own checks, and never relaxes this gate.
+    if (
+        not repo
+        or identity is None
+        or pkg.install_origin_identity != identity
+        or pkg.install_origin_evidence != "dnf_from_repo"
+    ):
         repo = None
     if not repo:
         state = "unknown"
@@ -257,7 +309,7 @@ def assess_candidate(
     trust, entry, trust_reason = origins.evaluate_trust(
         entries, manager, upd.origin_repo, upd.origin_channel
     )
-    application = _application(manager, pkg, upd)
+    application = _application(manager, pkg, upd, system)
     # Every offering instance counts: a candidate is on the repository path if
     # any of them is named by a trusted-origin entry, whichever is listed first.
     instance_trust = [
@@ -370,6 +422,11 @@ def assess_candidate(
                     "message": application["qualification"]["reason"],
                 }
             )
+        assessment = application["assessment"]
+        if assessment is not None:
+            for blocker in assessment["blockers"]:
+                if blocker not in blockers:
+                    blockers.append(blocker)
 
     return {
         "system_id": pkg.system_id,
@@ -409,10 +466,16 @@ def assess_candidate(
         # the candidate ordering. It is shown, not treated as a block.
         "pinned": upd.origin_priority is not None and upd.origin_priority >= 1000,
         "application": application,
-        "fix_claim": {
-            "claimed": False,
-            "basis": "update_availability_only",
-        },
+        "fix_claim": (
+            application["assessment"]["fix_claim"]
+            if application is not None
+            and application["assessment"] is not None
+            and application["assessment"]["fix_claim"]
+            else {
+                "claimed": False,
+                "basis": "update_availability_only",
+            }
+        ),
         "governed": governed,
         "path": POLICY_REPOSITORY if governed else POLICY_ORDINARY,
         # The repository path's reasons. An ordinary update keeps its established
@@ -736,6 +799,14 @@ def validate_candidate(
                     "message": "the repository priority changed since the candidate was selected",
                 }
             )
+    app = view["application"]
+    if snapshot and app is not None and app.get("assessment"):
+        doc = mappings.get_mapping(app["mapping_id"])
+        assessor = _assessor(doc) if doc else None
+        if assessor is not None and "topology" in app["assessment"]:
+            blockers.extend(
+                assessor.changed_since(snapshot.get("assessment"), app["assessment"])
+            )
     seen: Set[Tuple[str, str]] = set()
     unique = []
     for blocker in blockers:
@@ -744,6 +815,17 @@ def validate_candidate(
             seen.add(key)
             unique.append(blocker)
     return {"valid": not unique, "candidate": view, "blockers": unique}
+
+
+def _assessment_snapshot(app: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """What the product assessor's verdict rested on, recorded at approval."""
+    if not app or not app.get("assessment"):
+        return None
+    doc = mappings.get_mapping(app["mapping_id"])
+    assessor = _assessor(doc) if doc else None
+    if assessor is None or "topology" not in app["assessment"]:
+        return None
+    return assessor.snapshot(app["assessment"])
 
 
 def candidate_snapshot(
@@ -777,6 +859,7 @@ def candidate_snapshot(
         "held": view["held"],
         "pinned": view["pinned"],
         "mapping_id": app["mapping_id"] if app else None,
+        "assessment": _assessment_snapshot(app),
         "fix_claim": view["fix_claim"],
     }
 
@@ -797,6 +880,39 @@ def probe_argvs(
     ``name:arch`` in one command. RPM needs the installed identity and the
     offered NEVRA with its repository id.
     """
+    base = _base_probe_argvs(manager, name, snapshot)
+    extra = _assessor_argvs(snapshot)
+    if base is None or extra is None:
+        return None
+    return base + extra
+
+
+def _assessor_for(snapshot: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+    """``(assessor, mapping)`` for a candidate snapshot, ``(None, {})`` when the
+    candidate's mapping names no assessor."""
+    doc = mappings.get_mapping(snapshot.get("mapping_id") or "")
+    if doc is None or not doc.get("assessor"):
+        return None, {}
+    return _assessor(doc), doc
+
+
+def _assessor_argvs(snapshot: Dict[str, Any]) -> Optional[List[List[str]]]:
+    """The assessor's read-only checks. A mapping that names an assessor that is
+    not available has no valid check, which fails the probe closed."""
+    assessor, doc = _assessor_for(snapshot)
+    if doc == {}:
+        return []
+    if assessor is None:
+        return None
+    try:
+        return assessor.pre_install_argvs(assessor.config(doc))
+    except ValueError:
+        return None
+
+
+def _base_probe_argvs(
+    manager: str, name: str, snapshot: Dict[str, Any]
+) -> Optional[List[List[str]]]:
     arch = _probe_arch(snapshot)
     if not arch:
         return None
@@ -1400,13 +1516,291 @@ def evaluate_probe(
     reviewed installed revision, the exact candidate identity, one reviewed
     trusted origin and an unchanged priority. Anything else fails closed."""
     if manager == origins.MANAGER_APT:
-        return _evaluate_apt(
+        base = _evaluate_apt(
             entries, name, version, snapshot, outputs[0] if outputs else ""
         )
-    if manager == origins.MANAGER_RPM:
-        return _evaluate_rpm(entries, name, version, snapshot, outputs)
+        used = 1
+    elif manager == origins.MANAGER_RPM:
+        base = _evaluate_rpm(entries, name, version, snapshot, outputs)
+        used = 3
+    else:
+        base, used = None, 0
+    if base is not None:
+        assessor, doc = _assessor_for(snapshot)
+        if assessor is not None:
+            base = base + assessor.evaluate_pre_install(
+                assessor.config(doc),
+                list(outputs)[used:],
+                installed_version=snapshot.get("installed_version"),
+                manager=manager,
+                name=name,
+            )
+        elif doc:
+            base = base + [
+                _blocker(BLOCK_PROBE_FAILED, "the product assessment is unavailable")
+            ]
+        return base
     return [
         _blocker(
             BLOCK_PROBE_FAILED, "no repository check exists for this package manager"
         )
     ]
+
+
+# -- applications on a host ---------------------------------------------------
+
+
+def describe_applications(db: Session, system: System) -> List[Dict[str, Any]]:
+    """Mapped applications on a host: installations of the product, with the
+    assessor's view where the mapping has one, and packages the mapping lists as
+    not the product itself, which are excluded from findings."""
+    pkgs = db.query(Package).filter(Package.system_id == system.id).all()
+    by_manager: Dict[str, List[Package]] = {}
+    for pkg in pkgs:
+        manager = origins.package_manager_for_type(pkg.package_type)
+        if manager is not None:
+            by_manager.setdefault(manager, []).append(pkg)
+    found: List[Dict[str, Any]] = []
+    for doc in mappings.list_mappings():
+        assessor = _assessor(doc)
+        for manager, rows in by_manager.items():
+            installed = [(p.name, p.installed_version) for p in rows]
+            for item in mappings.detect_installations(doc, manager, installed):
+                item["capabilities"] = {
+                    cap: doc["capabilities"][cap]["status"]
+                    for cap in mappings.CAPABILITIES
+                }
+                if doc.get("assessor"):
+                    pkg = next(p for p in rows if p.name == item["package"])
+                    upd = (
+                        db.query(PackageUpdate)
+                        .filter(
+                            PackageUpdate.system_id == system.id,
+                            PackageUpdate.package_id == pkg.id,
+                        )
+                        .first()
+                    )
+                    item["role"] = "server"
+                    if assessor is None:
+                        item["assessment"] = None
+                        item["verification"] = None
+                    else:
+                        qualification = (
+                            mappings.qualify_update(
+                                doc,
+                                manager,
+                                pkg.installed_version,
+                                upd.available_version,
+                                installed_epoch=pkg.epoch,
+                                candidate_epoch=upd.available_epoch,
+                            )
+                            if upd is not None
+                            else None
+                        )
+                        item["assessment"] = assessor.assess(
+                            db,
+                            doc,
+                            manager=manager,
+                            pkg=pkg,
+                            upd=upd,
+                            system=system,
+                            qualification=qualification,
+                        )
+                        item["verification"] = assessor.verification_status(
+                            db,
+                            system.id,
+                            pkg.installed_version,
+                            pkg.last_audited,
+                            installed_epoch=pkg.epoch,
+                            architecture=pkg.architecture,
+                        )
+                found.append(item)
+            for pkg in rows:
+                component = mappings.find_component_for_package(manager, pkg.name)
+                if component is None or component[0]["id"] != doc["id"]:
+                    continue
+                found.append(
+                    {
+                        "mapping_id": doc["id"],
+                        "product": doc["product"],
+                        "role": "excluded_component",
+                        "package": pkg.name,
+                        "component_role": component[1]["role"],
+                        "installed_version": pkg.installed_version,
+                        "excluded_reason": component[1]["reason"],
+                        "installation_type": "package",
+                    }
+                )
+    return found
+
+
+class VerificationError(Exception):
+    """A verification that cannot be attempted; ``code`` is a stable reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+def verify_application(
+    db: Session,
+    system: System,
+    mapping_id: str,
+    *,
+    run: Any,
+    actor: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the assessor's read-only checks on the host and record the result.
+
+    ``run(system, argv)`` returns an object with ``exit_code``, ``stdout`` and
+    ``error``. A command that did not run leaves the result pending, never
+    verified. The result is recorded in the audit trail, which is what later
+    reads of the verification state use."""
+    doc = mappings.get_mapping(mapping_id)
+    assessor = _assessor(doc) if doc else None
+    if doc is None or assessor is None:
+        raise VerificationError("unsupported", "this application has no verification")
+    pkg = None
+    for candidate in db.query(Package).filter(Package.system_id == system.id):
+        manager = origins.package_manager_for_type(candidate.package_type)
+        found = mappings.find_mapping_for_package(manager, candidate.name)
+        if found is not None and found[0]["id"] == doc["id"]:
+            pkg = candidate
+            break
+    if pkg is None:
+        raise VerificationError(
+            "not_installed", "no server package of this application is installed"
+        )
+    # After a successful deployment the inventory may still show the previous
+    # release; the check must confirm the release that was deployed.
+    target = assessor.verification_target(
+        db,
+        system.id,
+        pkg.installed_version,
+        pkg.last_audited,
+        installed_epoch=pkg.epoch,
+        architecture=pkg.architecture,
+    )
+    expected = target["version"]
+    deployment = target["deployment"]
+    manager = origins.package_manager_for_type(pkg.package_type)
+    argvs = assessor.verification_argvs(
+        assessor.config(doc), manager=manager, name=pkg.name
+    )
+    outputs: List[str] = []
+    for argv in argvs:
+        try:
+            result = run(system, argv)
+        except Exception:  # pylint: disable=broad-except
+            result = None
+        if result is None or result.error or result.exit_code != 0:
+            outputs.append("")
+        else:
+            outputs.append(result.stdout or "")
+    verdict = assessor.evaluate_verification(
+        assessor.config(doc),
+        mappings.upstream_version(doc, expected),
+        outputs,
+        expected_revision=expected,
+        expected_epoch=target["epoch"],
+        expected_architecture=target["architecture"],
+        audited=assessor.audited_revision(
+            assessor.config(doc),
+            installed_version=pkg.installed_version,
+            installed_epoch=pkg.epoch,
+            audited_at=pkg.last_audited,
+            expected=expected,
+            expected_epoch=target["epoch"],
+            deployed_at=deployment["at"] if deployment else None,
+        ),
+    )
+    found = mappings.find_mapping_for_package(manager, pkg.name)
+    acquisition = assessor.record_acquisition(
+        db,
+        pkg,
+        cfg=assessor.config(doc),
+        edition_id=found[1]["id"] if found is not None else None,
+        manager=manager,
+        verdict=verdict,
+        target=target,
+    )
+    assessor.record_verification(
+        db,
+        system=system,
+        installed_version=expected,
+        result={**verdict, "acquisition": acquisition["state"]},
+        actor=actor,
+        epoch=target["epoch"],
+        architecture=target["architecture"],
+    )
+    return {
+        **verdict,
+        "acquisition": acquisition,
+        "installed_version": expected,
+        "verification": assessor.verification_status(
+            db,
+            system.id,
+            pkg.installed_version,
+            pkg.last_audited,
+            installed_epoch=pkg.epoch,
+            architecture=pkg.architecture,
+        ),
+    }
+
+
+def fleet_applications(
+    db: Session, mapping_id: str, *, system_ids: Optional[Set[int]] = None
+) -> Dict[str, Any]:
+    """Per-host view of one application across the caller's fleet scope: hosts
+    with a server installation (installed, offered and fixed versions), hosts
+    carrying only excluded components, and what the inventory cannot see. A host
+    with no mapped package is not listed; whether it runs the product as a
+    container, chart or source build is unknown, and ``coverage`` says so."""
+    doc = mappings.get_mapping(mapping_id)
+    if doc is None:
+        return {}
+    if system_ids is not None and not system_ids:
+        hosts: List[System] = []
+    else:
+        names = {pkg["name"] for ed in doc["editions"] for pkg in ed["packages"]} | {
+            c["name"] for c in doc.get("non_server_components", [])
+        }
+        query = (
+            db.query(System)
+            .join(Package, Package.system_id == System.id)
+            .filter(Package.name.in_(names))
+            .distinct()
+            .order_by(System.hostname)
+        )
+        if system_ids is not None:
+            query = query.filter(System.id.in_(system_ids))
+        hosts = query.all()
+    servers: List[Dict[str, Any]] = []
+    excluded: List[Dict[str, Any]] = []
+    for host in hosts:
+        items = [
+            i for i in describe_applications(db, host) if i["mapping_id"] == mapping_id
+        ]
+        row_servers = [i for i in items if i.get("role") != "excluded_component"]
+        row_excluded = [i for i in items if i.get("role") == "excluded_component"]
+        if row_servers:
+            servers.append(
+                {"system_id": host.id, "hostname": host.hostname, "items": row_servers}
+            )
+        elif row_excluded:
+            excluded.append(
+                {"system_id": host.id, "hostname": host.hostname, "items": row_excluded}
+            )
+    assessor = _assessor(doc)
+    return {
+        "mapping_id": doc["id"],
+        "product": doc["product"],
+        "servers": servers,
+        "excluded_hosts": excluded,
+        "coverage": assessor.coverage(doc) if assessor is not None else None,
+        "release_notices": (
+            assessor.release_notice_status(db)
+            if assessor is not None and hasattr(assessor, "release_notice_status")
+            else None
+        ),
+    }

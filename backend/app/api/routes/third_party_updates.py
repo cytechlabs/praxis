@@ -7,9 +7,21 @@
   their trust state.
 * ``GET|POST /origins/trusted``, ``PATCH|DELETE /origins/trusted/{id}``: the
   operator's trusted repositories. Only an administrator changes them.
+* ``GET /applications/{mapping_id}/hosts``: per-host installed, offered and fixed
+  versions for one application, excluded components and unobserved coverage.
 * ``GET /mappings``, ``GET /mappings/{id}``: application mappings and their
   four separately reported capabilities.
-* ``GET /systems/{id}/applications``: mapped applications detected on a host.
+* ``GET /systems/{id}/applications``: mapped applications detected on a host,
+  with the product assessment, verification state and installation coverage
+  where the mapping has an assessor. Components the mapping excludes are listed
+  as such.
+* ``POST /systems/{id}/applications/{mapping_id}/verify``: read-only check on the
+  host that the updated application runs the installed version and is healthy.
+* ``GET /release-notices``: the official vendor release notices held and how
+  current they are.
+* ``POST /release-notices/gitlab/import`` and ``POST /release-notices/gitlab/fetch``:
+  load the vendor's patch release feed from a document or from the official
+  URL. Administrators and maintainers only; every load is audited.
 * ``POST /systems/{id}/validate``: check one explicit candidate the way
   dispatch will, without changing anything.
 
@@ -21,6 +33,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.api.schemas.third_party_updates import (
@@ -29,13 +42,21 @@ from app.api.schemas.third_party_updates import (
     TrustedOriginRead,
     TrustedOriginUpdate,
 )
-from app.core.auth import get_current_user, require_role, require_system_access
-from app.db.models import Package, System, User
+from app.core.auth import (
+    get_current_user,
+    get_user_roles,
+    require_role,
+    require_system_access,
+)
+from app.db.models import System, User
 from app.db.session import get_db
 from app.services import application_mapping_service as mappings
+from app.services import patch_execution_dispatch_service as dispatch
 from app.services import third_party_update_service as discovery
 from app.services import update_origin_service as origins
+from app.services import vendor_release_notice_service as release_notices
 from app.services.access_authorization_service import resolve_package_scope_ids
+from app.services.advisory_feeds.common import FeedError
 
 router = APIRouter(tags=["third-party-updates"], redirect_slashes=False)
 
@@ -47,6 +68,19 @@ def _actor(user: User, request: Optional[Request]) -> Dict[str, Any]:
         "username": getattr(user, "username", None),
         "ip": ip,
     }
+
+
+VERIFY_ROLES = ("admin", "maintainer")
+
+
+def _mark_verifiable(items: List[Dict[str, Any]], user: User) -> None:
+    """Say, per server installation, whether this caller may run the verify
+    action. The hosts listed are already inside the caller's fleet scope, so the
+    remaining gate is the global role the verify route requires."""
+    allowed = any(role in VERIFY_ROLES for role in get_user_roles(user))
+    for item in items:
+        if item.get("role") != "excluded_component":
+            item["can_verify"] = allowed
 
 
 def _scope(db: Session, user: User, scope_type: Optional[str], scope_id: Optional[int]):
@@ -169,11 +203,114 @@ def delete_trusted_origin(
         raise _trust_error(exc) from exc
 
 
+async def _bounded_body(request: Request, limit: int) -> bytes:
+    declared = request.headers.get("content-length", "")
+    if not declared.isdigit():
+        raise HTTPException(
+            status_code=status.HTTP_411_LENGTH_REQUIRED,
+            detail="the import must declare its size",
+        )
+    if int(declared) > limit:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="the import is larger than the allowed size",
+        )
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="the import is larger than the allowed size",
+            )
+    return bytes(body)
+
+
+def _load_notices(db: Session, body: bytes, origin: str, actor: Dict[str, Any]):
+    try:
+        result = release_notices.import_feed(db, body, origin=origin, actor=actor)
+        db.commit()
+    except release_notices.NoticeError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    return result
+
+
+@router.get("/release-notices", response_model=Dict[str, Any])
+def release_notice_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),  # pylint: disable=unused-argument
+) -> Any:
+    return release_notices.summary(db)
+
+
+@router.post("/release-notices/gitlab/import", response_model=Dict[str, Any])
+async def import_release_notices(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "maintainer")),
+) -> Any:
+    """Load the vendor's patch release feed (Atom) from the request body. Works
+    with no network access."""
+    body = await _bounded_body(request, release_notices.MAX_FEED_BYTES)
+    actor = _actor(current_user, request)
+    return await run_in_threadpool(
+        _load_notices, db, body, release_notices.ORIGIN_IMPORT, actor
+    )
+
+
+@router.post("/release-notices/gitlab/fetch", response_model=Dict[str, Any])
+async def fetch_release_notices(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "maintainer")),
+) -> Any:
+    """Retrieve the vendor's patch release feed from its official address through
+    the guarded fetcher (validated address, no redirects, bounded size)."""
+    try:
+        body = await run_in_threadpool(release_notices.fetch_official_feed)
+    except release_notices.OfflineMode as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    except (FeedError, release_notices.NoticeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="the vendor release feed could not be retrieved",
+        ) from exc
+    actor = _actor(current_user, request)
+    return await run_in_threadpool(
+        _load_notices, db, body, release_notices.ORIGIN_FETCH, actor
+    )
+
+
 @router.get("/mappings", response_model=List[Dict[str, Any]])
 def list_application_mappings(
     current_user: User = Depends(get_current_user),  # pylint: disable=unused-argument
 ) -> Any:
     return [mappings.mapping_summary(doc) for doc in mappings.list_mappings()]
+
+
+@router.get("/applications/{mapping_id}/hosts", response_model=Dict[str, Any])
+def list_application_hosts(
+    mapping_id: str = Path(..., max_length=64),
+    scope_type: Optional[str] = Query(None),
+    scope_id: Optional[int] = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Hosts running the application in the caller's fleet scope, with installed,
+    offered and fixed versions, hosts carrying only excluded components, and the
+    installation types the inventory cannot see."""
+    system_ids = _scope(db, current_user, scope_type, scope_id)
+    report = discovery.fleet_applications(db, mapping_id, system_ids=system_ids)
+    if not report:
+        raise HTTPException(status_code=404, detail="Application mapping not found")
+    for host in report["servers"]:
+        _mark_verifiable(host["items"], current_user)
+    return report
 
 
 @router.get("/mappings/{mapping_id}", response_model=Dict[str, Any])
@@ -224,25 +361,42 @@ def list_system_candidates(
 )
 def list_system_applications(
     system_id: int = Path(...),
-    current_user: User = Depends(get_current_user),  # pylint: disable=unused-argument
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    _require_system(db, system_id)
-    by_manager: Dict[str, List[tuple]] = {}
-    for pkg in db.query(Package).filter(Package.system_id == system_id):
-        manager = origins.package_manager_for_type(pkg.package_type)
-        if manager is not None:
-            by_manager.setdefault(manager, []).append((pkg.name, pkg.installed_version))
-    found: List[Dict[str, Any]] = []
-    for doc in mappings.list_mappings():
-        for manager, packages in by_manager.items():
-            for item in mappings.detect_installations(doc, manager, packages):
-                item["capabilities"] = {
-                    cap: doc["capabilities"][cap]["status"]
-                    for cap in mappings.CAPABILITIES
-                }
-                found.append(item)
-    return found
+    system = _require_system(db, system_id)
+    items = discovery.describe_applications(db, system)
+    _mark_verifiable(items, current_user)
+    return items
+
+
+@router.post(
+    "/systems/{system_id}/applications/{mapping_id}/verify",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_system_access("admin", "maintainer"))],
+)
+def verify_system_application(
+    request: Request,
+    system_id: int = Path(...),
+    mapping_id: str = Path(..., max_length=64),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Read-only check on the host that the updated application is running the
+    installed version and is healthy. The result is recorded; an installed
+    package alone leaves verification pending."""
+    system = _require_system(db, system_id)
+    try:
+        return discovery.verify_application(
+            db,
+            system,
+            mapping_id,
+            run=lambda host, argv: dispatch.default_dispatch(db, host, argv),
+            actor=_actor(current_user, request),
+        )
+    except discovery.VerificationError as exc:
+        code = 404 if exc.code == "unsupported" else 409
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @router.post(

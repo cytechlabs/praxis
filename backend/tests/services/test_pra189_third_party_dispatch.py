@@ -22,6 +22,7 @@ from tests.helpers.third_party import (  # noqa: F401; pylint: disable=unused-im
     GITLAB_REPO,
     add_candidate,
     cred,
+    gitlab_answer,
     group,
     make_host,
     manual_finding,
@@ -61,7 +62,11 @@ class Recorder:
 
     def __call__(self, system, cmd):
         self.calls.append(list(cmd))
-        stdout = None
+        stdout = gitlab_answer(cmd)
+        if stdout is not None:
+            return dispatch.DispatchResult(
+                exit_code=self.probe_exit, stdout=stdout, transport_name="fake"
+            )
         if cmd[0] == "apt-cache":
             stdout = self.policy
         elif cmd[0] == "rpm":

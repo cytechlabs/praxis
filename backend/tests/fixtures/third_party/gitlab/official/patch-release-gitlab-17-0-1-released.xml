@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>GitLab Patch Releases</title>
+<entry>
+<title>GitLab Patch Release: 17.0.1, 16.11.3, 16.10.6</title>
+<link href="https://docs.gitlab.com/releases/patches/patch-release-gitlab-17-0-1-released/" rel="alternate"/>
+<id>https://docs.gitlab.com/releases/patches/patch-release-gitlab-17-0-1-released/</id>
+<published>2024-05-22T00:00:00Z</published>
+<updated>2024-05-22T00:00:00Z</updated>
+<content type="html">&lt;p&gt;On May 22, 2024, we released versions 17.0.1, 16.11.3, and 16.10.6 for GitLab Community Edition (CE) and Enterprise Edition (EE).&lt;/p&gt;
+&lt;h2 id="security-fixes"&gt;Security fixes&lt;/h2&gt;
+&lt;h3 id="a-dos-vulnerability-in-the-description-field-of-the-runner"&gt;A DOS vulnerability in the &amp;lsquo;description&amp;rsquo; field of the runner&lt;/h3&gt;
+&lt;p&gt;An issue has been discovered in GitLab CE/EE affecting all versions up to 16.10.6, versions 16.11 up to 16.11.3, and 17.0 up to 17.0.1. A runner registered with a crafted description has the potential to disrupt the loading of targeted GitLab web resources.
+This is a medium severity issue (&lt;code&gt;CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H&lt;/code&gt;, 6.5).
+It is now mitigated in the latest release and is assigned &lt;a href="https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-2874"&gt;CVE-2024-2874&lt;/a&gt;.&lt;/p&gt;</content>
+</entry>
+</feed>

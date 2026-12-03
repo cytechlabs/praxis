@@ -2355,6 +2355,93 @@ class CveRecordProduct(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+class VendorReleaseNotice(Base):  # pylint: disable=too-few-public-methods
+    """One official vendor release notice (a patch release announcement).
+
+    ``versions`` and ``editions`` are what the notice announces; ``fixes`` holds
+    one statement per security fix (CVE id, severity, the editions the vendor
+    names, the affected ranges and whether the prose was read unambiguously).
+    ``digest`` is over the normalized reading, so a repeated notice is a no-op.
+    ``effective_at`` orders revisions of one notice. Only ``origin`` ``fetch``
+    (retrieved from the vendor's own address) can corroborate a fix; an unsigned
+    ``import`` is kept for the operator and never used as evidence.
+    """
+
+    __tablename__ = "vendor_release_notices"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    vendor = Column(String(32), nullable=False)
+    notice_id = Column(String(512), nullable=False)
+    title = Column(String(512), nullable=False)
+    url = Column(String(1024), nullable=False)
+    published_at = Column(DateTime, nullable=False)
+    effective_at = Column(DateTime, nullable=False)
+    revision = Column(String(64), nullable=True)
+    versions = Column(JSONB, nullable=False)
+    editions = Column(JSONB, nullable=False)
+    fixes = Column(JSONB, nullable=False)
+    digest = Column(String(64), nullable=False)
+    origin = Column(String(16), nullable=False)
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("vendor", "notice_id", name="uq_vendor_release_notices_id"),
+        CheckConstraint(
+            "origin IN ('import', 'fetch')", name="vendor_release_notices_origin_vocab"
+        ),
+        Index("ix_vendor_release_notices_effective", "vendor", "effective_at"),
+    )
+
+
+class PackageAcquisitionRevocation(Base):  # pylint: disable=too-few-public-methods
+    """A governed installation that no longer vouches for what is installed.
+
+    Written by the package scan when, after a succeeded governed run finished, it
+    observes the package at another revision or not at all. It is keyed by the
+    run (``execution_package_id``), not by the package row, so it survives the row
+    being deleted and recreated, and a later scan that finds the exact approved
+    revision again cannot restore the run's authority: only a newer successful
+    governed installation, which is a different run, can. ``observed_identity`` is
+    null when the package was absent.
+    """
+
+    __tablename__ = "package_acquisition_revocations"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    architecture = Column(String(32), nullable=True)
+    execution_package_id = Column(
+        Integer,
+        ForeignKey("patch_update_execution_host_packages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    reason = Column(String(32), nullable=False)
+    observed_identity = Column(String(300), nullable=True)
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_package_id", name="uq_package_acquisition_revocations_run"
+        ),
+        CheckConstraint(
+            "reason IN ('different_revision', 'removed')",
+            name="package_acquisition_revocations_reason_vocab",
+        ),
+        Index("ix_package_acquisition_revocations_system", "system_id"),
+    )
+
+
 class CveHostMatch(Base):  # pylint: disable=too-few-public-methods
     """What a published CVE record says about one installed package of a host.
 

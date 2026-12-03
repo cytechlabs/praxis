@@ -20,6 +20,7 @@ import {
   LoadingState,
 } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
+import { ApplicationInstallations, AssessmentSummary } from './ApplicationInstallations';
 import {
   type ApplicationMapping,
   blockedReason,
@@ -162,7 +163,18 @@ const CandidateRow: React.FC<{ c: UpdateCandidate }> = ({ c }) => (
           <div className="mt-1 text-xs text-content-muted">{blockedReason(c)}</div>
         </>
       )}
-      <div className="mt-1 text-xs text-content-subtle">Update only, no fix claimed</div>
+      {c.application?.assessment && (
+        <div className="mt-2">
+          <AssessmentSummary assessment={c.application.assessment} />
+        </div>
+      )}
+      <div className="mt-1 text-xs text-content-subtle" data-testid="fix-claim">
+        {c.fix_claim.claimed
+          ? `Fix claimed from vendor records: fixed in ${c.fix_claim.fixed_version ?? 'the offered version'}${
+              c.fix_claim.cves?.length ? ` (${c.fix_claim.cves.join(', ')})` : ''
+            }`
+          : 'Update only, no fix claimed'}
+      </div>
     </td>
   </tr>
 );
@@ -319,6 +331,8 @@ const RepositoryUpdates: React.FC<Props> = ({ isAdmin }) => {
           )}
         </CardBody>
       </Card>
+
+      <ApplicationInstallations mappings={mappings} />
 
       <Card>
         <CardHeader>Repositories seen on hosts</CardHeader>

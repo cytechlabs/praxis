@@ -118,3 +118,33 @@ def rpm_identity(
     if epoch is None or not version_release or not arch:
         return None
     return f"{epoch}:{version_release}.{arch}"
+
+
+_DEB_EPOCH_RE = re.compile(r"^(\d+):(.+)$")
+
+
+def deb_identity(version: Optional[str], arch: Optional[str]) -> Optional[str]:
+    """The exact identity of an installed Debian package in the same
+    ``epoch:version.arch`` form as an RPM: the epoch dpkg prints inside the
+    version (none means zero), the rest of the version and the architecture.
+    None when the version or architecture is not recorded."""
+    if not version or not arch:
+        return None
+    found = _DEB_EPOCH_RE.match(version.strip())
+    epoch, rest = (int(found.group(1)), found.group(2)) if found else (0, version)
+    return rpm_identity(epoch, rest, arch)
+
+
+def package_identity(
+    package_type: Optional[str],
+    epoch: Optional[int],
+    version: Optional[str],
+    arch: Optional[str],
+) -> Optional[str]:
+    """The exact installed identity a recorded install origin is bound to."""
+    manager = package_manager_for_type(package_type)
+    if manager == MANAGER_RPM:
+        return rpm_identity(epoch, version, arch)
+    if manager == MANAGER_APT:
+        return deb_identity(version, arch)
+    return None

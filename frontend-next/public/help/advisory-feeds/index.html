@@ -351,6 +351,7 @@
 <li><strong>CVE records:</strong> one record, a list of records, or an object with a <code>records</code> list, in CVE Record Format 5. At most 5000 records and 32 MiB in one file.</li>
 </ul>
 <p>An import goes through the same parse, bounds, apply, provenance and audit path as a refresh. It is recorded as a manual run, its rows are marked as imported, the same-document and older-catalog rules apply, and it does not move a refresh’s position. An unusable document is refused before anything is stored. The API is <code>POST /patch/advisories/feeds/{source_kind}/import</code> with the JSON document as the body. KEV entries and CVE records can be listed, by any signed-in user, at <code>/patch/advisories/enrichment</code>; a host’s own matches follow the caller’s fleet scope.</p>
+<p>Vendor patch release notices are not a feed of this page. They corroborate a vendor’s CVE records for an application mapping and are loaded separately by an administrator or maintainer; see <a href="/help/third-party-updates#official-release-notices">third-party repository updates</a>.</p>
 <h3 id="scope-options">Scope options</h3>
 
 

@@ -19,7 +19,7 @@ Discovery adds no new scan. It reads the host's package inventory and the availa
 | Holds and pins | **Held** when the package is held on the host. **Pinned** when an APT pin priority of 1000 or more applies to the candidate. A hold blocks selection. A pin is shown for the operator's information. |
 | Selection | For a repository-path candidate, whether it can be selected for a patch plan and every reason it cannot. An ordinary update is labelled as such, with what the policy would say if its repository were trusted. |
 
-A candidate is shown as an **update only**. Praxis does not claim that it fixes a CVE. A fix is claimed only from a vendor-authored record in the shared advisory intake, which accepts Debian, Ubuntu and Red Hat sources, so a vendor repository candidate carries no fix claim today.
+A candidate is shown as an **update only**. Praxis claims that it fixes a CVE only from vendor-authored evidence: the shared advisory intake's Debian, Ubuntu and Red Hat sources and, for an application mapping with its own assessor (GitLab today), the vendor's CVE records corroborated by official release notices retrieved from the vendor (see [Self-managed GitLab](#self-managed-gitlab)). Every other vendor repository candidate carries no fix claim.
 
 When origin evidence is unavailable, for example because the host could not answer the repository query, the repository is shown as *Not reported*. A candidate on the repository path is then held back as unknown; an ordinary update is not affected. A scan that cannot collect the evidence still succeeds.
 
@@ -65,7 +65,7 @@ When a plan is created, each selected package records which path selected it (`r
 
 Where the installed revision came from is kept apart from where the candidate is offered.
 
-- **Known only when the package manager recorded it, for this exact identity.** DNF keeps the repository an installed package came from, and Praxis stores that (`dnf_from_repo`) bound to the epoch, version, release and architecture DNF reported. The record is dropped when the package is upgraded, and a failed, partial or omitted lookup leaves the origin unknown rather than reusing an earlier answer. APT keeps no such record, so an APT package's installed origin is **unknown**. Praxis never infers it from the installed version also appearing in a repository.
+- **Known only when the package manager recorded it, for this exact identity.** DNF keeps the repository an installed package came from, and Praxis stores that (`dnf_from_repo`) bound to the epoch, version, release and architecture DNF reported. The record is dropped when the package is upgraded, and a failed, partial or omitted lookup leaves the origin unknown rather than reusing an earlier answer. APT keeps no such record, so an APT package's installed origin is always **unknown** here. Praxis never infers it from the installed version also appearing in a repository: a package rebuilt locally or downloaded by hand under a version string a repository lists looks exactly the same, so a repository listing is an availability hint, never evidence of where the installed package came from. The one other source of acquisition evidence is a governed installation by Praxis itself, judged only by the GitLab assessor (see [Self-managed GitLab](#self-managed-gitlab)); it never relaxes this gate.
 - **Unknown or different needs review.** A repository candidate whose installed origin is unknown, or recorded as a different repository from the one now offering the update, is held back until an administrator has reviewed the trusted repository and set **Accept origin change** on it. That setting is per trusted repository, off by default, and audited. A candidate whose installed origin is recorded as the same repository passes without it.
 - **Checked again at dispatch.** For RPM the host is asked for DNF's current record, and the update stops if it differs from the one that was reviewed.
 
@@ -82,7 +82,7 @@ Four capabilities are reported separately because a product can support some and
 | Package update | May this candidate be applied as a package update in a patch plan. |
 | Verification | Can the result be confirmed afterwards, and from which evidence. |
 
-A capability is **supported**, **partial** or **unsupported**, and a partial or unsupported one states why. Verification currently compares the installed package version after the update. Running-version evidence that the core does not collect, such as a version manifest or a binary's reported version, is declared in the mapping for operators and is not read.
+A capability is **supported**, **partial** or **unsupported**, and a partial or unsupported one states why. Verification is on request and read-only. A mapping with a product assessor confirms the exact installed package revision and what the running service reports (see [Self-managed GitLab](#self-managed-gitlab)); for any other mapping it compares the installed package version after the update. Running-version evidence that the core does not collect, such as a version manifest or a binary's reported version, is declared in the mapping for operators and is not read.
 
 A candidate for a mapped package is **qualified** only when it passes two separate checks.
 
@@ -95,7 +95,7 @@ Mapping rules live in the mapping files, not in the interface. To add or change 
 
 ### Sources of fix and upgrade information
 
-Mappings reference vendor documentation for operators. Praxis does not fetch, store or redistribute any of it, so no license obligation attaches to the product.
+Mappings reference vendor documentation for operators. Praxis does not fetch, store or redistribute those pages. The one exception is the GitLab patch release feed, which Praxis reads only when an administrator or maintainer loads it, and keeps as structured facts (see [Official release notices](#official-release-notices)).
 
 | Product | Reference | Publisher | Cadence |
 |---|---|---|---|
@@ -103,6 +103,85 @@ Mappings reference vendor documentation for operators. Praxis does not fetch, st
 | Grafana | Security advisories and the upgrade guide | Grafana Labs | When a vulnerability is fixed, with no fixed schedule |
 
 Each reference is published by the vendor for public reading under the site's own terms. Check those terms before copying any of the content elsewhere.
+
+## Self-managed GitLab
+
+The GitLab mapping covers the official `gitlab-ce` and `gitlab-ee` Linux packages (APT and RPM). `gitlab-runner` is a separate component with its own releases, so it is listed but never produces a server finding. Container, Helm and source installations leave no package behind and are reported as **not observed**, never as absent.
+
+### What a host shows
+
+Each GitLab server reports its installed, offered and fixed versions, whether a vendor fix is offered, the route an update takes, the host checks that apply, and the result of the last verification. Open the application card under **Update > Repository Updates**, or read the same data from the API below.
+
+**Provenance** is judged for the installed package and for the offer, and both must be the official package of the edition before a vendor result is confirmed.
+
+- The installed package is **official** when the origin is known for exactly this revision and is the edition's official repository, and its release carries the edition marker (`-ce.N` or `-ee.N`). On RPM that is DNF's own record. APT records none, so an APT package is official only through a **governed installation** (see [Verification](#verification)): the installed revision is the one a governed Praxis run installed from the official repository, confirmed live by an operator-run check. A missing record, or one made for another revision, is **unknown**; any other repository, or a missing marker, is **unofficial**. Either leaves the result **insufficient evidence**, even when nothing is offered. A package that was installed or replaced any other way, including a package built locally under the same version string, stays unknown and no fix is claimed for it however the notices read; its candidate is still shown as an update.
+- The offer is official when its release carries the same marker and every repository that offers it is that edition's official repository. A repository trust entry is a separate gate and is not provenance.
+
+**Vendor fix evidence** has two parts that must agree.
+
+1. The vendor's own CVE records, already held by the advisory enrichment (see [advisory feeds](advisory-feeds.md)). The editions a record affects come from the vendor's wording ("GitLab CE/EE", "GitLab EE"); a record that does not say is never assumed to apply to an edition. The offered release must be outside every affected range of every record for the installed edition, including a later range in the same series.
+2. The official release notice (below). A fix is claimed only when a held notice announces the offered version for the edition and every in-scope record is matched by a notice entry that names the same editions and puts the installed and the offered release on the same side of its ranges.
+
+The states are **fix offered** (claimed only with both parts and official provenance), **repository lag** (the vendor fixed the branch in a release the repository does not offer, or the offer is not newer than the installed release or is below the fix), **no vendor finding**, **no fix for this branch**, and **insufficient evidence**. A missing, unreadable or conflicting piece of evidence is always insufficient evidence, never a clean answer.
+
+### Official release notices
+
+GitLab announces each patch release in a public feed. Praxis reads it into structured facts per notice: the versions and editions announced, and for each security fix the CVE, severity, the editions the vendor names and the affected ranges. It keeps the notice link, each fix's heading and the one sentence that states what is affected, not the rest of the post.
+
+- **Retrieved or imported.** Only a notice that Praxis itself retrieved from the vendor's official address counts as the publisher's statement. An administrator or maintainer starts that retrieval once; it uses the guarded fetcher (validated address, no redirects, bounded size) and refuses in advisory offline mode. A document an operator uploads is unsigned and could say anything, so it is stored and counted as an **unverified import**, never used as evidence, and it can neither create nor replace a retrieved notice. A later retrieval of the same notice replaces an import. Nothing runs on a schedule, so the report shows how many retrieved notices are held, the newest publication date, when they were last loaded and how many unverified imports sit unused. With no retrieved notice, no fix is claimed.
+- **Dates are required.** An entry with a missing or invalid publication or revision date, or one dated more than a day in the future, is refused and reported. A stored notice is replaced only by a reading not dated before it, so a later load cannot roll it back.
+- **Loads are serialized.** Concurrent loads queue on a single writer, so racing loads of one notice store it once and the newest revision wins.
+- **Read narrowly.** The edition and ranges are prose, so a small grammar reads them (`GitLab CE/EE`, `GitLab EE/CE`, `GitLab EE`, `GitLab CE`; `from X prior to Y`, `before`). Anything it does not fully account for, such as a statement that names no edition, a range written another way ("up to 17.0.1"), or several CVEs in one section, is stored as ambiguous. An ambiguous statement neither confirms nor refutes a record. It does not hold results for a CVE whose vendor record puts neither the installed release, the offered release nor their series in an affected range and whose notice names no release in that series, since such a statement concerns other branches; it does when the record covers the host's branch.
+- **Checked at every boundary.** A record and its notice must name the same editions and agree on whether each range boundary either states is affected: each fixed release, the release just below it, each range start, and the installed and offered releases. A record that fixes 17.4 in 17.4.2 against a notice that says 17.4.3 disagrees, even when both put 17.4.1 inside and 17.4.4 outside. A disagreement over a CVE that affects the host holds the result at insufficient evidence and the fixed version is **withheld**, since the two sources cannot both be right.
+- **Notice-only CVEs.** A CVE a retrieved notice names for the host's edition with no imported record holds the result at insufficient evidence when its ranges include the installed or offered release. When its ranges cannot be read, it does so whenever its statement mentions, or its notice announces, a release in the installed or offered series. The 17.0.1 notice states CVE-2024-2874 as "all versions up to 16.10.6, versions 16.11 up to 16.11.3, and 17.0 up to 17.0.1", so a host moving from 17.0.0 to 17.0.1 is not corroborated until a record for it is imported.
+
+For example, the 17.4.2 notice states CVE-2024-9164 for GitLab EE only and CVE-2024-8970 for GitLab CE/EE. A Community Edition host moving from 17.4.1 to 17.4.2 is judged on CVE-2024-8970; an Enterprise Edition host on both. A notice that names a CVE for 17.4.1 with no edition stated, and no imported record, holds either host at insufficient evidence until the record is imported.
+
+### Route, prerequisites and guided upgrades
+
+- A patch or packaging update inside the installed release series, on a host declared single-node, is a **pinned package update**. Anything else is a **guided upgrade**: the ordered path lists every required stop the installed release has not reached and ends at the release the repository offers (installed 17.5.1 to offered 17.11.7 is 17.5.5, 17.8.7, 17.11.7). A stop above the offer is named as not yet offered, never as a step.
+- The installation shape is **declared** with the host tags `gitlab-single-node` or `gitlab-multi-node`, because Praxis sees packages, not roles. Without the single-node tag, or with both, the update is guided.
+- Immediately before an install the host is asked, read-only, whether every role runs locally, services are running, free space is above the policy floor on each data path, the readiness endpoint answers 200, there are no unfinished batched background migrations, and recent nonempty backup and configuration archives exist in the vendor's naming and default locations. Missing or ambiguous evidence refuses the install.
+
+### Verification
+
+**Check running version and health** on a host asks it, read-only, to prove four things. The result is recorded and shown, and an earlier result is pending again once a newer deployment arrives.
+
+1. **The exact package revision.** The package manager reports the installed revision, epoch included, and the package state must be installed (`dpkg` state `installed`, not removed or half-configured). It must equal the release the host should now run: a deployed `17.5.4-ce.1` is not confirmed by a host that still has `17.5.4-ce.0`, and `1:17.5.4-ce.0` is not `17.5.4-ce.0`. The epoch is preserved when it is not zero; an absent epoch and zero are the same.
+2. **Or fresh, exact inventory.** When the package manager does not answer, the inventory may stand in only if its audited revision equals the expected one exactly, the host's packages were last observed (`last_audited`) strictly after the latest deployment finished, and that latest observation is not in the future and is no older than 24 hours. The 24 hours run from the most recent scan, not from the deployment or from an earlier verification, so a fresh scan extends it. The inventory never replaces the checks below.
+3. **The running instance.** The local web process reports its own version and code revision, and both must equal the installed package and its code revision.
+4. **Health.** Every server role is running, the services that must restart have started after the code arrived, and the local readiness endpoint answers 200.
+
+Anything unknown leaves the result **pending**, a failed check makes it **failed**, and only all four make it **verified**. Verification is triggered by an operator; Praxis does not poll hosts for it.
+
+**Installed origin of an APT package.** A verified result that rested on the package manager's live answer also records where the installed package came from, but only when a governed run of Praxis put it there. The record binds to the host, package, architecture, edition and exact `epoch:version`, and requires all of this: the newest governed run of the package on the host succeeded; its plan approved that exact revision on the strict repository path, offered by exactly one fully known repository that is the edition's official repository (the dispatch checked that against the host immediately before installing, pinned to the exact version); the installed epoch, version and architecture are exactly the approved ones; and the latest inventory observation is strictly after the run finished, not in the future and no older than 24 hours (the limit is on that latest observation, so every scan renews it; it is not a limit on the time since the installation or the verification). A result that rested only on the inventory records nothing. The record is a separate evidence kind (`governed_install`), not the package manager's history.
+
+Every assessment checks it again, and it stops holding when the newest run of the package did not succeed, when a package operation was recorded for it after the run, when the installed revision or architecture is no longer the approved one, or when the latest inventory observation is older than the limit. A scan that sees a different revision clears it, and a later verification that cannot establish it clears it too. A departure is also withdrawn for good. When a scan, taken after the run finished, lists the package's architecture at another revision or does not list the package at all, Praxis records that against the run itself, not against the package row. The record survives the row being deleted and added again, and a later scan that finds the exact approved revision again, even with a passing live check, does not restore it: the verification reports that the run no longer vouches for what is installed. Only a newer successful governed installation of the package, which is a different run and is confirmed afresh by its own scan and live check, establishes the origin again. Absence counts only when the listing is complete: a scan whose package listing failed, exited nonzero, carried `dpkg-query` diagnostics, was clipped, did not run to its end or listed no packages at all is reported as a failed scan, keeps the stored inventory and withdraws nothing. A package dpkg lists as installed counts as installed whatever was selected for it (a hold, for example), and a held package is recorded as held. Only GitLab server packages that were installed by an eligible governed run are ever withdrawn, so a governed update of an unrelated package is never affected. A scan taken before or at the moment the run finished never withdraws anything.
+
+The check cannot see a package replaced out of band under the identical version string, which is why it needs a recent observation and a live confirmation, and why hosts upgraded another way stay unconfirmed until the next governed upgrade.
+
+### Endpoints and permissions
+
+Paths are under `/third-party-updates`. Reading is limited to the caller's fleet scope; changing needs the role shown.
+
+| Request | Who | What it does |
+|---|---|---|
+| `GET /applications/{mapping_id}/hosts` | Any signed-in user, hosts in their fleet scope | Per-host versions, assessment, verification state and `can_verify`, excluded components, coverage, and the release notice status |
+| `GET /systems/{id}/applications` | Access to the host | The same for one host |
+| `POST /systems/{id}/applications/{mapping_id}/verify` | Administrator or maintainer with access to the host | Runs the read-only verification and records it |
+| `GET /release-notices` | Any signed-in user | Retrieved notices held, newest publication, last loaded, unverified imports |
+| `POST /release-notices/gitlab/import` | Administrator or maintainer | Stores a patch release feed (Atom) from the request body, up to 16 MiB, with no network access, as an unverified import that is never used as evidence |
+| `POST /release-notices/gitlab/fetch` | Administrator or maintainer | Retrieves the official feed and stores it as the publisher's notices |
+
+`can_verify` is true only for a caller the verify request accepts, so the action is offered exactly to those who can use it. Verifications and notice loads are recorded in the audit trail (see the [audit schema](audit-schema.md)).
+
+### Limits of the GitLab support
+
+- An APT GitLab host is confirmed only after a governed Praxis upgrade and an operator-run verification; until then it is shown as unconfirmed and no fix is claimed for it. A package replaced out of band under the identical version string cannot be detected. RPM hosts are confirmed from DNF's record.
+- The release feed is not signed, so only a retrieval from the official address is trusted; a deployment that can only import a file gets no fix claims. Notices are prose read by a narrow grammar and loaded by an operator, so they can be out of date or ambiguous, and then hold results at insufficient evidence rather than confirming a fix.
+- Verification needs the host's local metrics and readiness endpoints, runs only when requested, and cannot see a multi-node installation's other roles.
+- Backups outside the vendor's default locations are not seen, and the free space floor is a Praxis policy value, not a vendor figure.
+- The disposable installation test covers one release pair of the Community Edition on Debian, not the RPM packages or Enterprise Edition.
 
 ## Selecting a candidate for a patch plan
 
