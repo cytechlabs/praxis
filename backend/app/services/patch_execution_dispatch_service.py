@@ -1114,6 +1114,7 @@ def _revalidate_candidates(
     system: System,
     selected_packages: List[PatchUpdatePlanSelectedPackage],
     dispatch_callable: DispatchCallable,
+    actor: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[int, List[Tuple[str, str]]]]:
     """Check the selected candidates again immediately before dispatch.
 
@@ -1240,11 +1241,25 @@ def _revalidate_candidates(
             if not found:
                 if entries is None:
                     entries = list_origin_trusts(db)
-                found.extend(
-                    _probe_candidate(
-                        system, sp, snapshot, version, entries, dispatch_callable
+                if candidates.has_host_check(snapshot):
+                    found.extend(
+                        candidates.qualify_for_dispatch(
+                            db,
+                            system,
+                            name=sp.package_name,
+                            version=version,
+                            snapshot=snapshot,
+                            entries=entries,
+                            run=dispatch_callable,
+                            actor=actor or {},
+                        )
                     )
-                )
+                else:
+                    found.extend(
+                        _probe_candidate(
+                            system, sp, snapshot, version, entries, dispatch_callable
+                        )
+                    )
                 spec = candidates.install_spec(
                     snapshot.get("package_manager") or "",
                     sp.package_name,
@@ -1710,6 +1725,7 @@ def _process_host(
         system=system,
         selected_packages=selected_packages,
         dispatch_callable=dispatch_callable,
+        actor={"user_id": actor_user_id, "username": actor_username, "ip": actor_ip},
     )
     if failures:
         execution_host.state = EXECUTION_HOST_STATE_FAILED

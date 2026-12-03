@@ -32,7 +32,7 @@ import csv
 import io
 import logging
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -109,6 +109,7 @@ from app.services import (
     patch_rollbacks_export_service,
     patch_scope,
     report_run_service,
+    tracked_operation_service,
 )
 from app.services.access_authorization_service import scoped_system_ids
 from app.services.patch_execution_service import PatchUpdateExecutionError
@@ -671,6 +672,38 @@ def cancel_patch_update_execution(
 # ---------------------------------------------------------------------------
 
 
+_DISPATCH_OUTCOME_FIELDS = (
+    "execution_id",
+    "wave_index",
+    "dispatched_count",
+    "succeeded_count",
+    "failed_count",
+    "no_pending",
+    "pause_reason",
+    "finalized_state",
+)
+
+
+def _dispatch_key(execution_id: int) -> Tuple[str, int]:
+    return ("dispatch_next", execution_id)
+
+
+@router.get(
+    "/{execution_id}/dispatch-next/operation",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_execution_scope("admin", "maintainer"))],
+)
+def get_patch_update_execution_dispatch_operation(
+    execution_id: int,
+    operation_id: Optional[str] = Query(
+        None, pattern=tracked_operation_service.OPERATION_ID_PATTERN
+    ),
+) -> Any:
+    """Whether a dispatch named by its caller is still running, and how it
+    ended. Without an id, the dispatch running now, if any."""
+    return tracked_operation_service.status(_dispatch_key(execution_id), operation_id)
+
+
 @router.post(
     "/{execution_id}/dispatch-next",
     response_model=PatchUpdateExecutionDispatchResult,
@@ -678,6 +711,9 @@ def cancel_patch_update_execution(
 )
 def dispatch_next_patch_update_execution(
     execution_id: int,
+    operation_id: Optional[str] = Query(
+        None, pattern=tracked_operation_service.OPERATION_ID_PATTERN
+    ),
     db: Session = Depends(get_db),
     current_user=Depends(require_role("admin", "maintainer")),
 ) -> Any:
@@ -685,16 +721,29 @@ def dispatch_next_patch_update_execution(
     execution. Slice 2: trigger-based, one batch per call. The
     response includes the refreshed execution detail so the
     operator UI can render the new state without a follow-up
-    round-trip."""
+    round-trip. A caller that names the request with
+    ``operation_id`` can read its outcome from
+    ``GET .../dispatch-next/operation`` if the answer does not
+    reach it; a second named request for the execution is refused
+    while one runs."""
     try:
-        summary = patch_execution_dispatch_service.dispatch_next_batch(
-            db,
-            execution_id,
-            actor_user_id=current_user.id,
-            actor_username=getattr(current_user, "username", None),
-        )
-    except PatchUpdateExecutionError as exc:
-        raise _error_to_http(exc) from exc
+        with tracked_operation_service.operation(
+            _dispatch_key(execution_id), operation_id
+        ) as outcome:
+            try:
+                summary = patch_execution_dispatch_service.dispatch_next_batch(
+                    db,
+                    execution_id,
+                    actor_user_id=current_user.id,
+                    actor_username=getattr(current_user, "username", None),
+                )
+            except PatchUpdateExecutionError as exc:
+                raise _error_to_http(exc) from exc
+            outcome({name: getattr(summary, name) for name in _DISPATCH_OUTCOME_FIELDS})
+    except tracked_operation_service.OperationRefused as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
 
     execution = patch_execution_service.get_execution(db, execution_id)
     return {

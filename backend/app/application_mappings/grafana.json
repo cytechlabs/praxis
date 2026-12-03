@@ -57,7 +57,7 @@
   ],
   "version": {
     "scheme": "dotted-numeric",
-    "upstream_pattern": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)",
+    "upstream_pattern": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)(?=$|-\\d|\\^security_)",
     "supported_range": {
       "min": "10.0.0",
       "max_exclusive": "14.0.0"
@@ -67,7 +67,7 @@
     {
       "kind": "shared_intake",
       "name": "Vendor CVE records imported through Patch Advisories",
-      "description": "A candidate from a trusted vendor repository is shown as an update with no claimed CVE fix. A fix claim is made only from a vendor-authored record in the shared advisory intake; the intake accepts Debian, Ubuntu and Red Hat sources only, so none applies to this product yet."
+      "description": "A candidate from the vendor's stable repository is shown as an update. A fix claim is made only when vendor-authored CVE records, retrieved from the CVE List as structured CVE records from the vendor's own CVE numbering authority, place the installed release in an affected range for its edition and series, the offered release is in that series, at or above the vendor fix and outside every affected range, every applicable record can be settled and the installed and offered releases are verified as the vendor's stable releases. The Debian, Ubuntu and Red Hat advisory intake does not apply to this product."
     },
     {
       "kind": "vendor_reference",
@@ -78,6 +78,36 @@
       "redistribution": "Not redistributed. Link only.",
       "cadence": "Published when a vulnerability is fixed, with no fixed schedule.",
       "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "Grafana installation on Debian or Ubuntu",
+      "url": "https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/",
+      "publisher": "Grafana Labs",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor as packaging changes.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "Grafana installation on RHEL or Fedora",
+      "url": "https://grafana.com/docs/grafana/latest/setup-grafana/installation/redhat-rhel-fedora/",
+      "publisher": "Grafana Labs",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor as packaging changes.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "Grafana upgrade guide",
+      "url": "https://grafana.com/docs/grafana/latest/upgrade-guide/",
+      "publisher": "Grafana Labs",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor with each release series.",
+      "ingested": false
     }
   ],
   "upgrade_constraints": {
@@ -85,7 +115,7 @@
     "major_upgrade": "guided_only",
     "required_stops": [],
     "reference": "https://grafana.com/docs/grafana/latest/upgrade-guide/",
-    "cross_series": "allow"
+    "cross_series": "guided_only"
   },
   "running_version_evidence": [
     {
@@ -95,10 +125,10 @@
       "description": "Installed package version from the host inventory"
     },
     {
-      "id": "server_version",
+      "id": "server_health",
       "kind": "host_command",
-      "collected": false,
-      "description": "The grafana server binary reports its version. Declared for operators; the core does not run it."
+      "collected": true,
+      "description": "On request, read-only commands report the service state and its listener, the installed version file, the time the code reached the host and the service started, and the version and database state the running server reports on its local health endpoint. Verified requires the running server to report the installed release; the package alone leaves verification pending."
     }
   ],
   "capabilities": {
@@ -107,14 +137,214 @@
     },
     "guided_upgrade": {
       "status": "partial",
-      "reason": "Major version upgrades are never qualified for an automated update and are left to the operator."
+      "reason": "The reasons, general steps and the vendor upgrade guide are listed. The operator performs the upgrade; plugin updates and database migrations are not carried out or tracked."
     },
     "package_update": {
-      "status": "supported"
+      "status": "partial",
+      "reason": "A package update only for a patch release or security build inside one series of a single-instance installation with the packaged SQLite file and a passing host check of that offer, including installed files that match the vendor's authenticated artifact (or, on APT, a governed installation), and an offer from the vendor's stable repository. APT still needs the origin change accepted for the repository. A match shows what is installed, not how it got there. Everything else is a guided upgrade."
     },
     "verification": {
       "status": "partial",
-      "reason": "Verification compares the installed package version after the update. The running version is not read."
+      "reason": "The package manager must report the exact package revision that should now be installed (or a fresh audited inventory must), the packaged binary must run as the service, started after the new code arrived and owning the local listener, and the local health endpoint must report the installed release with a healthy database. Dashboards, data sources and plugins are not checked, and a server listening elsewhere than the packaged local address is not verified."
+    }
+  },
+  "non_server_components": [
+    {
+      "manager": "apt",
+      "name": "alloy",
+      "role": "telemetry collector",
+      "reason": "Grafana Alloy collects and forwards telemetry and is released and patched separately. A host that carries only Alloy has no Grafana server, so it is excluded from server findings."
+    },
+    {
+      "manager": "rpm",
+      "name": "alloy",
+      "role": "telemetry collector",
+      "reason": "Grafana Alloy collects and forwards telemetry and is released and patched separately. A host that carries only Alloy has no Grafana server, so it is excluded from server findings."
+    },
+    {
+      "manager": "apt",
+      "name": "grafana-agent",
+      "role": "telemetry agent",
+      "reason": "Grafana Agent collects and forwards telemetry and is a separate product. A host that carries only the agent has no Grafana server, so it is excluded from server findings."
+    },
+    {
+      "manager": "rpm",
+      "name": "grafana-agent",
+      "role": "telemetry agent",
+      "reason": "Grafana Agent collects and forwards telemetry and is a separate product. A host that carries only the agent has no Grafana server, so it is excluded from server findings."
+    },
+    {
+      "manager": "apt",
+      "name": "grafana-agent-flow",
+      "role": "telemetry agent",
+      "reason": "Grafana Agent in flow mode is a separate product. A host that carries only the agent has no Grafana server, so it is excluded from server findings."
+    },
+    {
+      "manager": "rpm",
+      "name": "grafana-agent-flow",
+      "role": "telemetry agent",
+      "reason": "Grafana Agent in flow mode is a separate product. A host that carries only the agent has no Grafana server, so it is excluded from server findings."
+    }
+  ],
+  "assessor": "grafana",
+  "assessor_config": {
+    "editions": {
+      "enterprise": {
+        "label": "Grafana Enterprise",
+        "repositories": {
+          "apt": [
+            "https://apt.grafana.com"
+          ],
+          "rpm": [
+            "grafana"
+          ]
+        }
+      },
+      "oss": {
+        "label": "Grafana OSS",
+        "repositories": {
+          "apt": [
+            "https://apt.grafana.com"
+          ],
+          "rpm": [
+            "grafana"
+          ]
+        }
+      }
+    },
+    "release": {
+      "apt": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)(?:-(?P<security>\\d{2}))?$",
+      "rpm": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)(?:\\^security_(?P<security>\\d{2}))?-\\d+$"
+    },
+    "channels": {
+      "apt": [
+        "stable/main"
+      ]
+    },
+    "rpm_repository": "grafana",
+    "rpm_location_base": "https://rpm.grafana.com/",
+    "vendor_records": {
+      "assigners": [
+        "GRAFANA"
+      ],
+      "vendors": [
+        "Grafana",
+        "Grafana Labs"
+      ],
+      "products": {
+        "Grafana OSS": [
+          "oss"
+        ],
+        "grafana/grafana": [
+          "oss"
+        ],
+        "Grafana Enterprise": [
+          "enterprise"
+        ],
+        "grafana/grafana-enterprise": [
+          "enterprise"
+        ],
+        "Grafana OSS and Enterprise": [
+          "oss",
+          "enterprise"
+        ]
+      },
+      "shared_product": "Grafana",
+      "shared_product_edition": "oss"
+    },
+    "topology": {
+      "single_node_tag": "grafana-single-instance",
+      "multi_node_tag": "grafana-clustered"
+    },
+    "prerequisites": {
+      "min_free_bytes": 2147483648,
+      "free_space_paths": [
+        "/usr/share/grafana",
+        "/var/lib/grafana"
+      ],
+      "backup_dir": "/var/backups/grafana",
+      "backup_max_age_hours": 24,
+      "backup_max_clock_skew_seconds": 300
+    },
+    "artifact": {
+      "tree": "/usr/share/grafana",
+      "optional_prefixes": [
+        "/usr/share/doc/",
+        "/usr/share/man/"
+      ],
+      "repositories": {
+        "apt": {
+          "base": "https://apt.grafana.com/",
+          "suite": "stable",
+          "component": "main"
+        },
+        "rpm": {
+          "base": "https://rpm.grafana.com/"
+        }
+      },
+      "signing_fingerprints": [
+        "B53AE77BADB630A683046005963FA27710458545"
+      ],
+      "signing_key": [
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+        "",
+        "mQGNBGTnhmkBDADUE+SzjRRyitIm1siGxiHlIlnn6KO4C4GfEuV+PNzqxvwYO+1r",
+        "mcKlGDU0ugo8ohXruAOC77Kwc4keVGNU89BeHvrYbIftz/yxEneuPsCbGnbDMIyC",
+        "k44UOetRtV9/59Gj5YjNqnsZCr+e5D/JfrHUJTTwKLv88A9eHKxskrlZr7Un7j3i",
+        "Ef3NChlOh2Zk9Wfk8IhAqMMTferU4iTIhQk+5fanShtXIuzBaxU3lkzFSG7VuAH4",
+        "CBLPWitKRMn5oqXUE0FZbRYL/6Qz0Gt6YCJsZbaQ3Am7FCwWCp9+ZHbR9yU+bkK0",
+        "Dts4PNx4Wr9CktHIvbypT4Lk2oJEPWjcCJQHqpPQZXbnclXRlK5Ea0NVpaQdGK+v",
+        "JS4HGxFFjSkvTKAZYgwOk93qlpFeDML3TuSgWxuw4NIDitvewudnaWzfl9tDIoVS",
+        "Bb16nwJ8bMDzovC/RBE14rRKYtMLmBsRzGYHWd0NnX+FitAS9uURHuFxghv9GFPh",
+        "eTaXvc4glM94HBUAEQEAAbQmR3JhZmFuYSBMYWJzIDxlbmdpbmVlcmluZ0BncmFm",
+        "YW5hLmNvbT6JAdQEEwEKAD4CGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AWIQS1",
+        "Oud7rbYwpoMEYAWWP6J3EEWFRQUCaKhvPQUJB4NP1AAKCRCWP6J3EEWFRUjOC/9Y",
+        "dWOWJLJVKzLx8uv5YVzebyw15HevhKahbznJX5fHnE8irjkiPFltVEZ4T37s5afR",
+        "GBEJnR1UFd80s7jzwbuoZh/zEB3jN8q50g64AznuzDa0PWKzaY7Tgkssx3+hs6TS",
+        "vIwV4z8T7f56lDudeHxHXx+htRnZ3ebKNPCJS7+G12GF6W3C3znpdjgvhVUB0uxd",
+        "+42V0fRqk2GLNZeKS9988fi5dYRAy9Ozwced7ByCFjde9FBgUtrH3mG1/ibzLEh0",
+        "4k02nYjc8mrH32t4UCWpxQEJ1vZA2vT2HN3/cH/4uyFdyU6OHkMyMbz6lmeXe71d",
+        "F5hOB4+/RP6Ndyj7ViRNDbm70NRBaFne/+YOJvmMfJTCh7YbF5qEn1ihGkJJ0ohE",
+        "u2IB+EGEhyiDm8SIsj1uMw7n17iIPNtbsU5GgnmLtfguP/WbwKV2UeuxTpiOeYb6",
+        "blDwRlh48uHMlA5HBW+487Jktw3iPj1IKhdtAC9CU3xAvzDcseMbgmM6Xj2bSQG5",
+        "AY0EZOeGaQEMALNIFUricEIwtZiX7vSDjwxobbqPKqzdek8x3ud0CyYlrbGHy0k+",
+        "FDEXstjJQQ1s9rjJSu3sv5wyg9GDAUH3nzO976n/ZZvKPti3p2XU2UFx5gYkaaFV",
+        "D56yYxqGY0YU5ft6BG+RUz3iEPg3UBUzt0sCIYnG9+CsDqGOnRYIIa46fu2/H9Vu",
+        "8JvvSq9xbsK9CfoQDkIcoQOixPuI4P7eHtswCeYR/1LUTWEnYQWsBCf57cEpzR6t",
+        "7mlQnzQo9z4i/kp4S0ybDB77wnn+isMADOS+/VpXO+M7Zj5tpfJ6PkKch3SGXdUy",
+        "3zht8luFOYpJr2lVzp7n3NwB4zW08RptTzTgFAaW/NH2JjYI+rDvQm4jNs08Dtsp",
+        "nm4OQvBA9Df/6qwMEOZ9i10ixqk+55UpQFJ3nf4uKlSUM7bKXXVcD/odq804Y/K4",
+        "y3csE059YVIyaPexEvYSYlHE2odJWRg2Q1VehmrOSC8Qps3xpU7dTHXD74ZpaYbr",
+        "haViRS5v/lCsiwARAQABiQG8BBgBCgAmAhsMFiEEtTrne622MKaDBGAFlj+idxBF",
+        "hUUFAmiobzkFCQeDT9AACgkQlj+idxBFhUVsmQwA0PA/zd7NqtnZ/Z8857gp2Wq2",
+        "/e4EX8nRjsW2ZlrZfbU5oMQv9OZZ4z1UjIKEUV+TnCwXEKXTMJomdekQSSayVVx/",
+        "u5w+0YM8gRuQGrG8hW0GRR8sHIeuwBFlyQrlwxUwXvDOPDYyieETjaQqMucupIKo",
+        "IPm3CjFySvfizvSWUVSWBnGmQfpv6OiGYawvwfewcQHUdLMgWN3lYlzGQJL4+OMm",
+        "7XcB8VNTa586Q00fmjDfktHYvGpmhqr3gsd4gS3AjTk0zI65qXBRJkdqVnwUrMUD",
+        "8TcxXYNXf90mhR0NWkLmp6kBYiW8+QY6ndMmRVpodg1A87qgMYaZUAAlxCS4XKTU",
+        "r+/YMDYOWgLN6i4UeYG/3/hsnAEHm5ITojfh6cLfdlhjohFTnD0IYw3AsNJXRzKB",
+        "1g5FTBKLLLIdXgS/3rWV1qjAd3drQVIMCku6HKl/vT4ftrBHeSyV7eLwOYbe3/bw",
+        "8VMx+lmMheD8/qJMia1om0iBBRSXRjY//f+Lllqm",
+        "=TH3J",
+        "-----END PGP PUBLIC KEY BLOCK-----"
+      ]
+    },
+    "runtime": {
+      "service": "grafana-server",
+      "executable": "/usr/share/grafana/bin/grafana",
+      "version_file": "/usr/share/grafana/VERSION",
+      "config_file": "/etc/grafana/grafana.ini",
+      "data_dir": "/var/lib/grafana",
+      "database_file": "/var/lib/grafana/grafana.db",
+      "plugins_dir": "/var/lib/grafana/plugins",
+      "port": 3000,
+      "health_url": "http://127.0.0.1:3000/api/health"
+    },
+    "host_check": {
+      "max_age_hours": 24
+    },
+    "verification": {
+      "inventory_max_age_hours": 24
     }
   }
 }

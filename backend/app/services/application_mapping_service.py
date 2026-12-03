@@ -784,8 +784,9 @@ def qualify_update(
         result.update(
             code="cross_series_guided",
             reason=(
-                "moving to another release series is a guided upgrade: background "
-                "migrations must finish before the next step and Praxis cannot observe them"
+                "moving to another release series is a guided upgrade: its "
+                "migrations must finish before any further step and Praxis cannot "
+                "observe them"
             ),
         )
         return result

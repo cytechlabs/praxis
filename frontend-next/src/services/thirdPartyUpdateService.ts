@@ -6,6 +6,12 @@
  * Every route goes through the `/api/backend/...` proxy prefix.
  */
 import { apiFetch, formatApiError } from '../utils/api';
+import {
+  followOperation,
+  type FollowOptions,
+  type OperationRecord,
+  runTrackedOperation,
+} from './trackedOperation';
 import { PackageScope, scopeSearchParams } from './packageScope';
 
 const BASE = '/api/backend/third-party-updates';
@@ -99,6 +105,30 @@ export interface NoticeReview {
   problems: Array<{ cve_id: string | null; reason: string }>;
 }
 
+/** The comparison of the installed files with the vendor's authenticated artifact. */
+export interface ArtifactEvidence {
+  state: 'pass' | 'fail' | 'unknown';
+  package?: string;
+  version?: string | null;
+  architecture?: string | null;
+  sha256?: string;
+  /** Fingerprint of the vendor key that signed the repository metadata. */
+  signed_by?: string;
+  files_compared?: number;
+  difference_count?: number;
+  /** At most the first few departures from the artifact. */
+  differences?: string[];
+  /** Declared configuration files that differ; reported and not judged. */
+  configuration_differences?: string[];
+}
+
+/** How the installed package reached the host, which is separate from what it is. */
+export interface AcquisitionHistory {
+  state: 'governed_installation' | 'repository_id_recorded' | 'not_recorded';
+  repository?: string | null;
+  reason: string;
+}
+
 /** What the vendor's own records say about the installed release and its fix. */
 export interface VendorEvidence {
   state: FixState;
@@ -121,12 +151,18 @@ export interface VendorEvidence {
     installed?: {
       status: 'official' | 'unknown' | 'unofficial';
       repository?: string | null;
-      /** How the origin is known: the package manager's record or a governed installation. */
-      evidence?: 'dnf_from_repo' | 'governed_install' | null;
+      /** How the package is known: the package manager's record, a governed installation
+       * or a match of its files with the official artifact. */
+      evidence?: 'dnf_from_repo' | 'governed_install' | 'official_artifact' | null;
+      /** What an official verdict rests on, for products that identify by artifact. */
+      basis?: 'artifact_identity' | 'governed_installation';
       reason: string;
     };
     /** Provenance of the offered release. */
-    offered?: { status: 'official' | 'unofficial' | 'none'; reason: string };
+    offered?: { status: 'official' | 'unconfirmed' | 'unofficial' | 'none'; reason: string };
+    /** Present for products that report identity and acquisition history apart. */
+    acquisition?: AcquisitionHistory;
+    artifact?: ArtifactEvidence | null;
   } | null;
   findings: Array<{
     cve_id: string;
@@ -158,6 +194,23 @@ export interface InstallationCoverage {
   unknown: Array<{ type: string; status: 'unknown'; reason: string }>;
 }
 
+export type HostCheckState = 'required' | 'passed' | 'failed' | 'unknown';
+
+/**
+ * The recorded read-only check of one installation and pinned offer. `required`
+ * means no recorded check applies to what is installed and offered now.
+ */
+export interface HostCheck {
+  state: HostCheckState;
+  reason: string | null;
+  offered_version: string;
+  checked_at: string | null;
+  expires_at: string | null;
+  checks: Array<{ id: string; status: 'pass' | 'fail' | 'unknown'; detail: string }>;
+  /** The id of a check running now, for callers who may run one. */
+  running_operation?: string;
+}
+
 /** The product assessment an application mapping's assessor adds to a candidate or host. */
 export interface ApplicationAssessment {
   role?: string;
@@ -165,6 +218,8 @@ export interface ApplicationAssessment {
   vendor: VendorEvidence;
   topology: { state: string; detail: string };
   prerequisites: PrerequisiteCheck[];
+  /** Present for products with a host check, when an update is offered. */
+  host_check?: HostCheck | null;
   route: UpdateRoute;
   guided_upgrade: GuidedUpgrade | null;
   coverage: InstallationCoverage;
@@ -449,6 +504,50 @@ export async function fetchReleaseNotices(): Promise<{
   const res = await apiFetch(`${BASE}/release-notices/gitlab/fetch`, { method: 'POST' });
   await expectOk(res, 'fetch release notices failed');
   return res.json();
+}
+
+const hostCheckUrl = (systemId: number, mappingId: string) =>
+  `${BASE}/systems/${systemId}/applications/${encodeURIComponent(mappingId)}/host-check`;
+
+const hostCheckRead =
+  (systemId: number, mappingId: string) =>
+  async (operationId?: string): Promise<OperationRecord> => {
+    const query = operationId ? `?operation_id=${operationId}` : '';
+    const res = await apiFetch(`${hostCheckUrl(systemId, mappingId)}/operation${query}`);
+    await expectOk(res, 'read host check outcome failed');
+    return res.json();
+  };
+
+/**
+ * Run the read-only checks an offered update depends on and record the result.
+ * A check that outlasts the request is followed through its operation record.
+ */
+export async function checkApplicationHost(
+  systemId: number,
+  mappingId: string,
+  options: FollowOptions = {},
+): Promise<{ state: HostCheckState }> {
+  return runTrackedOperation<{ state: HostCheckState }>(
+    {
+      send: (operationId) =>
+        apiFetch(`${hostCheckUrl(systemId, mappingId)}?operation_id=${operationId}`, {
+          method: 'POST',
+        }),
+      read: hostCheckRead(systemId, mappingId),
+      reject: (res) => expectOk(res, 'host check failed'),
+    },
+    options,
+  );
+}
+
+/** Follow a host check that is already running, without asking for another. */
+export async function followHostCheck(
+  systemId: number,
+  mappingId: string,
+  operationId: string,
+  options: FollowOptions = {},
+): Promise<{ state: HostCheckState }> {
+  return followOperation(hostCheckRead(systemId, mappingId), operationId, options);
 }
 
 /** Run the read-only running-version and health check on a host and record it. */

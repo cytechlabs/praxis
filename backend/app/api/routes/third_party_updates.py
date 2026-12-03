@@ -17,6 +17,12 @@
   as such.
 * ``POST /systems/{id}/applications/{mapping_id}/verify``: read-only check on the
   host that the updated application runs the installed version and is healthy.
+* ``POST /systems/{id}/applications/{mapping_id}/host-check``: the read-only
+  checks an offered application update depends on, including the comparison of
+  the installed files with the vendor's authenticated artifact where the
+  product makes it. The backend fetches that artifact while the request waits.
+  A caller that names the request with ``operation_id`` can read its outcome
+  from ``GET .../host-check/operation`` if the answer does not reach it.
 * ``GET /release-notices``: the official vendor release notices held and how
   current they are.
 * ``POST /release-notices/gitlab/import`` and ``POST /release-notices/gitlab/fetch``:
@@ -30,7 +36,7 @@ Mounted at ``/third-party-updates``.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
@@ -53,6 +59,7 @@ from app.db.session import get_db
 from app.services import application_mapping_service as mappings
 from app.services import patch_execution_dispatch_service as dispatch
 from app.services import third_party_update_service as discovery
+from app.services import tracked_operation_service as tracked
 from app.services import update_origin_service as origins
 from app.services import vendor_release_notice_service as release_notices
 from app.services.access_authorization_service import resolve_package_scope_ids
@@ -73,10 +80,26 @@ def _actor(user: User, request: Optional[Request]) -> Dict[str, Any]:
 VERIFY_ROLES = ("admin", "maintainer")
 
 
+def _host_check_key(system_id: int, mapping_id: str) -> Tuple[str, int, str]:
+    return ("host_check", system_id, mapping_id)
+
+
+def _mark_running_checks(system_id: int, items: List[Dict[str, Any]]) -> None:
+    """Name a host check that is still running, so that a page opened meanwhile
+    follows it instead of asking for another. Only to those who may run one."""
+    for item in items:
+        shown = (item.get("assessment") or {}).get("host_check")
+        if shown is None or not item.get("can_verify"):
+            continue
+        running = tracked.running_id(_host_check_key(system_id, item["mapping_id"]))
+        if running:
+            shown["running_operation"] = running
+
+
 def _mark_verifiable(items: List[Dict[str, Any]], user: User) -> None:
     """Say, per server installation, whether this caller may run the verify
-    action. The hosts listed are already inside the caller's fleet scope, so the
-    remaining gate is the global role the verify route requires."""
+    action and the host check. The hosts listed are already inside the caller's
+    fleet scope, so the remaining gate is the global role both routes require."""
     allowed = any(role in VERIFY_ROLES for role in get_user_roles(user))
     for item in items:
         if item.get("role") != "excluded_component":
@@ -310,6 +333,7 @@ def list_application_hosts(
         raise HTTPException(status_code=404, detail="Application mapping not found")
     for host in report["servers"]:
         _mark_verifiable(host["items"], current_user)
+        _mark_running_checks(host["system_id"], host["items"])
     return report
 
 
@@ -367,7 +391,61 @@ def list_system_applications(
     system = _require_system(db, system_id)
     items = discovery.describe_applications(db, system)
     _mark_verifiable(items, current_user)
+    _mark_running_checks(system_id, items)
     return items
+
+
+@router.post(
+    "/systems/{system_id}/applications/{mapping_id}/host-check",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_system_access("admin", "maintainer"))],
+)
+def check_system_application_host(
+    request: Request,
+    system_id: int = Path(...),
+    mapping_id: str = Path(..., max_length=64),
+    operation_id: Optional[str] = Query(None, pattern=tracked.OPERATION_ID_PATTERN),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Read-only checks on the host of what the offered application update
+    depends on. The result is recorded for this installation and pinned offer;
+    without a passing one the update stays a guided upgrade."""
+    system = _require_system(db, system_id)
+    try:
+        with tracked.operation(
+            _host_check_key(system_id, mapping_id), operation_id
+        ) as outcome:
+            try:
+                checked = discovery.check_application_host(
+                    db,
+                    system,
+                    mapping_id,
+                    run=lambda host, argv: dispatch.default_dispatch(db, host, argv),
+                    actor=_actor(current_user, request),
+                )
+            except discovery.VerificationError as exc:
+                code = 404 if exc.code == "unsupported" else 409
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
+            outcome({"state": checked["state"]})
+    except tracked.OperationRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return checked
+
+
+@router.get(
+    "/systems/{system_id}/applications/{mapping_id}/host-check/operation",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_system_access("admin", "maintainer"))],
+)
+def get_system_application_host_check_operation(
+    system_id: int = Path(...),
+    mapping_id: str = Path(..., max_length=64),
+    operation_id: Optional[str] = Query(None, pattern=tracked.OPERATION_ID_PATTERN),
+) -> Any:
+    """Whether a host check named by its caller is still running, and how it
+    ended. Without an id, the check running now, if any."""
+    return tracked.status(_host_check_key(system_id, mapping_id), operation_id)
 
 
 @router.post(

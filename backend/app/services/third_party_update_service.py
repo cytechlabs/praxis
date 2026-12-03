@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session, object_session
 
 from ..db.models import Package, PackageUpdate, System, UpdateOriginTrust
 from . import application_mapping_service as mappings
-from . import gitlab_update_service
+from . import gitlab_update_service, grafana_update_service
 from . import package_version_compare as native
 from . import update_origin_service as origins
 
@@ -82,6 +82,7 @@ BLOCK_IDENTITY_ADDED = "identity_added"
 BLOCK_IDENTITY_MISSING = "identity_missing"
 BLOCK_NOT_APPROVED = "identity_not_approved"
 BLOCK_INCOMPLETE_ORIGIN = "incomplete_origin_evidence"
+BLOCK_ARTIFACT = "installed_artifact_unverified"
 BLOCK_GOVERNANCE_CHANGED = "governance_changed"
 
 
@@ -124,12 +125,28 @@ def metadata_state(
 # Product-specific assessors, by the name a mapping gives them. An assessor reads
 # inventory and stored evidence, adds blockers the generic checks cannot know,
 # and builds the read-only host checks that run before an install.
-_ASSESSORS = {"gitlab": gitlab_update_service}
+_ASSESSORS = {"gitlab": gitlab_update_service, "grafana": grafana_update_service}
 
 
 def _assessor(doc: Dict[str, Any]) -> Any:
     name = doc.get("assessor")
     return _ASSESSORS.get(name) if name else None
+
+
+def revoke_changed_acquisitions(
+    db: Session,
+    system_id: int,
+    inventory: Sequence[Dict[str, Any]],
+    *,
+    observed_at: datetime,
+    complete: bool,
+) -> None:
+    """Have every assessor withdraw the governed installations of its own
+    application that this listing shows the host has left."""
+    for assessor in _ASSESSORS.values():
+        assessor.revoke_changed_acquisitions(
+            db, system_id, inventory, observed_at=observed_at, complete=complete
+        )
 
 
 def _application(
@@ -881,7 +898,7 @@ def probe_argvs(
     offered NEVRA with its repository id.
     """
     base = _base_probe_argvs(manager, name, snapshot)
-    extra = _assessor_argvs(snapshot)
+    extra = _assessor_argvs(name, snapshot)
     if base is None or extra is None:
         return None
     return base + extra
@@ -896,7 +913,7 @@ def _assessor_for(snapshot: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
     return _assessor(doc), doc
 
 
-def _assessor_argvs(snapshot: Dict[str, Any]) -> Optional[List[List[str]]]:
+def _assessor_argvs(name: str, snapshot: Dict[str, Any]) -> Optional[List[List[str]]]:
     """The assessor's read-only checks. A mapping that names an assessor that is
     not available has no valid check, which fails the probe closed."""
     assessor, doc = _assessor_for(snapshot)
@@ -905,7 +922,18 @@ def _assessor_argvs(snapshot: Dict[str, Any]) -> Optional[List[List[str]]]:
     if assessor is None:
         return None
     try:
-        return assessor.pre_install_argvs(assessor.config(doc))
+        return assessor.pre_install_argvs(
+            assessor.config(doc),
+            manager=snapshot.get("package_manager"),
+            candidate={
+                "name": name,
+                "architecture": _probe_arch(snapshot),
+                "installed_version": snapshot.get("installed_version"),
+                "installed_epoch": snapshot.get("installed_epoch"),
+                "offered_version": snapshot.get("offered_version"),
+                "offered_epoch": snapshot.get("offered_epoch"),
+            },
+        )
     except ValueError:
         return None
 
@@ -1534,6 +1562,7 @@ def evaluate_probe(
                 installed_version=snapshot.get("installed_version"),
                 manager=manager,
                 name=name,
+                offered_version=version,
             )
         elif doc:
             base = base + [
@@ -1635,11 +1664,375 @@ def describe_applications(db: Session, system: System) -> List[Dict[str, Any]]:
 
 
 class VerificationError(Exception):
-    """A verification that cannot be attempted; ``code`` is a stable reason."""
+    """A host check or verification that cannot be attempted; ``code`` is a
+    stable reason."""
 
     def __init__(self, code: str, message: str) -> None:
         self.code = code
         super().__init__(message)
+
+
+def _server_package(db: Session, system: System, mapping_id: str) -> Package:
+    """The one installed server package of the application on the host."""
+    found = []
+    for candidate in db.query(Package).filter(Package.system_id == system.id):
+        manager = origins.package_manager_for_type(candidate.package_type)
+        match = mappings.find_mapping_for_package(manager, candidate.name)
+        if match is not None and match[0]["id"] == mapping_id:
+            found.append(candidate)
+    if not found:
+        raise VerificationError(
+            "not_installed", "no server package of this application is installed"
+        )
+    if len(found) > 1:
+        raise VerificationError(
+            "ambiguous",
+            "several server packages of this application are listed as installed; "
+            "scan the host again",
+        )
+    return found[0]
+
+
+def _answers(run: Any, system: System, argvs: Sequence[Sequence[str]]) -> List[Any]:
+    """What each read-only command printed, None for one that did not run."""
+    outputs: List[Any] = []
+    for argv in argvs:
+        try:
+            result = run(system, argv)
+        except Exception:  # pylint: disable=broad-except
+            result = None
+        if result is None or result.error or result.exit_code != 0:
+            outputs.append(None)
+        else:
+            outputs.append(result.stdout or "")
+    return outputs
+
+
+def _rpm_answer_incomplete(
+    name: str, version: str, snapshot: Dict[str, Any], outputs: Sequence[str]
+) -> bool:
+    """Whether an RPM answer cannot be taken as complete: output cut off inside a
+    line, a row about the package that does not name its repository, or a row for
+    this architecture and version whose epoch cannot be read. Any of these could
+    hide another repository that offers the same revision."""
+    if any(text and not text.endswith("\n") for text in outputs):
+        return True
+    for line in (outputs[2] if len(outputs) > 2 else "").splitlines():
+        parts = line.rstrip("\r").split("\t")
+        if parts[0] != name:
+            continue
+        if len(parts) < 4:
+            return True
+        # Split at the last colon, so that a row without an epoch or with a
+        # malformed one still shows which version it is about.
+        epoch, _, evr = parts[2].rpartition(":")
+        if (
+            parts[1] == _probe_arch(snapshot)
+            and evr == version
+            and (
+                not re.fullmatch("[0-9]+", epoch)
+                or origins.normalize_rpm_repo_id(parts[3]) is None
+            )
+        ):
+            return True
+    return False
+
+
+def _offer_blockers(
+    entries: Sequence[UpdateOriginTrust],
+    manager: str,
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    outputs: Sequence[str],
+) -> List[Dict[str, str]]:
+    """What the package manager's own answers say against the pinned offer."""
+    if manager != origins.MANAGER_RPM:
+        return _evaluate_apt(entries, name, version, snapshot, outputs[0])
+    incomplete = (
+        [
+            _blocker(
+                BLOCK_INCOMPLETE_ORIGIN,
+                "the host's answer about the sources of this version could not be "
+                "read in full",
+            )
+        ]
+        if _rpm_answer_incomplete(name, version, snapshot, outputs)
+        else []
+    )
+    return incomplete + _evaluate_rpm(entries, name, version, snapshot, outputs)
+
+
+def _host_results(
+    entries: Sequence[UpdateOriginTrust],
+    assessor: Any,
+    doc: Dict[str, Any],
+    *,
+    manager: str,
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    answers: Sequence[Optional[str]],
+    artifact: Dict[str, str],
+) -> Tuple[str, List[Dict[str, str]]]:
+    """``(state, checks)`` of a host qualification from what each probe command
+    printed, None for one that did not run. The package manager's answer is
+    judged from its own commands only, so another requirement that fails or
+    cannot be asked does not decide it."""
+    used = 3 if manager == origins.MANAGER_RPM else 1
+    outputs = [a or "" for a in answers]
+    if len(answers) < used or any(a is None for a in answers[:used]):
+        offer = ("unknown", "the package manager did not answer on the host")
+    else:
+        refused = _offer_blockers(
+            entries, manager, name, version, snapshot, outputs[:used]
+        )
+        if any(b["code"] == BLOCK_INCOMPLETE_ORIGIN for b in refused):
+            offer = ("unknown", "; ".join(b["message"] for b in refused)[:1000])
+        elif refused:
+            offer = ("fail", "; ".join(b["message"] for b in refused)[:1000])
+        else:
+            offer = (
+                "pass",
+                "the host confirmed the installed revision and pinned offer",
+            )
+    checks = [
+        artifact,
+        {"id": "package_manager_offer", "status": offer[0], "detail": offer[1]},
+    ] + assessor.host_checks(
+        assessor.config(doc),
+        outputs[used:],
+        installed_version=snapshot.get("installed_version"),
+        manager=manager,
+        name=name,
+        offered_version=version,
+    )
+    statuses = {c["status"] for c in checks}
+    if "fail" in statuses:
+        return "failed", checks
+    if statuses == {"pass"} and None not in answers:
+        return "passed", checks
+    return "unknown", checks
+
+
+def _artifact_check(
+    assessor: Any, doc: Dict[str, Any], *, name: str, snapshot: Dict[str, Any]
+) -> Any:
+    """The assessor's comparison of the installed files with the official
+    artifact, with the artifact already fetched and authenticated."""
+    return assessor.ArtifactCheck(
+        assessor.config(doc),
+        manager=str(snapshot.get("package_manager") or ""),
+        name=name,
+        version=snapshot.get("installed_version"),
+        epoch=snapshot.get("installed_epoch"),
+        architecture=snapshot.get("package_architecture"),
+    )
+
+
+def _artifact_answer(
+    run: Any, system: System, comparison: Any
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """``(check, evidence)`` of the artifact comparison on the host."""
+    answer = None
+    if comparison.argv is not None:
+        answer = _answers(run, system, [comparison.argv])[0]
+    return comparison.judge(answer)
+
+
+def has_host_check(snapshot: Dict[str, Any]) -> bool:
+    """Whether the candidate's product records what its host checks find."""
+    assessor, _doc = _assessor_for(snapshot)
+    return assessor is not None and hasattr(assessor, "host_checks")
+
+
+def qualify_for_dispatch(  # pylint: disable=too-many-arguments,too-many-locals
+    db: Session,
+    system: System,
+    *,
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    entries: Sequence[UpdateOriginTrust],
+    run: Any,
+    actor: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """The host qualification immediately before an install, for a product that
+    records it. Returns the blockers. When there are any, the result of every
+    requirement is recorded for this installation and offer, so that reports and
+    plan validation use it until a fresh host check passes."""
+    assessor, doc = _assessor_for(snapshot)
+    manager = str(snapshot.get("package_manager") or "")
+    binding = None
+    pkg = next(
+        (
+            p
+            for p in db.query(Package).filter(
+                Package.system_id == system.id, Package.name == name
+            )
+            if p.architecture in (None, snapshot.get("package_architecture"))
+        ),
+        None,
+    )
+    if pkg is not None:
+        upd = (
+            db.query(PackageUpdate)
+            .filter(
+                PackageUpdate.system_id == system.id,
+                PackageUpdate.package_id == pkg.id,
+            )
+            .first()
+        )
+        found = mappings.find_mapping_for_package(manager, name)
+        if upd is not None and found is not None:
+            # Fixed before the host is asked, as for an operator's check.
+            binding = assessor.host_check_binding(
+                pkg, upd, manager=manager, edition_id=found[1]["id"]
+            )
+    # The artifact is fetched before the host is asked, so that what the host
+    # answers is as close to the install as possible.
+    comparison = _artifact_check(assessor, doc, name=name, snapshot=snapshot)
+    argvs = probe_argvs(manager, name, snapshot)
+    answers: List[Optional[str]] = []
+    artifact, evidence = _artifact_answer(run, system, comparison)
+    if argvs is None:
+        blockers = [
+            _blocker(
+                BLOCK_PROBE_FAILED,
+                "no repository check exists for this package identity",
+            )
+        ]
+    else:
+        # Every command is asked even after one fails: what the others establish
+        # is recorded on its own.
+        answers = _answers(run, system, argvs)
+        if None in answers:
+            blockers = [
+                _blocker(
+                    BLOCK_PROBE_FAILED,
+                    "the host could not confirm the candidate and its repositories",
+                )
+            ]
+        else:
+            blockers = evaluate_probe(
+                entries,
+                manager=manager,
+                name=name,
+                version=version,
+                snapshot=snapshot,
+                outputs=answers,
+            )
+            if manager == origins.MANAGER_RPM and _rpm_answer_incomplete(
+                name, version, snapshot, answers[:3]
+            ):
+                blockers = [
+                    _blocker(
+                        BLOCK_INCOMPLETE_ORIGIN,
+                        "the host's answer about the sources of this version could "
+                        "not be read in full",
+                    )
+                ] + blockers
+    if artifact["status"] != "pass":
+        blockers = blockers + [_blocker(BLOCK_ARTIFACT, artifact["detail"])]
+    if blockers and binding is not None:
+        state, checks = _host_results(
+            entries,
+            assessor,
+            doc,
+            manager=manager,
+            name=name,
+            version=version,
+            snapshot=snapshot,
+            answers=answers,
+            artifact=artifact,
+        )
+        assessor.record_dispatch_refusal(
+            system=system,
+            binding=binding,
+            state="failed" if state == "passed" else state,
+            checks=checks,
+            actor=actor,
+            artifact=evidence,
+        )
+    return blockers
+
+
+def check_application_host(  # pylint: disable=too-many-locals
+    db: Session,
+    system: System,
+    mapping_id: str,
+    *,
+    run: Any,
+    actor: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the read-only checks an update of the application depends on, before
+    anything is planned, and record the result for exactly this installation and
+    pinned offer. The same checks run again immediately before an install."""
+    doc = mappings.get_mapping(mapping_id)
+    assessor = _assessor(doc) if doc else None
+    if doc is None or assessor is None or not hasattr(assessor, "host_checks"):
+        raise VerificationError("unsupported", "this application has no host check")
+    pkg = _server_package(db, system, doc["id"])
+    upd = (
+        db.query(PackageUpdate)
+        .filter(
+            PackageUpdate.system_id == system.id, PackageUpdate.package_id == pkg.id
+        )
+        .first()
+    )
+    if upd is None:
+        raise VerificationError(
+            "no_offer", "no update is offered for the installed server package"
+        )
+    manager = origins.package_manager_for_type(pkg.package_type)
+    edition_id = mappings.find_mapping_for_package(manager, pkg.name)[1]["id"]
+    entries = origins.list_trusts(db)
+    view = assess_candidate(entries, pkg, upd, system=system)
+    snap = candidate_snapshot(view)
+    # What is being checked is fixed before the host is asked, so a scan in the
+    # meantime leaves a record that no longer applies.
+    binding = assessor.host_check_binding(
+        pkg, upd, manager=manager, edition_id=edition_id
+    )
+    version = upd.available_version
+    argvs = probe_argvs(manager, pkg.name, snap)
+    if argvs is None:
+        raise VerificationError(
+            "identity",
+            "the identity of the installed or offered package is incomplete; scan "
+            "the host again",
+        )
+    started = datetime.utcnow()
+    artifact, evidence = _artifact_answer(
+        run, system, _artifact_check(assessor, doc, name=pkg.name, snapshot=snap)
+    )
+    state, checks = _host_results(
+        entries,
+        assessor,
+        doc,
+        manager=manager,
+        name=pkg.name,
+        version=version,
+        snapshot=snap,
+        answers=_answers(run, system, argvs),
+        artifact=artifact,
+    )
+    assessor.record_host_check(
+        db,
+        system=system,
+        binding=binding,
+        state=state,
+        checks=checks,
+        actor=actor,
+        started_at=started,
+        artifact=evidence,
+    )
+    item = next(
+        i
+        for i in describe_applications(db, system)
+        if i["mapping_id"] == doc["id"] and i.get("package") == binding["package"]
+    )
+    return {"state": state, "checks": checks, "assessment": item.get("assessment")}
 
 
 def verify_application(
@@ -1660,17 +2053,7 @@ def verify_application(
     assessor = _assessor(doc) if doc else None
     if doc is None or assessor is None:
         raise VerificationError("unsupported", "this application has no verification")
-    pkg = None
-    for candidate in db.query(Package).filter(Package.system_id == system.id):
-        manager = origins.package_manager_for_type(candidate.package_type)
-        found = mappings.find_mapping_for_package(manager, candidate.name)
-        if found is not None and found[0]["id"] == doc["id"]:
-            pkg = candidate
-            break
-    if pkg is None:
-        raise VerificationError(
-            "not_installed", "no server package of this application is installed"
-        )
+    pkg = _server_package(db, system, doc["id"])
     # After a successful deployment the inventory may still show the previous
     # release; the check must confirm the release that was deployed.
     target = assessor.verification_target(
@@ -1684,19 +2067,12 @@ def verify_application(
     expected = target["version"]
     deployment = target["deployment"]
     manager = origins.package_manager_for_type(pkg.package_type)
+    # A deployment of the other server package is checked under its own name.
+    package = target.get("package") or pkg.name
     argvs = assessor.verification_argvs(
-        assessor.config(doc), manager=manager, name=pkg.name
+        assessor.config(doc), manager=manager, name=package
     )
-    outputs: List[str] = []
-    for argv in argvs:
-        try:
-            result = run(system, argv)
-        except Exception:  # pylint: disable=broad-except
-            result = None
-        if result is None or result.error or result.exit_code != 0:
-            outputs.append("")
-        else:
-            outputs.append(result.stdout or "")
+    outputs = [a or "" for a in _answers(run, system, argvs)]
     verdict = assessor.evaluate_verification(
         assessor.config(doc),
         mappings.upstream_version(doc, expected),
@@ -1704,6 +2080,7 @@ def verify_application(
         expected_revision=expected,
         expected_epoch=target["epoch"],
         expected_architecture=target["architecture"],
+        manager=manager,
         audited=assessor.audited_revision(
             assessor.config(doc),
             installed_version=pkg.installed_version,
@@ -1732,6 +2109,7 @@ def verify_application(
         actor=actor,
         epoch=target["epoch"],
         architecture=target["architecture"],
+        package=package,
     )
     return {
         **verdict,

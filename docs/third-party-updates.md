@@ -19,7 +19,7 @@ Discovery adds no new scan. It reads the host's package inventory and the availa
 | Holds and pins | **Held** when the package is held on the host. **Pinned** when an APT pin priority of 1000 or more applies to the candidate. A hold blocks selection. A pin is shown for the operator's information. |
 | Selection | For a repository-path candidate, whether it can be selected for a patch plan and every reason it cannot. An ordinary update is labelled as such, with what the policy would say if its repository were trusted. |
 
-A candidate is shown as an **update only**. Praxis claims that it fixes a CVE only from vendor-authored evidence: the shared advisory intake's Debian, Ubuntu and Red Hat sources and, for an application mapping with its own assessor (GitLab today), the vendor's CVE records corroborated by official release notices retrieved from the vendor (see [Self-managed GitLab](#self-managed-gitlab)). Every other vendor repository candidate carries no fix claim.
+A candidate is shown as an **update only**. Praxis claims that it fixes a CVE only from vendor-authored evidence: the shared advisory intake's Debian, Ubuntu and Red Hat sources and, for an application mapping with its own assessor, the vendor's own CVE records: for GitLab corroborated by official release notices retrieved from the vendor (see [Self-managed GitLab](#self-managed-gitlab)), and for the Grafana server from records Praxis retrieved from the CVE List, which needs evidence of the installation's origin that no host currently has (see [Grafana server](#grafana-server)). Every other vendor repository candidate carries no fix claim.
 
 When origin evidence is unavailable, for example because the host could not answer the repository query, the repository is shown as *Not reported*. A candidate on the repository path is then held back as unknown; an ordinary update is not affected. A scan that cannot collect the evidence still succeeds.
 
@@ -65,7 +65,7 @@ When a plan is created, each selected package records which path selected it (`r
 
 Where the installed revision came from is kept apart from where the candidate is offered.
 
-- **Known only when the package manager recorded it, for this exact identity.** DNF keeps the repository an installed package came from, and Praxis stores that (`dnf_from_repo`) bound to the epoch, version, release and architecture DNF reported. The record is dropped when the package is upgraded, and a failed, partial or omitted lookup leaves the origin unknown rather than reusing an earlier answer. APT keeps no such record, so an APT package's installed origin is always **unknown** here. Praxis never infers it from the installed version also appearing in a repository: a package rebuilt locally or downloaded by hand under a version string a repository lists looks exactly the same, so a repository listing is an availability hint, never evidence of where the installed package came from. The one other source of acquisition evidence is a governed installation by Praxis itself, judged only by the GitLab assessor (see [Self-managed GitLab](#self-managed-gitlab)); it never relaxes this gate.
+- **Known only when the package manager recorded it, for this exact identity.** DNF keeps the repository an installed package came from, and Praxis stores that (`dnf_from_repo`) bound to the epoch, version, release and architecture DNF reported. The record is dropped when the package is upgraded, and a failed, partial or omitted lookup leaves the origin unknown rather than reusing an earlier answer. APT keeps no such record, so an APT package's installed origin is always **unknown** here. Praxis never infers it from the installed version also appearing in a repository: a package rebuilt locally or downloaded by hand under a version string a repository lists looks exactly the same, so a repository listing is an availability hint, never evidence of where the installed package came from. The one other source of acquisition evidence is a governed installation by Praxis itself, judged only by the GitLab and Grafana assessors (see [Verification](#verification)); it never relaxes this gate. An application assessor can be stricter than the gate: for a [Grafana server](#grafana-server) neither a recorded repository id nor **Accept origin change** is enough, and a server whose installed package is not positively identified is never planned as a package update. Identifying it does not answer this gate either.
 - **Unknown or different needs review.** A repository candidate whose installed origin is unknown, or recorded as a different repository from the one now offering the update, is held back until an administrator has reviewed the trusted repository and set **Accept origin change** on it. That setting is per trusted repository, off by default, and audited. A candidate whose installed origin is recorded as the same repository passes without it.
 - **Checked again at dispatch.** For RPM the host is asked for DNF's current record, and the update stops if it differs from the one that was reviewed.
 
@@ -82,14 +82,14 @@ Four capabilities are reported separately because a product can support some and
 | Package update | May this candidate be applied as a package update in a patch plan. |
 | Verification | Can the result be confirmed afterwards, and from which evidence. |
 
-A capability is **supported**, **partial** or **unsupported**, and a partial or unsupported one states why. Verification is on request and read-only. A mapping with a product assessor confirms the exact installed package revision and what the running service reports (see [Self-managed GitLab](#self-managed-gitlab)); for any other mapping it compares the installed package version after the update. Running-version evidence that the core does not collect, such as a version manifest or a binary's reported version, is declared in the mapping for operators and is not read.
+A capability is **supported**, **partial** or **unsupported**, and a partial or unsupported one states why. Verification is on request and read-only. A mapping with a product assessor confirms the exact installed package revision and what the running service reports (see [Self-managed GitLab](#self-managed-gitlab) and [Grafana server](#grafana-server)); for any other mapping it compares the installed package version after the update. Running-version evidence that the core does not collect, such as a version manifest or a binary's reported version, is declared in the mapping for operators and is not read.
 
 A candidate for a mapped package is **qualified** only when it passes two separate checks.
 
 1. **Native ordering.** The offered revision must be newer than the installed one under the package manager's own version rules, epochs and packaging revisions included. A downgrade, the same revision, an invalid version and an RPM whose epoch is not recorded are refused here. A new packaging revision of the same upstream release (for example `-ce.0` to `-ce.1`) is an update. A change of epoch is never applied as a package update.
 2. **Upstream gates.** These read only the upstream version: the range the mapping covers, the required upgrade stops with their minimum patch levels, whether leaving a release series is a guided upgrade, and major upgrades. A patch or packaging update inside one release series passes. A candidate that skips a stop, or that leaves a stop series while the installed release is below the stop's required patch, names the stop to reach first.
 
-The GitLab mapping follows the vendor's published upgrade path: stops at 17.1 (patch 8, only needed for some instances, treated as required), 17.3 (patch 7), 17.5 (patch 5), 17.8 (patch 7), 17.11 (patch 7), and from 18 on at x.2, x.5, x.8 and x.11, where the vendor publishes no patch level and asks for the latest patch of the series. The vendor also requires background migrations to finish before the next step, and Praxis cannot observe them, so moving to another release series is a **guided upgrade** only. Package updates for GitLab are therefore qualified inside a release series. Grafana's mapping qualifies minor updates and keeps major upgrades guided.
+The GitLab mapping follows the vendor's published upgrade path: stops at 17.1 (patch 8, only needed for some instances, treated as required), 17.3 (patch 7), 17.5 (patch 5), 17.8 (patch 7), 17.11 (patch 7), and from 18 on at x.2, x.5, x.8 and x.11, where the vendor publishes no patch level and asks for the latest patch of the series. The vendor also requires background migrations to finish before the next step, and Praxis cannot observe them, so moving to another release series is a **guided upgrade** only. Package updates for GitLab are therefore qualified inside a release series. The Grafana mapping does the same: a patch release, security build or packaging revision of the installed series is qualified, and any other series is a guided upgrade.
 
 Mapping rules live in the mapping files, not in the interface. To add or change one, follow the application mapping onboarding procedure in the contributor documentation of the Praxis repository.
 
@@ -100,7 +100,7 @@ Mappings reference vendor documentation for operators. Praxis does not fetch, st
 | Product | Reference | Publisher | Cadence |
 |---|---|---|---|
 | GitLab | Upgrade paths and patch release announcements | GitLab Inc. | Regular patch releases, with out-of-band releases for critical fixes |
-| Grafana | Security advisories and the upgrade guide | Grafana Labs | When a vulnerability is fixed, with no fixed schedule |
+| Grafana | Security advisories, the APT and RPM installation instructions and the upgrade guide | Grafana Labs | When a vulnerability is fixed, with no fixed schedule |
 
 Each reference is published by the vendor for public reading under the site's own terms. Check those terms before copying any of the content elsewhere.
 
@@ -145,7 +145,7 @@ For example, the 17.4.2 notice states CVE-2024-9164 for GitLab EE only and CVE-2
 
 ### Verification
 
-**Check running version and health** on a host asks it, read-only, to prove four things. The result is recorded and shown, and an earlier result is pending again once a newer deployment arrives.
+**Check running version and health** on a host asks it, read-only, to prove four things. The result is recorded and shown, and an earlier result is pending again once a newer deployment arrives. For every assessed application a result belongs to one installation: the host, the installed server package, its architecture and exact revision, and the inventory record of that package. Changing edition, even at the same version, or removing the package and installing it again makes the state pending until a new check, and a host listing several server packages of the application is pending until a scan shows one.
 
 1. **The exact package revision.** The package manager reports the installed revision, epoch included, and the package state must be installed (`dpkg` state `installed`, not removed or half-configured). It must equal the release the host should now run: a deployed `17.5.4-ce.1` is not confirmed by a host that still has `17.5.4-ce.0`, and `1:17.5.4-ce.0` is not `17.5.4-ce.0`. The epoch is preserved when it is not zero; an absent epoch and zero are the same.
 2. **Or fresh, exact inventory.** When the package manager does not answer, the inventory may stand in only if its audited revision equals the expected one exactly, the host's packages were last observed (`last_audited`) strictly after the latest deployment finished, and that latest observation is not in the future and is no older than 24 hours. The 24 hours run from the most recent scan, not from the deployment or from an earlier verification, so a fresh scan extends it. The inventory never replaces the checks below.
@@ -156,7 +156,7 @@ Anything unknown leaves the result **pending**, a failed check makes it **failed
 
 **Installed origin of an APT package.** A verified result that rested on the package manager's live answer also records where the installed package came from, but only when a governed run of Praxis put it there. The record binds to the host, package, architecture, edition and exact `epoch:version`, and requires all of this: the newest governed run of the package on the host succeeded; its plan approved that exact revision on the strict repository path, offered by exactly one fully known repository that is the edition's official repository (the dispatch checked that against the host immediately before installing, pinned to the exact version); the installed epoch, version and architecture are exactly the approved ones; and the latest inventory observation is strictly after the run finished, not in the future and no older than 24 hours (the limit is on that latest observation, so every scan renews it; it is not a limit on the time since the installation or the verification). A result that rested only on the inventory records nothing. The record is a separate evidence kind (`governed_install`), not the package manager's history.
 
-Every assessment checks it again, and it stops holding when the newest run of the package did not succeed, when a package operation was recorded for it after the run, when the installed revision or architecture is no longer the approved one, or when the latest inventory observation is older than the limit. A scan that sees a different revision clears it, and a later verification that cannot establish it clears it too. A departure is also withdrawn for good. When a scan, taken after the run finished, lists the package's architecture at another revision or does not list the package at all, Praxis records that against the run itself, not against the package row. The record survives the row being deleted and added again, and a later scan that finds the exact approved revision again, even with a passing live check, does not restore it: the verification reports that the run no longer vouches for what is installed. Only a newer successful governed installation of the package, which is a different run and is confirmed afresh by its own scan and live check, establishes the origin again. Absence counts only when the listing is complete: a scan whose package listing failed, exited nonzero, carried `dpkg-query` diagnostics, was clipped, did not run to its end or listed no packages at all is reported as a failed scan, keeps the stored inventory and withdraws nothing. A package dpkg lists as installed counts as installed whatever was selected for it (a hold, for example), and a held package is recorded as held. Only GitLab server packages that were installed by an eligible governed run are ever withdrawn, so a governed update of an unrelated package is never affected. A scan taken before or at the moment the run finished never withdraws anything.
+Every assessment checks it again, and it stops holding when the newest run of the package did not succeed, when a package operation was recorded for it after the run, when the installed revision or architecture is no longer the approved one, or when the latest inventory observation is older than the limit. A scan that sees a different revision clears it, and a later verification that cannot establish it clears it too. A departure is also withdrawn for good. When a scan, taken after the run finished, lists the package's architecture at another revision or does not list the package at all, Praxis records that against the run itself, not against the package row. The record survives the row being deleted and added again, and a later scan that finds the exact approved revision again, even with a passing live check, does not restore it: the verification reports that the run no longer vouches for what is installed. Only a newer successful governed installation of the package, which is a different run and is confirmed afresh by its own scan and live check, establishes the origin again. Absence counts only when the listing is complete: a scan whose package listing failed, exited nonzero, carried `dpkg-query` diagnostics, was clipped, did not run to its end or listed no packages at all is reported as a failed scan, keeps the stored inventory and withdraws nothing. A package dpkg lists as installed counts as installed whatever was selected for it (a hold, for example), and a held package is recorded as held. Only server packages of an application that keeps this record (GitLab and Grafana), installed by an eligible governed run, are ever withdrawn, so a governed update of an unrelated package is never affected. A scan taken before or at the moment the run finished never withdraws anything.
 
 The check cannot see a package replaced out of band under the identical version string, which is why it needs a recent observation and a live confirmation, and why hosts upgraded another way stay unconfirmed until the next governed upgrade.
 
@@ -182,6 +182,146 @@ Paths are under `/third-party-updates`. Reading is limited to the caller's fleet
 - Verification needs the host's local metrics and readiness endpoints, runs only when requested, and cannot see a multi-node installation's other roles.
 - Backups outside the vendor's default locations are not seen, and the free space floor is a Praxis policy value, not a vendor figure.
 - The disposable installation test covers one release pair of the Community Edition on Debian, not the RPM packages or Enterprise Edition.
+
+## Grafana server
+
+The Grafana mapping covers the server packages `grafana` (OSS) and `grafana-enterprise` from the vendor's stable repositories: APT `https://apt.grafana.com`, suite `stable`, component `main`, and the RPM repository with id `grafana` pointing at `https://rpm.grafana.com`. The two editions are judged separately. Alloy (`alloy`) and the Grafana Agent (`grafana-agent`, `grafana-agent-flow`) are released apart from the server, so they are listed and never produce a server finding. Plugins are not the server either: they are checked for compatibility before an update and are never findings. Container, tarball and Helm installations leave no package behind and are reported as **not observed**.
+
+Hosts, prerequisites and results appear in the same places and through the same [endpoints and permissions](#endpoints-and-permissions) as for GitLab.
+
+### Preparing a host
+
+1. **Trust the repository** under **Trusted repositories**. APT records no installed origin, so for APT also review the repository and set **Accept origin change** on it (see [Installed origin](#installed-origin)). Pre-release, preview and beta builds, and anything offered from a channel other than the stable one, are never selected as a package update, whatever is trusted.
+2. **Hold the repository to the installed series.** The vendor repositories carry every series, so without a restriction the host offers the newest release, which is a guided upgrade, and never the security build of the series it runs.
+
+   On APT, create `/etc/apt/preferences.d/grafana-series`:
+
+   ```text
+   Package: grafana grafana-enterprise
+   Pin: version 11.6.*
+   Pin-Priority: 900
+   ```
+
+   On RPM, add this line to the `[grafana]` section of the repository file. It hides every other package of that repository, so list any other you use from it, such as `alloy`:
+
+   ```text
+   includepkgs=grafana-11.6.* grafana-enterprise-11.6.*
+   ```
+
+   Replace `11.6` with the installed series, and move the restriction deliberately when you move series. Scan the host afterwards.
+
+   The vendor's RPM repository signs its metadata (`repo_gpgcheck=1`). When the host credential is not `root`, DNF keeps a separate cache for that user and asks it to accept the signing key before it reads the repository. A scan does not answer that question and shows no update from the repository, so accept the key once as the credential's user, after comparing the fingerprint with the one [below](#identifying-the-installed-package):
+
+   ```sh
+   sudo -u <credential user> dnf makecache --repo grafana
+   ```
+3. **Declare the installation shape** with the host tag `grafana-single-instance` or `grafana-clustered`. Praxis sees packages, not how many instances share a database. Without the single-instance tag, or with both tags, every update is a guided upgrade.
+4. **Take backups** of the installed release before the update window, as root on the host. They need the `sqlite3` command and must be less than 24 hours old when the host is checked and again when the update is dispatched. The server must really use `/var/lib/grafana/grafana.db`: if a `[database]` `path` setting or `GF_DATABASE_PATH` names another file, a copy of this one backs up nothing, and the update is guided.
+
+   ```sh
+   ts=$(date +%s); v=$(cat /usr/share/grafana/VERSION)
+   install -d -m 700 /var/backups/grafana
+   sqlite3 /var/lib/grafana/grafana.db ".backup /var/backups/grafana/grafana_db_${ts}_${v}.db"
+   tar -czf "/var/backups/grafana/grafana_config_${ts}.tar.gz" -C /etc grafana
+   ```
+
+   Both files hold secrets. Keep a copy off the host, together with the service environment file (`/etc/default/grafana-server` or `/etc/sysconfig/grafana-server`) if you changed it, and test that you can restore them. Praxis checks that the files exist, are recent, carry the installed release in the database copy's name and look like what they claim to be; it does not restore them or prove that a restore works.
+5. **Let the backend reach the vendor.** The host check and the dispatch fetch the vendor's repository metadata and package from `https://apt.grafana.com` or `https://rpm.grafana.com` (see [Identifying the installed package](#identifying-the-installed-package)). Without that access every update stays a guided upgrade.
+6. **Load vendor records.** Enable the CVE record source under **Update > Patch Advisories > Sources** (see [CVE records](advisory-feeds.md#cve-records)). Only records the vendor published as its own CVE numbering authority are read.
+7. **Check the host before planning.** On the application list, **Check this host before planning** runs the read-only [checks](#route-and-checks-before-an-install) and records the result. A passing check of the offer is required for a plan.
+
+### Identifying the installed package
+
+APT records nothing about where an installed package came from. DNF records the id of a repository, but not where that id pointed when the package was installed. Neither the same version appearing in the vendor repository today nor a repository pointing at the vendor today says what is on the host. Praxis therefore compares the installed files with the vendor's own package.
+
+1. **The artifact is authenticated.** For the installed package name (so for the exact edition), native revision and architecture, the backend reads the vendor's signed metadata: on APT the signed `InRelease` file of suite `stable`, the package index it pins by digest and the `.deb` that index pins; on RPM `repomd.xml` with its detached signature, the primary package list and the `.rpm`. Signatures must be good signatures of the vendor key shipped with the mapping, primary fingerprint `B53A E77B ADB6 30A6 8304 6005 963F A277 1045 8545`; an expired or revoked key is refused. Every link is checked by digest before it is read, and the downloaded package must itself declare the expected identity. Downloads use HTTPS to a validated public address without redirects.
+2. **The host lists its files.** A read-only command, run with the host's own `find` and `sha256sum`, lists everything under `/usr/share/grafana`, then digests every regular file there, and the other files the vendor's package ships.
+3. **They are compared.** The list and the digests must name exactly the same regular files. Every file the artifact ships must be present with the same content or link target, and `/usr/share/grafana` must hold nothing the artifact does not put there. Files the vendor's package declares as configuration (the environment file under `/etc/default` or `/etc/sysconfig`, the service unit and, on APT, the init script) are reported when they differ and do not decide. Documentation the host chose not to install may be absent. Data, plugins under `/var/lib/grafana` and `/etc/grafana` are not part of this comparison; the other checks cover the database, plugins and the running service.
+
+A match establishes the **artifact identity**: the installed program is the vendor's release of this edition, revision and architecture. It does not say how, when or from where the files arrived, and Praxis reports that **acquisition history** separately, as a governed installation by Praxis, a repository id only, or not recorded. It also relies on the host's tools answering truthfully, so it is not attestation against a host whose `root` account is hostile.
+
+Any other outcome leaves the installed package **unconfirmed** and the update a **guided upgrade**: a missing, changed or added file; a revision or architecture the vendor does not publish; metadata naming different files as that revision; a signature, digest or package that does not check out; the vendor not reachable; or a listing that is cut off, whose commands failed, or whose list and digests do not name the same regular files, as when something changes the directory while it is read. Such an inconsistent listing is neither a match nor a difference: it cannot plan or dispatch an update, and a fresh check is needed. The result says which. A revision recorded from another repository is **unofficial** and blocked even when its files match. To repair a modified installation, review what changed, reinstall the same revision from the vendor repository and run the check again.
+
+The first check of a revision downloads the whole package, about 175 MB, into temporary space on the backend and verifies it, which can take a minute or more on a slow link. The package is then removed. Only the list of its files is kept, in memory, for 24 hours, so a restarted backend fetches it again.
+
+### What a host shows
+
+**Provenance** is judged for the installed package and for the offer. Both must be a stable release identifier of the vendor's packages (APT `11.6.14` or the security build `11.6.14-04`; RPM `11.6.14-1` or `11.6.14^security_04-1`) from the vendor's stable repository. A pre-release, an installation from a local file or another repository is **unofficial** and is blocked.
+
+- **Installed package.** It is **official** when its files match the vendor's artifact, as the host check records (see [Identifying the installed package](#identifying-the-installed-package)), or, on APT, when Praxis holds the record of a governed installation of exactly this revision. Otherwise it is **unknown**: findings are listed, the result stays **insufficient evidence**, and the update is a **guided upgrade**. **Accept origin change** on the repository does not change this. Files found to differ leave it unknown whatever else is recorded. A revision recorded from another repository, or whose RPM repository resolves it elsewhere today, is **unofficial**.
+- **Offer.** The host check must show the package manager confirming exactly the pinned offer. An answer that names several repositories, is cut off, names no repository for a row, has a row for that architecture and version whose epoch cannot be read, or does not arrive leaves the offer **unconfirmed**, whatever else the host shows. For RPM the check must also show that the `grafana` repository resolves both the exact installed revision and the exact offered one to `https://rpm.grafana.com/`. A scan does not collect these answers, so evidence recorded without a check never counts.
+
+**Vendor evidence** comes from the structured CVE records, read per edition and per series, security builds included.
+
+- A record that names only Enterprise never produces an OSS finding, and the reverse. A record that names the product as plain "Grafana" is read as the open source edition; for Enterprise it is **unsettled**.
+- The vendor's records are not uniform. Where overlapping ranges, an unreadable change marker, a range that starts at a security build, a single named version or a missing default status leave a release undecided, Praxis reports it as unsettled and claims nothing for that host.
+- A common fixed release is shown only when every stored record that applies to the edition affirmatively finds it clear. When one record cannot settle it, no common fixed release is shown; the fix each other record names stays listed with that record.
+- **Fix offered** is claimed only when the offered release is in the installed series, at or above that common fix, outside every affected range of every stored record for the edition, nothing is unsettled, every finding rests on a record **retrieved** from the CVE List, and the installed package and the offer are both confirmed as above. Another requirement of the host check that fails, a stale backup for example, does not change where the packages come from and so does not withdraw a claim. A record uploaded with **Import from file** still produces findings but never supports a claim.
+- **Repository lag** means the vendor fixed the series in a release the host is not offered, which includes no offer at all. While the installed package is not confirmed the state stays **insufficient evidence** and the lag is given in the reason.
+- **No vendor finding** means no stored record places the release in an affected range. It is only as complete as the records held. An online refresh covers roughly the last month of changes, so older records arrive only by upload, and a record that was never loaded cannot be seen.
+
+Unlike GitLab, no second vendor publication corroborates the records.
+
+### Route and checks before an install
+
+A **pinned package update** through an ordinary patch plan, with the usual approval and windows, needs all of: a patch release, security build or packaging revision of the installed series, a declared single instance, a confirmed installed package, an official offer and a **passing host check** of exactly that offer. An unofficial offer or installation, or too little free space, blocks the update. Everything else, including any check that fails or cannot be established, is a **guided upgrade**, shown with its reasons, the steps to follow and the vendor's upgrade guide.
+
+**Check this host before planning** asks the host, read-only, to confirm the following, and shows each result. The record belongs to the host, the installed package and its inventory record, edition, architecture, revision and recorded origin, and the offered revision, architecture and repository, and the newest one decides. It stops applying when any of those changes. A **passing** check also stops counting after a deployment or after 24 hours (a Praxis policy value).
+
+The same checks, the file comparison included, run again on the host immediately before the install, where a failure installs nothing. Such a **refusal at dispatch** is recorded as a host check of its own, in a separate transaction, with every requirement's result. Reports and plan validation use it, and a check that was already running when the refusal happened does not replace it. A check that did not pass, from either source, stands until a fresh check passes; after 24 hours or a deployment what it had found in order no longer counts as evidence. Refusals found from stored inventory alone, before the host is asked, are not recorded this way, since reports already show them.
+
+| Check | What must hold |
+|---|---|
+| Installed files | They are the files of the authenticated official artifact (see [above](#identifying-the-installed-package)). |
+| Package offer | The package manager reports the reviewed installed revision and offers exactly the pinned one from the reviewed, trusted repository. |
+| Service | `grafana-server` is active, runs the packaged binary and alone listens on port 3000. |
+| Health | `http://127.0.0.1:3000/api/health` answers 200 with a healthy database and reports the installed release. The host needs `curl`. |
+| Database and layout | Embedded SQLite, the packaged configuration file and the packaged data and plugin directories, according to the configuration file, the running process's environment and its command line. The configured database file, from `[database]` `path` or `GF_DATABASE_PATH`, must be `/var/lib/grafana/grafana.db`, and the running process must hold that file, and no other SQLite file, open. Another file, an external database, a connection string, an override or high availability alerting settings fail. No setting's secret value is printed. |
+| Plugins | Every plugin directory in `/var/lib/grafana/plugins` has a readable descriptor whose `grafanaDependency` covers the offered release. A plugin that does not, or that declares nothing readable, fails. A `-0` suffix is read as the lowest pre-release, so `<=11.6.14-0` does not cover `11.6.14`; other pre-release forms are unreadable. Plugins shipped inside the package are not checked. |
+| Backups | The database copy and configuration archive above. |
+| Free space | At least 2 GiB on `/usr/share/grafana` and on `/var/lib/grafana`. This floor is a Praxis policy value. |
+| Repository location (RPM) | The `grafana` repository resolves the exact installed revision and the exact offered one to `https://rpm.grafana.com/`, and the lookup itself succeeds. An address printed by a failed lookup does not count in favour. |
+
+A server on another port, behind TLS only, with the version hidden from the health answer, with moved directories or database, or with more than 200 plugin directories does not pass these checks.
+
+| Request | Who | What it does |
+|---|---|---|
+| `POST /third-party-updates/systems/{id}/applications/grafana/host-check` | Administrator or maintainer with access to the host | Runs the checks above and records the result. Answers 409 when nothing is offered or the host lists no single server package. An optional `operation_id` makes the request one whose outcome can be read afterwards |
+| `GET /third-party-updates/systems/{id}/applications/grafana/host-check/operation` | Administrator or maintainer with access to the host | Whether the host check named by `operation_id`, or without one any named check of this host and application, is running, and how it ended |
+| `GET /patch/update-executions/{id}/dispatch-next/operation` | Administrator or maintainer with scope over the execution | The same for a dispatch of the execution's next batch |
+
+### Checks and dispatches that outlast the page's request
+
+A host check or a dispatch can run longer than the 30 seconds the web interface's proxy waits for one request: the first check of a revision downloads the vendor's package, and hosts can be slow. The work carries on in the backend. The pages send such a request once, under an operation id of their own, and when it does not come back successfully they ask the backend what became of that id:
+
+- **Running.** The page says so, holds the button and asks again every few seconds. An execution can still be paused or canceled meanwhile.
+- **Finished.** The page shows the recorded answer, success or refusal. A host refused at dispatch shows the reason in the execution's host list.
+- **Unknown, after a refusal.** There is no record, and the refusal the page received is shown.
+- **Unknown, after a lost answer.** The request ended in a proxy's server error or no answer at all, and the backend has no record of it. It may never have arrived, or the backend may have restarted after starting the work. The page says that the outcome could not be confirmed, names what it saw, reads the host's check record or the execution again, and does not send the request again.
+
+A page opened or reloaded while such a request runs follows it too. A record that disappears while it is followed, or a backend that cannot be read for about a minute, also ends as an outcome that could not be confirmed. After any unconfirmed outcome, read the host's check record, the execution and the audit trail before running anything again.
+
+API clients can do the same by adding `operation_id` (16 to 64 letters, digits or hyphens) to either request, and this applies to every execution dispatch, not only to application updates. Only one named request runs at a time for a host check (one host and application) or for an execution: a second one, or a reused id, is refused with 409 before it does anything. Requests without an id behave as before and cannot be followed. The records live in the memory of the backend process for up to an hour after they finish (at most 500), hold a status and a short result without host output, and do not replace the check, execution and audit records.
+
+### Verifying the result
+
+**Check running version and health** reports **verified** only when the package manager holds the exact expected revision, the installed version file names that release, the packaged binary runs as the service and owns the listener, it started after the new files arrived, and the health endpoint reports that release with a healthy database. A package that is installed while the service is stopped is **failed**, not verified. A check that cannot be made leaves the result **pending**. If the package did not restart the service, restart it and run the check again. It works after a guided upgrade too: scan the host, then run it. Verifying a hand upgrade establishes no origin.
+
+On APT, a verified result of a governed installation is recorded, under the same conditions and with the same withdrawal rules as described for [GitLab](#verification), once a scan taken after the run shows the approved revision. That record confirms the installed package until it is withdrawn. RPM verification records no origin evidence: after an upgrade the new revision is confirmed by the file comparison of the next host check, which runs when an update is pending, and until then it is shown as unconfirmed.
+
+### Limits of the Grafana support
+
+- The file comparison identifies what is installed. It cannot show how the package arrived, does not cover data, plugins or `/etc/grafana`, does not judge the vendor's declared configuration files (the service unit among them, whose effect the service check observes instead), and trusts the host's own tools.
+- Claims and planned updates need the backend to reach the vendor's repositories. A deployment without that access gets findings, guided steps and verification.
+- The vendor's signing key ships with the Grafana mapping and its current signing subkey expires in August 2027. A rotated or expired key needs a Praxis release with the new key; until then checks answer unconfirmed.
+- Following a [long check or dispatch](#checks-and-dispatches-that-outlast-the-pages-request) depends on the one backend process that runs it: after a restart the outcome is reported as unconfirmed. Rollback dispatch, the running version check and inventory scans are not followed this way.
+- An RPM server upgraded by Praxis is unconfirmed again until a further update is pending and checked.
+- The disposable installation tests cover one update on each package family for both editions, 11.6.13 and 11.6.14 to the fourth security build of 11.6.14, on Debian 12 and AlmaLinux 9, single instance with SQLite and default paths, with a modified file, another database file and an external database setting refused. Other series, architectures, distributions, the agent transport and clustered installations were not exercised.
+- A database copy is recognised by its name, age and file header. Praxis cannot tell from the copy which database it was taken from, which is why only the packaged database file qualifies.
+- Fix claims depend on records retrieved from the CVE List. A deployment that can only upload records gets findings but no fix claims.
+- Some vendor records as published cannot be settled for current releases. CVE-2026-21720, for example, lists overlapping ranges that leave 11.6.14 and its security builds undecided, so while that record is stored no common fixed release or fix claim is shown for such a host, although each other record's finding, an offer still affected and the update itself are still shown.
+- Plugin compatibility is what each plugin declares about itself, not a test of the plugin.
+- A package replaced under the identical version string between two scans cannot be detected on APT.
 
 ## Selecting a candidate for a patch plan
 

@@ -1722,7 +1722,7 @@ def test_verify_application_refuses_what_it_cannot_verify(db, make_host):
         discovery.verify_application(db, host, "gitlab", run=None, actor={})
     assert none_installed.value.code == "not_installed"
     with pytest.raises(discovery.VerificationError) as unsupported:
-        discovery.verify_application(db, host, "grafana", run=None, actor={})
+        discovery.verify_application(db, host, "nope", run=None, actor={})
     assert unsupported.value.code == "unsupported"
 
 

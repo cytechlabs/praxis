@@ -9,6 +9,12 @@
  * later PRA-171 slices.
  */
 import { apiFetch } from '../utils/api';
+import {
+  followOperation,
+  type FollowOptions,
+  type OperationRecord,
+  runTrackedOperation,
+} from './trackedOperation';
 
 // ---------------------------------------------------------------------------
 // Locked vocabularies (mirror backend constants)
@@ -249,6 +255,19 @@ export interface DispatchBatchResult {
   execution: PatchUpdateExecutionDetail;
 }
 
+/** The part of a dispatch result that its operation record carries too. */
+export type DispatchOutcome = Pick<
+  DispatchBatchResult,
+  | 'execution_id'
+  | 'wave_index'
+  | 'dispatched_count'
+  | 'succeeded_count'
+  | 'failed_count'
+  | 'no_pending'
+  | 'pause_reason'
+  | 'finalized_state'
+>;
+
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
@@ -397,15 +416,49 @@ export async function cancelPatchUpdateExecution(
 // Slice 2: dispatch + per-package read
 // ---------------------------------------------------------------------------
 
+const dispatchUrl = (id: number) => `/api/backend/patch/update-executions/${id}/dispatch-next`;
+
+const dispatchRead =
+  (id: number) =>
+  async (operationId?: string): Promise<OperationRecord> => {
+    const query = operationId ? `?operation_id=${operationId}` : '';
+    const res = await apiFetch(`${dispatchUrl(id)}/operation${query}`);
+    await _expect(res, `read dispatch outcome for execution ${id} failed`);
+    return res.json();
+  };
+
+/**
+ * Dispatch the next batch. A dispatch that outlasts the request is followed
+ * through its operation record, which carries the counts and not the execution.
+ */
 export async function dispatchNextPatchUpdateExecution(
   id: number,
-): Promise<DispatchBatchResult> {
-  const res = await apiFetch(
-    `/api/backend/patch/update-executions/${id}/dispatch-next`,
-    { method: 'POST' },
+  options: FollowOptions = {},
+): Promise<DispatchOutcome> {
+  return runTrackedOperation<DispatchOutcome>(
+    {
+      send: (operationId) =>
+        apiFetch(`${dispatchUrl(id)}?operation_id=${operationId}`, { method: 'POST' }),
+      read: dispatchRead(id),
+      reject: (res) => _expect(res, `dispatch-next patch update execution ${id} failed`),
+    },
+    options,
   );
-  await _expect(res, `dispatch-next patch update execution ${id} failed`);
-  return res.json();
+}
+
+/** The dispatch of this execution that is running now, if any. */
+export async function runningDispatch(id: number): Promise<string | null> {
+  const record = await dispatchRead(id)();
+  return record.state === 'running' ? record.operation_id : null;
+}
+
+/** Follow a dispatch that is already running, without asking for another. */
+export async function followDispatch(
+  id: number,
+  operationId: string,
+  options: FollowOptions = {},
+): Promise<DispatchOutcome> {
+  return followOperation<DispatchOutcome>(dispatchRead(id), operationId, options);
 }
 
 export async function listExecutionHostPackages(

@@ -7,7 +7,7 @@
  * verification state and the installation types the inventory cannot see. The
  * view holds no product rules and decides nothing; the backend does.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import {
@@ -15,16 +15,21 @@ import {
   type ApplicationHostsReport,
   type ApplicationMapping,
   type ApplicationVerification,
+  checkApplicationHost,
   fetchReleaseNotices,
   type FixState,
+  followHostCheck,
   type HostApplication,
+  type HostCheckState,
   listApplicationHosts,
   type NoticeReview,
   type PrerequisiteStatus,
   type ReleaseNoticeStatus,
   type UpdateRoute,
+  type VendorEvidence,
   verifyApplication,
 } from '@/services/thirdPartyUpdateService';
+import { type FollowOptions, isAbort, OperationUnconfirmedError } from '@/services/trackedOperation';
 
 type Tone = 'success' | 'warning' | 'neutral' | 'info' | 'danger';
 
@@ -65,6 +70,18 @@ const PREREQ_TONE: Record<PrerequisiteStatus, Tone> = {
   unmet: 'danger',
   unknown: 'warning',
   checked_before_install: 'neutral',
+};
+const HOST_CHECK_LABEL: Record<HostCheckState, string> = {
+  required: 'Host check required',
+  passed: 'Host check passed',
+  failed: 'Host check failed',
+  unknown: 'Host check could not establish everything',
+};
+const HOST_CHECK_TONE: Record<HostCheckState, Tone> = {
+  required: 'warning',
+  passed: 'success',
+  failed: 'danger',
+  unknown: 'warning',
 };
 const VERIFICATION_LABEL: Record<string, string> = {
   verified: 'Verified',
@@ -156,6 +173,42 @@ const ReleaseNoticePanel: React.FC<{
   );
 };
 
+/** What the installed package is and, separately, how it got there. */
+const InstalledIdentity: React.FC<{ identity: VendorEvidence['identity'] }> = ({ identity }) => {
+  if (!identity?.installed || !identity.acquisition) return null;
+  const { installed, acquisition, artifact } = identity;
+  let basis = installed.status === 'official' ? 'official' : `${installed.status} (${installed.reason})`;
+  if (installed.basis === 'artifact_identity') basis = 'official: the installed files match the vendor artifact';
+  if (installed.basis === 'governed_installation') basis = 'official: installed by a governed Praxis run';
+  return (
+    <div className="text-xs text-content-muted" data-testid="installed-identity">
+      <div>Installed package: {basis}</div>
+      {artifact?.sha256 && (
+        <div className="text-content-subtle" data-testid="artifact-evidence">
+          Compared with {artifact.package} {artifact.version} {artifact.architecture}
+          {artifact.files_compared ? `, ${artifact.files_compared} files` : ''} (sha256{' '}
+          {artifact.sha256.slice(0, 12)}
+          {artifact.signed_by ? `, metadata signed by key ${artifact.signed_by.slice(-16)}` : ''})
+          {artifact.differences && artifact.differences.length > 0 && (
+            <ul className="ml-4 list-disc">
+              {artifact.differences.map((d) => (
+                <li key={d}>{d}</li>
+              ))}
+              {(artifact.difference_count ?? 0) > artifact.differences.length && (
+                <li>and {(artifact.difference_count ?? 0) - artifact.differences.length} more</li>
+              )}
+            </ul>
+          )}
+          {artifact.configuration_differences && artifact.configuration_differences.length > 0 && (
+            <div>Configuration files that differ, not judged: {artifact.configuration_differences.join('; ')}</div>
+          )}
+        </div>
+      )}
+      <div>Acquisition history: {acquisition.reason}</div>
+    </div>
+  );
+};
+
 /** Fix state, route, prerequisites and guided steps for one assessed installation. */
 export const AssessmentSummary: React.FC<{ assessment: ApplicationAssessment }> = ({
   assessment,
@@ -176,6 +229,7 @@ export const AssessmentSummary: React.FC<{ assessment: ApplicationAssessment }> 
           : assessment.vendor.identity.reason}
       </div>
     )}
+    <InstalledIdentity identity={assessment.vendor.identity} />
     {assessment.vendor.notices && <NoticeEvidence review={assessment.vendor.notices} />}
     {assessment.guided_upgrade && (
       <div className="text-xs text-content-muted" data-testid="guided-upgrade">
@@ -193,6 +247,13 @@ export const AssessmentSummary: React.FC<{ assessment: ApplicationAssessment }> 
                 {step.kind === 'required_stop' ? ' (required stop)' : ' (target)'}
                 {step.conditional ? ', conditional' : ''}
               </li>
+            ))}
+          </ol>
+        )}
+        {!assessment.guided_upgrade.ordered_path?.length && assessment.guided_upgrade.steps?.length > 0 && (
+          <ol className="ml-4 list-decimal" data-testid="guided-steps">
+            {assessment.guided_upgrade.steps.map((step) => (
+              <li key={step}>{step}</li>
             ))}
           </ol>
         )}
@@ -218,11 +279,31 @@ export const AssessmentSummary: React.FC<{ assessment: ApplicationAssessment }> 
         )}
       </div>
     )}
+    {assessment.host_check && (
+      <div className="text-xs text-content-muted" data-testid="host-check">
+        <Badge variant={HOST_CHECK_TONE[assessment.host_check.state]}>
+          {HOST_CHECK_LABEL[assessment.host_check.state]}
+        </Badge>{' '}
+        for offered {assessment.host_check.offered_version}
+        {assessment.host_check.reason && `: ${assessment.host_check.reason}`}
+        {assessment.host_check.checked_at && (
+          <>
+            , checked <FormattedTimestamp value={assessment.host_check.checked_at} />
+          </>
+        )}
+        {assessment.host_check.expires_at && (
+          <>
+            , counts until <FormattedTimestamp value={assessment.host_check.expires_at} />
+          </>
+        )}
+      </div>
+    )}
     <ul className="space-y-0.5" data-testid="prerequisites">
       {assessment.prerequisites.map((p) => (
         <li key={p.id} className="flex flex-wrap items-center gap-1 text-xs">
           <span className="text-content-muted">{p.label}</span>
           <Badge variant={PREREQ_TONE[p.status]}>{PREREQ_LABEL[p.status]}</Badge>
+          {p.detail && <span className="w-full text-content-subtle">{p.detail}</span>}
         </li>
       ))}
     </ul>
@@ -288,6 +369,112 @@ const VerificationCell: React.FC<{
   );
 };
 
+/**
+ * Runs the host check an offered update needs before it can be planned. A check
+ * that outlasts the request, or one found running when the page opens, is
+ * followed to its recorded end; it is never asked for a second time.
+ */
+const HostCheckAction: React.FC<{
+  item: HostApplication;
+  systemId: number;
+  mappingId: string;
+  onChanged: () => void;
+}> = ({ item, systemId, mappingId, onChanged }) => {
+  const [busy, setBusy] = useState(false);
+  const [following, setFollowing] = useState(false);
+  const [finished, setFinished] = useState<HostCheckState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const active = useRef(false);
+  const stop = useRef<AbortController | null>(null);
+  const changed = useRef(onChanged);
+  useEffect(() => {
+    changed.current = onChanged;
+  }, [onChanged]);
+  const runningElsewhere = item.assessment?.host_check?.running_operation;
+
+  const track = useCallback(
+    async (work: (options: FollowOptions) => Promise<{ state: HostCheckState }>) => {
+      if (active.current) return;
+      active.current = true;
+      const controller = new AbortController();
+      stop.current = controller;
+      setBusy(true);
+      setError(null);
+      setFinished(null);
+      try {
+        const result = await work({
+          signal: controller.signal,
+          onWaiting: () => setFollowing(true),
+        });
+        setFinished(result.state);
+        changed.current();
+      } catch (e) {
+        if (isAbort(e)) return;
+        setError(errorText(e));
+        // The records may hold more than the answer that was lost.
+        if (e instanceof OperationUnconfirmedError) changed.current();
+      } finally {
+        if (stop.current === controller) active.current = false;
+        if (!controller.signal.aborted) {
+          setBusy(false);
+          setFollowing(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      stop.current?.abort();
+      active.current = false;
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!runningElsewhere) return;
+    void track((options) => followHostCheck(systemId, mappingId, runningElsewhere, options));
+  }, [runningElsewhere, systemId, mappingId, track]);
+
+  if (!item.assessment?.host_check) return null;
+  if (!item.can_verify) {
+    return (
+      <div className="mt-1 text-xs text-content-subtle" data-testid="host-check-not-permitted">
+        Running the host check needs an administrator or maintainer role.
+      </div>
+    );
+  }
+  return (
+    <div className="mt-1 space-y-1">
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={busy}
+        onClick={() => void track((options) => checkApplicationHost(systemId, mappingId, options))}
+      >
+        Check this host before planning
+      </Button>
+      {busy && (
+        <p role="status" className="text-xs text-content-subtle" data-testid="host-check-running">
+          {following
+            ? 'The check is still running. Its result will appear here; there is no need to reload or start it again.'
+            : 'Checking the host. The first check of a revision downloads the vendor package.'}
+        </p>
+      )}
+      {finished && (
+        <p role="status" className="text-xs text-content-muted" data-testid="host-check-finished">
+          This check finished: {HOST_CHECK_LABEL[finished]}.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+};
+
 const HostRow: React.FC<{
   systemId: number;
   hostname: string;
@@ -320,6 +507,12 @@ const HostRow: React.FC<{
       </td>
       <td className="px-3 py-2 text-sm">
         {a ? <AssessmentSummary assessment={a} /> : <span>Not assessed</span>}
+        <HostCheckAction
+          item={item}
+          systemId={systemId}
+          mappingId={mappingId}
+          onChanged={onChanged}
+        />
         {a && a.vendor.findings.length > 0 && (
           <ul className="mt-1 text-xs text-content-muted" data-testid="findings">
             {a.vendor.findings.map((f) => (
