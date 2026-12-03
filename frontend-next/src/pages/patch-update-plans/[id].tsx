@@ -47,7 +47,6 @@ import {
 } from '@/services/patchUpdatePlanService';
 import {
   cancelPatchUpdateExecution,
-  dispatchNextPatchUpdateExecution,
   getExecutionRebootQueue,
   getLatestExecutionForPlan,
   listExecutionHostPackages,
@@ -62,6 +61,7 @@ import {
   type PatchUpdateExecutionDetail,
   type RebootReconciliation,
 } from '@/services/patchExecutionService';
+import DispatchNextControl, { refusalSummary } from '@/components/patch/DispatchNextControl';
 import RebootReconciliationWarning from '@/components/patch/RebootReconciliationWarning';
 import RollbackPanel from '@/components/patch/RollbackPanel';
 import PlanRollbackSummary from '@/components/patch/PlanRollbackSummary';
@@ -751,48 +751,30 @@ const ExecutionPanel: React.FC<{
               Start execution
             </button>
           )}
+          {execution && (
+            <DispatchNextControl
+              key={execution.id}
+              executionId={execution.id}
+              dispatchable={execution.state === 'running'}
+              canWrite={canWrite}
+              disabled={busy}
+              onSettled={() => Promise.all([refreshExecution(), planRefresh()])}
+              reportError={reportError}
+            />
+          )}
           {execution && execution.state === 'running' && (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const result = await dispatchNextPatchUpdateExecution(
-                      execution.id,
-                    );
-                    if (result.no_pending) {
-                      toast.success('No pending hosts left to dispatch.');
-                    } else {
-                      toast.success(
-                        `Dispatched ${result.dispatched_count} host(s) - ${result.succeeded_count} ok, ${result.failed_count} failed.`,
-                      );
-                    }
-                    await Promise.all([refreshExecution(), planRefresh()]);
-                  } catch (e) {
-                    reportError('Dispatch next', e);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-                className="inline-flex items-center rounded-md bg-praxis-primary px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-              >
-                Dispatch next batch
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  guarded('Execution paused', () =>
-                    pausePatchUpdateExecution(execution.id),
-                  )
-                }
-                className="inline-flex items-center rounded-md border border-praxis-border bg-praxis-surface px-2 py-1 text-xs disabled:opacity-50"
-              >
-                Pause
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                guarded('Execution paused', () =>
+                  pausePatchUpdateExecution(execution.id),
+                )
+              }
+              className="inline-flex items-center rounded-md border border-praxis-border bg-praxis-surface px-2 py-1 text-xs disabled:opacity-50"
+            >
+              Pause
+            </button>
           )}
           {execution && execution.state === 'paused' && (
             <button
@@ -1104,7 +1086,7 @@ const ExecutionHostRow: React.FC<{
         </td>
         <td className="px-2 py-1">{host.selected_package_count}</td>
         <td className="px-2 py-1 text-praxis-text-muted">
-          {stderrSummary || (host.skip_reasons.length > 0
+          {refusalSummary(errorDetails) || stderrSummary || (host.skip_reasons.length > 0
             ? host.skip_reasons.map((r) => r.code).join(', ')
             : '-')}
         </td>

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import RepositoryUpdates from './RepositoryUpdates';
 import { ApplicationHostsTable } from './ApplicationInstallations';
+import { trackedOperationTiming } from '@/services/trackedOperation';
 import type {
   ApplicationAssessment,
   ApplicationHostsReport,
@@ -364,6 +365,101 @@ describe('ApplicationHostsTable', () => {
     expect(note).toContain('did not record where the installed revision came from');
   });
 
+  it('reports what the installed package is apart from how it arrived', () => {
+    const a = assessment({
+      vendor: {
+        ...assessment().vendor,
+        identity: {
+          verified: true,
+          edition: 'oss',
+          reason: 'both official',
+          installed: {
+            status: 'official',
+            evidence: 'official_artifact',
+            basis: 'artifact_identity',
+            reason: 'the installed files match',
+          },
+          offered: { status: 'official', reason: 'offered by the official repository' },
+          acquisition: { state: 'not_recorded', reason: 'nothing recorded how it was installed' },
+          artifact: {
+            state: 'pass',
+            package: 'app',
+            version: '5.1.3',
+            architecture: 'amd64',
+            sha256: 'abcdef0123456789abcdef',
+            signed_by: '0000000000000000000000001111222233334444',
+            files_compared: 42,
+          },
+        },
+      },
+    });
+    render(
+      <ApplicationHostsTable
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
+        onChanged={() => {}}
+      />,
+    );
+    const shown = screen.getByTestId('installed-identity').textContent ?? '';
+    expect(shown).toContain('official: the installed files match the vendor artifact');
+    expect(shown).toContain('Acquisition history: nothing recorded how it was installed');
+    const evidence = screen.getByTestId('artifact-evidence').textContent ?? '';
+    expect(evidence).toContain('app 5.1.3 amd64, 42 files');
+    expect(evidence).toContain('sha256 abcdef012345');
+    expect(evidence).toContain('key 1111222233334444');
+  });
+
+  it('lists how a modified installation departs from the artifact', () => {
+    const a = assessment({
+      vendor: {
+        ...assessment().vendor,
+        state: 'insufficient_evidence',
+        identity: {
+          verified: false,
+          edition: 'oss',
+          reason: 'installed package is not confirmed',
+          installed: { status: 'unknown', reason: 'the installed files differ' },
+          offered: { status: 'official', reason: 'offered by the official repository' },
+          acquisition: {
+            state: 'repository_id_recorded',
+            repository: 'app',
+            reason: 'DNF records the repository id app, not where it pointed',
+          },
+          artifact: {
+            state: 'fail',
+            sha256: 'abcdef0123456789abcdef',
+            difference_count: 3,
+            differences: ['/usr/share/app/a.js: content differs'],
+            configuration_differences: ['/etc/default/app: content differs'],
+          },
+        },
+      },
+    });
+    render(
+      <ApplicationHostsTable
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
+        onChanged={() => {}}
+      />,
+    );
+    const shown = screen.getByTestId('installed-identity').textContent ?? '';
+    expect(shown).toContain('unknown (the installed files differ)');
+    expect(shown).not.toContain('official:');
+    expect(shown).toContain('not where it pointed');
+    const evidence = screen.getByTestId('artifact-evidence').textContent ?? '';
+    expect(evidence).toContain('/usr/share/app/a.js: content differs');
+    expect(evidence).toContain('and 2 more');
+    expect(evidence).toContain('not judged: /etc/default/app');
+  });
+
+  it('adds no identity block for a product that reports none', () => {
+    render(
+      <ApplicationHostsTable
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp()] }] })}
+        onChanged={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId('installed-identity')).toBeNull();
+  });
+
   it('lists every required stop in order, ending at the offered release', () => {
     const a = assessment({
       route: 'guided_upgrade',
@@ -542,5 +638,262 @@ describe('RepositoryUpdates with an assessed application', () => {
     );
     expect(within(row).getByText('Offered version fixes it')).toBeTruthy();
     expect(await screen.findByTestId('application-app')).toBeTruthy();
+  });
+});
+
+describe('what a prerequisite or guided upgrade asks of the operator', () => {
+  const show = (a: ApplicationAssessment) =>
+    render(
+      <ApplicationHostsTable
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
+        onChanged={() => {}}
+      />,
+    );
+
+  it('states what each prerequisite needs beside its status', () => {
+    show(
+      assessment({
+        prerequisites: [
+          {
+            id: 'recovery_readiness',
+            label: 'Recovery readiness',
+            status: 'checked_before_install',
+            detail: 'Database and configuration backups of the installed release in /var/backups/app',
+          },
+          {
+            id: 'plugin_compatibility',
+            label: 'Plugin compatibility',
+            status: 'checked_before_install',
+            detail: 'Every installed plugin must declare support for the offered release',
+          },
+        ],
+      }),
+    );
+    const list = screen.getByTestId('prerequisites').textContent;
+    expect(list).toContain('backups of the installed release in /var/backups/app');
+    expect(list).toContain('Every installed plugin must declare support');
+  });
+
+  const guided = {
+    reasons: [{ code: 'series', message: 'leaving the installed series is guided' }],
+    target: '6.0.0',
+    next_required_stop: null,
+    required_stops: [],
+    reference: 'https://docs.example.com/upgrade',
+    steps: ['Back up the database and configuration.', 'Confirm every plugin supports the target.'],
+  };
+
+  it('lists the guided steps when the vendor names no ordered releases', () => {
+    show(assessment({ route: 'guided_upgrade', guided_upgrade: { ...guided, ordered_path: [] } }));
+    const steps = within(screen.getByTestId('guided-steps')).getAllByRole('listitem');
+    expect(steps.map((s) => s.textContent)).toEqual(guided.steps);
+    expect(screen.queryByTestId('ordered-path')).toBeNull();
+  });
+
+  it('keeps the ordered release path as the guidance when there is one', () => {
+    show(
+      assessment({
+        route: 'guided_upgrade',
+        guided_upgrade: {
+          ...guided,
+          ordered_path: [{ version: '6.0.0', kind: 'target', conditional: false }],
+        },
+      }),
+    );
+    expect(screen.getByTestId('ordered-path').textContent).toContain('6.0.0 (target)');
+    expect(screen.queryByTestId('guided-steps')).toBeNull();
+  });
+});
+
+describe('the host check an offered update needs', () => {
+  const required = assessment({
+    route: 'guided_upgrade',
+    host_check: {
+      state: 'required',
+      reason: 'no host check is recorded for this installation',
+      offered_version: '5.1.4-1',
+      checked_at: null,
+      expires_at: null,
+      checks: [],
+    },
+  });
+  const timing = { ...trackedOperationTiming };
+  beforeEach(() => {
+    Object.assign(trackedOperationTiming, { pollMs: 2, arrivalReads: 1 });
+  });
+  afterEach(() => {
+    Object.assign(trackedOperationTiming, timing);
+  });
+  const show = (item: HostApplication, onChanged: () => void = () => {}) =>
+    render(
+      <ApplicationHostsTable
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [item] }] })}
+        onChanged={onChanged}
+      />,
+    );
+
+  it('says what is required for which offer and runs it on request', async () => {
+    fetchMock.mockResolvedValue(json(200, { state: 'passed', assessment: null }));
+    const onChanged = vi.fn();
+    show(hostApp({ assessment: required }), onChanged);
+    const shown = screen.getByTestId('host-check').textContent;
+    expect(shown).toContain('Host check required');
+    expect(shown).toContain('5.1.4-1');
+    expect(shown).toContain('no host check is recorded');
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/third-party-updates/systems/7/applications/app/host-check');
+    expect(init.method).toBe('POST');
+  });
+
+  const proxyGaveUp = () => new Response('Internal Server Error', { status: 500 });
+  const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
+  /** A check that outlasts its request and ends with the given record. */
+  const slow = (ending: Record<string, unknown>) => {
+    let done = false;
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return proxyGaveUp();
+      return json(
+        200,
+        done
+          ? { operation_id: 'o', state: 'finished', ...ending }
+          : { operation_id: 'o', state: 'running' },
+      );
+    });
+    return () => {
+      done = true;
+    };
+  };
+
+  it('shows a refusal with its reason', async () => {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? json(409, { detail: 'no update is offered' })
+        : json(200, {
+            operation_id: 'o',
+            state: 'finished',
+            status_code: 409,
+            detail: 'no update is offered',
+          }),
+    );
+    show(hostApp({ assessment: required }));
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    expect((await screen.findByRole('alert')).textContent).toBe('no update is offered');
+    expect(posts()).toHaveLength(1);
+  });
+
+  it.each([
+    ['passed', 'Host check passed'],
+    ['failed', 'Host check failed'],
+  ])('follows a slow check to its end when it %s, asking for it once', async (state, label) => {
+    const finish = slow({ status_code: 200, result: { state } });
+    const onChanged = vi.fn();
+    show(hostApp({ assessment: required }), onChanged);
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    await waitFor(() =>
+      expect(screen.getByTestId('host-check-running').textContent).toContain('still running'),
+    );
+    expect(screen.getByRole('button', { name: 'Check this host before planning' })).toHaveProperty(
+      'disabled',
+      true,
+    );
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    finish();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('host-check-finished').textContent).toContain(label);
+    expect(screen.queryByTestId('host-check-running')).toBeNull();
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('delivers a refusal that arrives after the request was given up', async () => {
+    slow({ status_code: 409, detail: 'the host lists no single server package' })();
+    show(hostApp({ assessment: required }));
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'the host lists no single server package',
+    );
+  });
+
+  it.each([
+    ['the proxy fails', async () => proxyGaveUp(), 'HTTP 500'],
+    ['the line drops', () => Promise.reject(new TypeError('network error')), 'got no answer'],
+  ])(
+    'says unconfirmed and reads the host again when %s and a restart lost the record',
+    async (_name, send, saw) => {
+      fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
+        init?.method === 'POST' ? send() : json(200, { operation_id: 'o', state: 'unknown' }),
+      );
+      const onChanged = vi.fn();
+      show(hostApp({ assessment: required }), onChanged);
+      fireEvent.click(screen.getByText('Check this host before planning'));
+      const shown = (await screen.findByRole('alert')).textContent;
+      expect(shown).toContain('The outcome could not be confirmed');
+      expect(shown).toContain(saw);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('host-check-finished')).toBeNull();
+      expect(posts()).toHaveLength(1);
+    },
+  );
+
+  it('says the same when the record disappears while it is being followed', async () => {
+    let reads = 0;
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return proxyGaveUp();
+      reads += 1;
+      return json(200, { operation_id: 'o', state: reads < 3 ? 'running' : 'unknown' });
+    });
+    const onChanged = vi.fn();
+    show(hostApp({ assessment: required }), onChanged);
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    expect((await screen.findByRole('alert')).textContent).toContain(
+      'The outcome could not be confirmed',
+    );
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('shows a refusal the API answered as it is, without calling it unconfirmed', async () => {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? json(403, { detail: 'not permitted for this host' })
+        : json(200, { operation_id: 'o', state: 'unknown' }),
+    );
+    const onChanged = vi.fn();
+    show(hostApp({ assessment: required }), onChanged);
+    fireEvent.click(screen.getByText('Check this host before planning'));
+    expect((await screen.findByRole('alert')).textContent).toBe('not permitted for this host');
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('follows a check found running when the page opens, without asking for one', async () => {
+    const finish = slow({ status_code: 200, result: { state: 'passed' } });
+    const onChanged = vi.fn();
+    const running = assessment({
+      ...required,
+      host_check: { ...required.host_check!, running_operation: 'o'.repeat(32) },
+    });
+    show(hostApp({ assessment: running }), onChanged);
+    await waitFor(() =>
+      expect(screen.getByTestId('host-check-running').textContent).toContain('still running'),
+    );
+    finish();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(posts()).toHaveLength(0);
+    expect(String(fetchMock.mock.calls[0][0])).toContain(`operation_id=${'o'.repeat(32)}`);
+  });
+
+  it('is not offered to a caller the route would refuse', () => {
+    show(hostApp({ assessment: required, can_verify: false }));
+    expect(screen.queryByText('Check this host before planning')).toBeNull();
+    expect(screen.getByTestId('host-check-not-permitted')).toBeTruthy();
+  });
+
+  it('is absent for a product without one', () => {
+    show(hostApp());
+    expect(screen.queryByTestId('host-check')).toBeNull();
+    expect(screen.queryByText('Check this host before planning')).toBeNull();
   });
 });

@@ -51,85 +51,63 @@ version or a command that could not run is ``insufficient_evidence`` or
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
-from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..db.models import (
-    AuditEvent,
     CveRecord,
-    HostFacts,
     Package,
-    PackageAcquisitionRevocation,
-    PackageHistory,
     PackageUpdate,
-    PatchUpdateExecutionHost,
     PatchUpdateExecutionHostPackage,
-    PatchUpdatePlanSelectedPackage,
     System,
 )
 from . import application_mapping_service as mappings
 from . import cve_version_ranges as ranges
+from . import governed_application_service as governed
 from . import update_origin_service as origins
 from . import vendor_release_notice_service as notices
-from .audit_event_service import emit
+from .governed_application_service import (  # noqa: F401; pylint: disable=unused-import
+    ACQUISITION_EVIDENCE,
+    AT_DISPATCH,
+    CODE_NOT_QUALIFIED,
+    CODE_PROBE_FAILED,
+    FIX_OFFERED,
+    INSUFFICIENT,
+    MET,
+    NO_BRANCH_FIX,
+    NO_VENDOR_FINDING,
+    REPOSITORY_LAG,
+    ROUTE_BLOCKED,
+    ROUTE_GUIDED,
+    ROUTE_NONE,
+    ROUTE_PACKAGE,
+    TOPOLOGY_CONFLICT,
+    TOPOLOGY_MULTI,
+    TOPOLOGY_SINGLE,
+    TOPOLOGY_UNKNOWN,
+    UNKNOWN,
+    UNMET,
+    VERIFICATION_ACTION,
+    audited_revision,
+    changed_since,
+    coverage,
+    installed_revisions,
+    revision_key,
+    snapshot,
+    topology,
+)
 
 MAPPING_ID = "gitlab"
 
-# Fix states.
-# The installed origin of an APT package is recorded only through this path: a
-# governed exact install whose own execution record, plan snapshot and a fresh
-# live observation all agree. It is a separate kind from the package manager's
-# own history (``dnf_from_repo``) and is not read as generic origin history.
-ACQUISITION_EVIDENCE = "governed_install"
-FIX_OFFERED = "fix_offered"
-REPOSITORY_LAG = "repository_lag"
-NO_BRANCH_FIX = "no_branch_fix"
-NO_VENDOR_FINDING = "no_vendor_finding"
-INSUFFICIENT = "insufficient_evidence"
 
-# Routes.
-ROUTE_PACKAGE = "package_update"
-ROUTE_GUIDED = "guided_upgrade"
-ROUTE_BLOCKED = "blocked"
-ROUTE_NONE = "none"
-
-# Topology states.
-TOPOLOGY_SINGLE = "single_node_declared"
-TOPOLOGY_MULTI = "multi_node_declared"
-TOPOLOGY_CONFLICT = "conflicting_declarations"
-TOPOLOGY_UNKNOWN = "unknown"
-
-# Prerequisite statuses.
-MET = "met"
-UNMET = "unmet"
-UNKNOWN = "unknown"
-AT_DISPATCH = "checked_before_install"
-
-# Blocker codes shared with the generic discovery vocabulary.
-CODE_NOT_QUALIFIED = "not_qualified"
-CODE_PROBE_FAILED = "probe_failed"
-
-VERIFICATION_ACTION = "third_party_application.verification_recorded"
-
-_INSTALLATION_LABELS = {
-    "container": "Container image installations are not observed",
-    "helm": "Helm chart installations are not observed",
-    "source": "Source installations are not observed",
-    "binary_archive": "Binary archive installations are not observed",
-}
-
-_SAFE_PATH = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")
 _SERVICE_LINE = re.compile(
     r"^\s*(?P<state>run|down|finish):\s+(?P<name>[A-Za-z0-9_.-]+):\s*(?P<rest>.*)$"
 )
 _UPTIME = re.compile(r"\(pid\s+\d+\)\s+(\d+)s")
-_LOCAL_URL = re.compile(r"^http://127\.0\.0\.1(:\d{1,5})?/[A-Za-z0-9_./-]{1,100}$")
 _RUNTIME_LINE = re.compile(r"^deployments\{(?P<labels>[^}]*)\}\s+1(?:\.0)?\s*$")
 _LABEL = re.compile(r'(\w+)="([^"]*)"')
 _VERSION_HEAD = re.compile(r"^\s*(\d+\.\d+\.\d+)")
@@ -190,43 +168,13 @@ def classify_packages(
     return {"role": role, "servers": servers, "excluded_components": excluded}
 
 
-def coverage(doc: Dict[str, Any]) -> Dict[str, Any]:
-    """What the package inventory can and cannot see. An installation type that
-    leaves no package behind is unknown, not absent."""
-    types = doc["installation_types"]
-    return {
-        "observed": list(types["supported"]),
-        "unknown": [
-            {
-                "type": kind,
-                "status": "unknown",
-                "reason": _INSTALLATION_LABELS.get(
-                    kind, f"{kind} installations are not observed"
-                ),
-            }
-            for kind in types["unsupported"]
-        ],
-    }
-
-
 # -- release identity and vendor-authored CVE records --------------------------
 
 _RELEASE_MARK = re.compile(r"^(?:\d+:)?\d+\.\d+\.\d+-([a-z]+)\.\d+")
 
 
-def _repo_matches(manager: str, repo: Optional[str], base: str) -> bool:
-    if not repo:
-        return False
-    text = repo.rstrip("/").lower()
-    base = base.rstrip("/").lower()
-    if manager == "apt":
-        return text == base or text.startswith(base + "/")
-    return text == base
-
-
 def _sources(upd: PackageUpdate) -> List[str]:
-    listed = [s.get("repo") for s in (upd.origin_sources or []) if s.get("repo")]
-    return listed or ([upd.origin_repo] if upd.origin_repo else [])
+    return [repo for repo, _channel in governed.sources(upd)]
 
 
 def _release_marker_problem(
@@ -252,42 +200,9 @@ def installed_provenance(
     record that is missing or was made for another revision is unknown, and a
     repository that is not the official one is unofficial; neither confirms the
     installed release is the vendor's."""
-    repo = pkg.install_origin_repo
-    identity = origins.package_identity(
-        pkg.package_type, pkg.epoch, pkg.installed_version, pkg.architecture
-    )
-    evidence = pkg.install_origin_evidence
-    if evidence == ACQUISITION_EVIDENCE:
-        # Praxis's own record of a governed install, not the package manager's
-        # history, so it counts only while the execution it was made from still
-        # stands and the installed observation is fresh.
-        if acquisition is None or acquisition.get("status") != "ok":
-            why = (acquisition or {}).get("reason") or "it was not re-checked"
-            return {
-                "status": "unknown",
-                "repository": None,
-                "evidence": None,
-                "reason": "the record of the governed installation no longer "
-                f"holds: {why}",
-            }
-        if acquisition.get("repository") != repo:
-            return {
-                "status": "unknown",
-                "repository": None,
-                "evidence": None,
-                "reason": "the record of the governed installation names a "
-                "different repository than the execution it came from",
-            }
-    elif evidence != "dnf_from_repo":
-        repo = None
-    if not repo or identity is None or pkg.install_origin_identity != identity:
-        return {
-            "status": "unknown",
-            "repository": None,
-            "evidence": None,
-            "reason": "neither the package manager nor a governed installation "
-            "recorded where the installed revision came from",
-        }
+    repo, evidence, problem = governed.recorded_origin(pkg, acquisition)
+    if problem is not None:
+        return problem
     if not marker:
         return {
             "status": "unknown",
@@ -297,7 +212,7 @@ def installed_provenance(
     problem = _release_marker_problem(pkg.installed_version, marker, "installed")
     if problem:
         return {"status": "unofficial", "repository": repo, "reason": problem}
-    if not any(_repo_matches(manager, repo, base) for base in bases):
+    if not any(governed.repo_matches(manager, repo, base) for base in bases):
         return {
             "status": "unofficial",
             "repository": repo,
@@ -363,7 +278,9 @@ def release_identity(
             }
         else:
             for repo in sources:
-                if not any(_repo_matches(manager, repo, base) for base in bases):
+                if not any(
+                    governed.repo_matches(manager, repo, base) for base in bases
+                ):
                     offered = {
                         "status": "unofficial",
                         "reason": f"{repo} is not the official repository of the "
@@ -1072,79 +989,6 @@ def _same_series(version: Optional[str], installed_up: str) -> Optional[str]:
 # -- topology and inventory prerequisites -------------------------------------
 
 
-def topology(system: Optional[System], cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """The operator's declaration of the installation's shape. Praxis sees
-    packages, not roles, so a single-node installation is only ever declared;
-    the host is then asked, before the install, whether it runs every role."""
-    spec = cfg.get("topology") or {}
-    names = {t.name for t in (system.tags if system is not None else [])}
-    single = spec.get("single_node_tag") in names
-    multi = spec.get("multi_node_tag") in names
-    if single and multi:
-        state, why = (
-            TOPOLOGY_CONFLICT,
-            "the host carries both the single-node and the multi-node declaration",
-        )
-    elif multi:
-        state, why = (
-            TOPOLOGY_MULTI,
-            "the host is declared part of a multi-node installation",
-        )
-    elif single:
-        state, why = TOPOLOGY_SINGLE, "the host is declared a single-node installation"
-    else:
-        state, why = (
-            TOPOLOGY_UNKNOWN,
-            "no declaration says whether this installation is single-node; "
-            f"tag the host {spec.get('single_node_tag')!r} after confirming it",
-        )
-    return {"state": state, "detail": why}
-
-
-def _free_space(db: Session, system_id: int, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    spec = cfg.get("prerequisites") or {}
-    need = int(spec.get("min_free_bytes") or 0)
-    facts = db.query(HostFacts).filter(HostFacts.system_id == system_id).first()
-    disks = facts.disks if facts is not None else None
-    base = {"id": "free_space", "label": "Free disk space"}
-    if not disks:
-        return {
-            **base,
-            "status": UNKNOWN,
-            "detail": "no disk facts have been collected",
-        }
-    worst: Optional[int] = None
-    for path in spec.get("free_space_paths") or []:
-        best = None
-        for disk in disks:
-            mount = str(disk.get("mountpoint") or "")
-            if (
-                path == mount
-                or path.startswith(mount.rstrip("/") + "/")
-                or mount == "/"
-            ):
-                if best is None or len(mount) > len(str(best.get("mountpoint"))):
-                    best = disk
-        if best is None:
-            return {
-                **base,
-                "status": UNKNOWN,
-                "detail": f"no filesystem is known for {path}",
-            }
-        free = int(best.get("free_bytes") or 0)
-        worst = free if worst is None else min(worst, free)
-    if worst is None:
-        return {**base, "status": UNKNOWN, "detail": "no paths are configured"}
-    gib = need / 1024**3
-    if worst < need:
-        return {
-            **base,
-            "status": UNMET,
-            "detail": f"{worst} bytes free, below the {gib:.0f} GiB Praxis requires",
-        }
-    return {**base, "status": MET, "detail": f"{worst} bytes free"}
-
-
 def _prerequisites(
     db: Session,
     system: System,
@@ -1179,7 +1023,7 @@ def _prerequisites(
                 ),
             }
         )
-    items.append(_free_space(db, system.id, cfg))
+    items.append(governed.free_space(db, system.id, cfg))
     for ident, label, detail in (
         (
             "recovery_readiness",
@@ -1431,65 +1275,18 @@ def assess(
     }
 
 
-def snapshot(assessment: Dict[str, Any]) -> Dict[str, Any]:
-    """The part of an assessment approval records, so dispatch can tell that the
-    basis changed."""
-    return {
-        "route": assessment["route"],
-        "topology": assessment["topology"]["state"],
-        "fixed_version": assessment["versions"]["fixed"],
-        "fix_state": assessment["vendor"]["state"],
-    }
-
-
-def changed_since(
-    recorded: Optional[Dict[str, Any]], current: Dict[str, Any]
-) -> List[Dict[str, str]]:
-    """Blockers when what approval relied on no longer holds."""
-    if not recorded:
-        return []
-    now = snapshot(current)
-    out = []
-    if recorded.get("topology") != now["topology"]:
-        out.append(
-            {
-                "code": CODE_NOT_QUALIFIED,
-                "message": "the declared topology changed since the update was approved",
-            }
-        )
-    if current["route"] != ROUTE_PACKAGE:
-        out.append(
-            {
-                "code": CODE_NOT_QUALIFIED,
-                "message": "the update is no longer a package update for this installation",
-            }
-        )
-    return out
-
-
 # -- read-only host checks ---------------------------------------------------
-
-
-def _path(value: Any, what: str) -> str:
-    text = str(value or "")
-    if not _SAFE_PATH.match(text):
-        raise ValueError(f"{what} is not a safe absolute path")
-    return text
-
-
-def _sh(script: str) -> List[str]:
-    return ["sh", "-c", script]
 
 
 def _services_argv() -> List[str]:
     # The status command exits non-zero while any service is down, and that is
     # exactly the answer wanted, so its exit status is not the signal. A host
     # that cannot report prints no service lines at all.
-    return _sh("gitlab-ctl status 2>&1; true")
+    return governed.sh("gitlab-ctl status 2>&1; true")
 
 
 def _ready_argv() -> List[str]:
-    return _sh(
+    return governed.sh(
         "for s in https http; do "
         'c=$(curl -ksS -o /dev/null -w "%{http_code}" --max-time 15 '
         '"$s://127.0.0.1/-/readiness" 2>/dev/null); '
@@ -1497,27 +1294,39 @@ def _ready_argv() -> List[str]:
     )
 
 
-def pre_install_argvs(cfg: Dict[str, Any]) -> List[List[str]]:
+def pre_install_argvs(
+    cfg: Dict[str, Any],
+    *,
+    manager: Optional[str] = None,
+    candidate: Optional[Dict[str, Any]] = None,
+) -> List[List[str]]:
     """Read-only commands run immediately before the install: service states,
     the recovery archives, unfinished background migrations, free disk space and
     the instance's readiness. Each exits zero so that a negative answer is judged
-    here instead of surfacing as a failure."""
+    here instead of surfacing as a failure. The commands are the same for every
+    package manager and candidate."""
+    del manager, candidate
     spec = cfg.get("prerequisites") or {}
-    data = shlex.quote(_path(spec.get("backup_dir"), "backup_dir"))
-    conf = shlex.quote(_path(spec.get("config_backup_dir"), "config_backup_dir"))
-    backups = _sh(
+    data = shlex.quote(governed.safe_path(spec.get("backup_dir"), "backup_dir"))
+    conf = shlex.quote(
+        governed.safe_path(spec.get("config_backup_dir"), "config_backup_dir")
+    )
+    backups = governed.sh(
         f"echo PRAXIS_DATA; find {data} -maxdepth 1 -type f -size +0 "
         "-name '*_gitlab_backup.tar' -printf '%T@ %s %f\\n' 2>/dev/null; "
         f"echo PRAXIS_CONFIG; find {conf} -maxdepth 1 -type f -size +0 "
         "-name 'gitlab_config_*.tar' -printf '%T@ %s %f\\n' 2>/dev/null; "
         "echo PRAXIS_NOW; date +%s"
     )
-    migrations = _sh(
+    migrations = governed.sh(
         f'gitlab-psql -t -A -c "{_MIGRATION_SQL}" 2>&1 && echo {_QUERY_OK} '
         f"|| echo {_UNAVAILABLE}"
     )
-    paths = [_path(p, "free_space_paths") for p in spec.get("free_space_paths") or []]
-    disk = _sh(
+    paths = [
+        governed.safe_path(p, "free_space_paths")
+        for p in spec.get("free_space_paths") or []
+    ]
+    disk = governed.sh(
         "".join(
             f"echo 'PRAXIS_DF {path}'; df -Pk {shlex.quote(path)} 2>/dev/null | tail -n 1; "
             for path in paths
@@ -1542,15 +1351,11 @@ def parse_services(text: str) -> Dict[str, Dict[str, Any]]:
     return services
 
 
-def _fail(code: str, message: str) -> Dict[str, str]:
-    return {"code": code, "message": message}
-
-
 def _service_blockers(cfg: Dict[str, Any], text: str) -> List[Dict[str, str]]:
     services = parse_services(text)
     if not services:
         return [
-            _fail(
+            governed.fail(
                 CODE_PROBE_FAILED,
                 "the host could not report GitLab service states; nothing was installed",
             )
@@ -1561,7 +1366,7 @@ def _service_blockers(cfg: Dict[str, Any], text: str) -> List[Dict[str, str]]:
     out = []
     if absent:
         out.append(
-            _fail(
+            governed.fail(
                 CODE_NOT_QUALIFIED,
                 "this host does not run every server role locally ("
                 + ", ".join(absent)
@@ -1570,7 +1375,7 @@ def _service_blockers(cfg: Dict[str, Any], text: str) -> List[Dict[str, str]]:
         )
     if down:
         out.append(
-            _fail(
+            governed.fail(
                 CODE_NOT_QUALIFIED,
                 "services are not running before the update: " + ", ".join(down),
             )
@@ -1578,145 +1383,23 @@ def _service_blockers(cfg: Dict[str, Any], text: str) -> List[Dict[str, str]]:
     return out
 
 
-def _sections(text: str) -> Dict[str, List[str]]:
-    sections: Dict[str, List[str]] = {}
-    current = None
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if line.startswith("PRAXIS_"):
-            current = line
-            sections.setdefault(current, [])
-        elif current and line:
-            sections[current].append(line)
-    return sections
-
-
-def _newest(values: Sequence[str]) -> Optional[float]:
-    nums = []
-    for v in values:
-        try:
-            nums.append(float(v))
-        except ValueError:
-            continue
-    return max(nums) if nums else None
-
-
 _DATA_BACKUP = re.compile(
     r"^(?P<ts>\d+)_\d{4}_\d{2}_\d{2}(?:_(?P<ver>\d+\.\d+\.\d+)(?P<ee>-ee)?)?"
     r"_gitlab_backup\.tar$"
 )
 _CONFIG_BACKUP = re.compile(r"^gitlab_config_(?P<ts>\d+)_\d{4}_\d{2}_\d{2}\.tar$")
-# A tar is written after the time in its name, never before it, and a backup of a
-# large instance can take hours.
-_MAX_WRITE_SECONDS = 12 * 3600
 
 
-def _archives(lines: Sequence[str]) -> List[Tuple[float, int, str]]:
-    found = []
-    for line in lines:
-        parts = line.split(None, 2)
-        if len(parts) != 3:
-            continue
-        try:
-            found.append((float(parts[0]), int(parts[1]), parts[2]))
-        except ValueError:
-            continue
-    return found
+def _taken_from(version: str, edition_id: Optional[str]):
+    """A data archive belongs to the installation only when it names the
+    installed release and edition."""
 
-
-def _recovery_problem(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-    label: str,
-    archives: Sequence[Tuple[float, int, str]],
-    pattern: "re.Pattern[str]",
-    *,
-    now: float,
-    max_age: float,
-    skew: float,
-    version: Optional[str] = None,
-    edition_id: Optional[str] = None,
-) -> Optional[str]:
-    """Why no archive proves recovery readiness, or None when one does. An
-    archive counts only if it is a nonempty regular file with the vendor's
-    naming, written when its name says, not in the future, recent enough and
-    (for data) taken from the version and edition now installed."""
-    if not archives:
-        return (
-            f"no nonempty regular {label} archive was found in the default location; "
-            "create one and keep a copy off the host"
+    def matches(found: "re.Match[str]") -> bool:
+        return found.group("ver") == version and bool(found.group("ee")) == (
+            edition_id == "ee"
         )
-    seen = set()
-    for mtime, size, name in archives:
-        match = pattern.match(name)
-        if size <= 0:
-            seen.add("empty")
-            continue
-        if match is None:
-            seen.add("name")
-            continue
-        stamp = int(match.group("ts"))
-        if (
-            mtime > now + skew
-            or stamp > now + skew
-            or not stamp - skew <= mtime <= stamp + _MAX_WRITE_SECONDS
-        ):
-            seen.add("time")
-            continue
-        if version is not None and (
-            match.group("ver") != version
-            or bool(match.group("ee")) != (edition_id == "ee")
-        ):
-            seen.add("version")
-            continue
-        if now - mtime > max_age:
-            seen.add("old")
-            continue
-        return None
-    for key, text in (
-        ("version", f"no {label} archive was taken from the installed version"),
-        (
-            "old",
-            f"the newest compatible {label} archive is older than {int(max_age // 3600)} hours",
-        ),
-        ("time", f"the {label} archives carry implausible times"),
-        ("empty", f"the {label} archives are empty"),
-        ("name", f"the {label} archives are not in the vendor's naming"),
-    ):
-        if key in seen:
-            return text
-    return f"no usable {label} archive was found"
 
-
-def _disk_blockers(cfg: Dict[str, Any], text: str) -> List[Dict[str, str]]:
-    spec = cfg.get("prerequisites") or {}
-    need = int(spec.get("min_free_bytes") or 0)
-    sec = _sections(text)
-    blockers: List[Dict[str, str]] = []
-    paths = spec.get("free_space_paths") or []
-    if not paths:
-        return [_fail(CODE_PROBE_FAILED, "no disk paths are configured to check")]
-    for path in paths:
-        rows = sec.get(f"PRAXIS_DF {path}", [])
-        avail = None
-        if rows:
-            fields = rows[-1].split()
-            if len(fields) >= 6 and fields[3].isdigit():
-                avail = int(fields[3]) * 1024
-        if avail is None:
-            blockers.append(
-                _fail(
-                    CODE_PROBE_FAILED,
-                    f"the host could not report free space for {path}; nothing was installed",
-                )
-            )
-        elif avail < need:
-            blockers.append(
-                _fail(
-                    CODE_NOT_QUALIFIED,
-                    f"{path} has {avail} bytes free, below the {need / 1024**3:.0f} GiB "
-                    "Praxis requires before an update",
-                )
-            )
-    return blockers
+    return matches
 
 
 def _ready_blockers(text: str) -> List[Dict[str, str]]:
@@ -1725,13 +1408,13 @@ def _ready_blockers(text: str) -> List[Dict[str, str]]:
         return []
     if answered:
         return [
-            _fail(
+            governed.fail(
                 CODE_NOT_QUALIFIED,
                 f"the instance is not healthy before the update (readiness answered {answered[-1]})",
             )
         ]
     return [
-        _fail(
+        governed.fail(
             CODE_PROBE_FAILED,
             "the host did not answer the readiness check; nothing was installed",
         )
@@ -1756,17 +1439,23 @@ def evaluate_pre_install(  # pylint: disable=too-many-locals
     installed_version: Optional[str] = None,
     manager: Optional[str] = None,
     name: Optional[str] = None,
+    offered_version: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """Blockers from the pre-install commands; empty only when the host confirms
     every role is running locally, a usable data and configuration backup exist,
     no background migration is unfinished, free space is sufficient and the
     instance answers its readiness check. Anything missing or ambiguous refuses."""
+    del offered_version  # nothing the host reports depends on it
     if len(outputs) < 5:
-        return [_fail(CODE_PROBE_FAILED, "the GitLab prerequisite checks did not run")]
+        return [
+            governed.fail(
+                CODE_PROBE_FAILED, "the GitLab prerequisite checks did not run"
+            )
+        ]
     blockers = _service_blockers(cfg, outputs[0])
     spec = cfg.get("prerequisites") or {}
-    sec = _sections(outputs[1])
-    now = _newest(sec.get("PRAXIS_NOW", []))
+    sec = governed.sections(outputs[1])
+    now = governed.newest(sec.get("PRAXIS_NOW", []))
     max_age = float(spec.get("backup_max_age_hours") or 24) * 3600
     skew = float(spec.get("config_backup_max_clock_skew_seconds") or 300)
     found = (
@@ -1780,11 +1469,13 @@ def evaluate_pre_install(  # pylint: disable=too-many-locals
     edition_id = found[1]["id"] if found is not None else None
     if now is None:
         blockers.append(
-            _fail(CODE_PROBE_FAILED, "the host did not report the time of its backups")
+            governed.fail(
+                CODE_PROBE_FAILED, "the host did not report the time of its backups"
+            )
         )
     elif installed_up is None:
         blockers.append(
-            _fail(
+            governed.fail(
                 CODE_PROBE_FAILED,
                 "the installed release is unknown, so a compatible backup cannot be confirmed",
             )
@@ -1794,19 +1485,21 @@ def evaluate_pre_install(  # pylint: disable=too-many-locals
             ("data backup", "PRAXIS_DATA", _DATA_BACKUP, installed_up),
             ("configuration backup", "PRAXIS_CONFIG", _CONFIG_BACKUP, None),
         ):
-            problem = _recovery_problem(
+            problem = governed.recovery_problem(
                 label,
-                _archives(sec.get(key, [])),
+                governed.archives(sec.get(key, [])),
                 pattern,
                 now=now,
                 max_age=max_age,
                 skew=skew,
-                version=version,
-                edition_id=edition_id,
+                compatible=_taken_from(version, edition_id) if version else None,
+                naming="the vendor's naming",
             )
             if problem:
                 blockers.append(
-                    _fail(CODE_NOT_QUALIFIED, f"recovery is not ready: {problem}")
+                    governed.fail(
+                        CODE_NOT_QUALIFIED, f"recovery is not ready: {problem}"
+                    )
                 )
     migrations = outputs[2]
     lines = [
@@ -1816,69 +1509,24 @@ def evaluate_pre_install(  # pylint: disable=too-many-locals
     ]
     if _QUERY_OK not in migrations or _UNAVAILABLE in migrations:
         blockers.append(
-            _fail(
+            governed.fail(
                 CODE_PROBE_FAILED,
                 "the host could not report background migration status; nothing was installed",
             )
         )
     elif lines:
         blockers.append(
-            _fail(
+            governed.fail(
                 CODE_NOT_QUALIFIED,
                 f"{len(lines)} background migration(s) are unfinished; wait for them to finish",
             )
         )
-    return blockers + _disk_blockers(cfg, outputs[3]) + _ready_blockers(outputs[4])
+    return (
+        blockers + governed.disk_blockers(cfg, outputs[3]) + _ready_blockers(outputs[4])
+    )
 
 
 # -- verification --------------------------------------------------------------
-
-
-def _local_url(value: Any) -> str:
-    text = str(value or "")
-    if not _LOCAL_URL.match(text):
-        raise ValueError("the runtime identity URL must be a local http address")
-    return text
-
-
-_PLAIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
-_DPKG_STATES = (
-    "installed",
-    "config-files",
-    "half-installed",
-    "unpacked",
-    "half-configured",
-    "triggers-awaited",
-    "triggers-pending",
-    "not-installed",
-)
-_REVISION_LINE = re.compile(
-    r"^(?P<state>" + "|".join(_DPKG_STATES) + r")\t(?P<version>\S+)\t(?P<arch>\S+)$"
-)
-_EPOCH = re.compile(r"^(?:(\d+)|\(none\)):")
-
-
-def _revision_argv(manager: str, name: str) -> List[str]:
-    """What the package manager itself reports for ``name``: its state, the exact
-    revision with its epoch and its architecture, one tab-separated line per
-    installed instance. dpkg also reports a package that was removed but left its
-    configuration (``config-files``) or is half installed, which is why the state
-    is part of the answer. Prints nothing when the package is unknown or the
-    query fails; the answer is judged in Python."""
-    if not _PLAIN_NAME.match(name or ""):
-        raise ValueError("not a package name")
-    quoted = shlex.quote(name)
-    if manager == "rpm":
-        return _sh(
-            "rpm -q --qf "
-            "'installed\\t%{EPOCH}:%{VERSION}-%{RELEASE}\\t%{ARCH}\\n' "
-            f"{quoted} 2>/dev/null; true"
-        )
-    return _sh(
-        "dpkg-query -W -f="
-        "'${db:Status-Status}\\t${Version}\\t${Architecture}\\n' "
-        f"{quoted} 2>/dev/null; true"
-    )
 
 
 def verification_argvs(
@@ -1890,11 +1538,15 @@ def verification_argvs(
     is named, the state, exact revision and architecture the package manager
     reports for it."""
     spec = cfg.get("verification") or {}
-    version_file = shlex.quote(_path(spec.get("version_file"), "version_file"))
+    version_file = shlex.quote(
+        governed.safe_path(spec.get("version_file"), "version_file")
+    )
     runtime = spec.get("runtime") or {}
-    revision_file = shlex.quote(_path(runtime.get("revision_file"), "revision_file"))
-    metrics_url = shlex.quote(_local_url(runtime.get("metrics_url")))
-    files = _sh(
+    revision_file = shlex.quote(
+        governed.safe_path(runtime.get("revision_file"), "revision_file")
+    )
+    metrics_url = shlex.quote(governed.local_url(runtime.get("metrics_url")))
+    files = governed.sh(
         # A file may lack a trailing newline, so each marker is preceded by one.
         # The inode change time is when the file reached this host; the
         # modification time is the vendor build date.
@@ -1902,112 +1554,15 @@ def verification_argvs(
         f"cat {revision_file} 2>/dev/null; echo; echo PRAXIS_MTIME; "
         f"stat -c %Z {version_file} 2>/dev/null; echo PRAXIS_NOW; date +%s"
     )
-    running = _sh(
+    running = governed.sh(
         "echo PRAXIS_RUNTIME; "
         f"curl -s --max-time 30 {metrics_url} 2>/dev/null | grep '^deployments{{' "
         "| head -n 5; true"
     )
     argvs = [_services_argv(), files, _ready_argv(), running]
     if name:
-        argvs.append(_revision_argv(manager or "apt", name))
+        argvs.append(governed.revision_argv(manager or "apt", name))
     return argvs
-
-
-def revision_key(version: Optional[str], epoch: Optional[int] = None) -> Optional[str]:
-    """The exact revision as ``epoch:version``. An absent epoch and a zero epoch
-    are the same revision; any other epoch is part of the identity and is never
-    dropped. A version that carries its own epoch and is given a different one is
-    not a usable identity."""
-    text = (version or "").strip()
-    if not text:
-        return None
-    found = _EPOCH.match(text)
-    inline = None
-    if found:
-        inline = int(found.group(1)) if found.group(1) is not None else 0
-        text = text[found.end() :]
-    if not text:
-        return None
-    if inline is not None and epoch is not None and inline != epoch:
-        return None
-    return f"{inline if inline is not None else (epoch or 0)}:{text}"
-
-
-def installed_revisions(text: str) -> List[Dict[str, str]]:
-    """The package instances the package manager printed: state, exact revision
-    (epoch included) and architecture."""
-    found: List[Dict[str, str]] = []
-    for line in (text or "").splitlines():
-        match = _REVISION_LINE.match(line.rstrip("\r"))
-        if not match:
-            continue
-        key = revision_key(match.group("version"))
-        entry = {
-            "state": match.group("state"),
-            "revision": key or "",
-            "arch": match.group("arch"),
-        }
-        if key and entry not in found:
-            found.append(entry)
-    return found
-
-
-def audited_revision(  # pylint: disable=too-many-arguments,too-many-return-statements
-    cfg: Dict[str, Any],
-    *,
-    installed_version: Optional[str],
-    audited_at: Optional[datetime],
-    expected: Optional[str],
-    installed_epoch: Optional[int] = None,
-    expected_epoch: Optional[int] = None,
-    deployed_at: Optional[datetime] = None,
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Whether the inventory is fresh, exact evidence of the expected package
-    revision. Freshness is the time the host's packages were last observed
-    (``Package.last_audited``), never the row's update time, which any unrelated
-    write moves. The observation must be strictly later than the latest
-    deployment, not in the future and no older than the mapping's limit, and the
-    audited revision, epoch included, must be exactly the expected one."""
-    now = now or datetime.utcnow()
-    limit = (cfg.get("verification") or {}).get("inventory_max_age_hours")
-    if audited_at is None or not expected:
-        return {
-            "status": "unknown",
-            "detail": "the inventory has no audit of this package",
-        }
-    have = revision_key(installed_version, installed_epoch)
-    want = revision_key(expected, expected_epoch)
-    if have is None or want is None or have != want:
-        return {
-            "status": "unknown",
-            "detail": f"the audited inventory lists {have or installed_version}, not "
-            f"the expected {want or expected}",
-        }
-    if audited_at > now:
-        return {
-            "status": "unknown",
-            "detail": "the inventory audit time is in the future",
-        }
-    if deployed_at is not None and audited_at <= deployed_at:
-        return {
-            "status": "unknown",
-            "detail": "the inventory was not audited after the latest deployment finished",
-        }
-    if not isinstance(limit, (int, float)) or limit <= 0:
-        return {
-            "status": "unknown",
-            "detail": "the mapping sets no inventory age limit",
-        }
-    if (now - audited_at).total_seconds() > limit * 3600:
-        return {
-            "status": "unknown",
-            "detail": f"the inventory was audited more than {limit} hours ago",
-        }
-    return {
-        "status": "pass",
-        "detail": f"the inventory audited at {audited_at.isoformat()}Z lists {want}",
-    }
 
 
 def runtime_identity(text: str) -> List[Dict[str, str]]:
@@ -2033,6 +1588,7 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
     expected_epoch: Optional[int] = None,
     expected_architecture: Optional[str] = None,
     audited: Optional[Dict[str, Any]] = None,
+    manager: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Whether the running service is the expected package revision and healthy.
 
@@ -2044,6 +1600,7 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
     and the upstream version alone does not identify a packaging revision. Any
     check that cannot be made is ``unknown`` and leaves the result pending; a
     check that is made and fails is ``fail``."""
+    del manager  # the checks read the same on every package manager
     spec = cfg.get("verification") or {}
     checks: List[Dict[str, str]] = []
 
@@ -2052,15 +1609,15 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
 
     outputs = list(outputs) + [""] * (5 - len(outputs))
     services = parse_services(outputs[0])
-    sec = _sections(outputs[1])
+    sec = governed.sections(outputs[1])
     file_text = (outputs[1] or "").split("PRAXIS_REVISION", 1)[0]
     head = _VERSION_HEAD.match(file_text)
     installed_code = head.group(1) if head else None
     revision_lines = sec.get("PRAXIS_REVISION", [])
     code_revision = revision_lines[0] if revision_lines else None
     running = None
-    mtime = _newest(sec.get("PRAXIS_MTIME", []))
-    now = _newest(sec.get("PRAXIS_NOW", []))
+    mtime = governed.newest(sec.get("PRAXIS_MTIME", []))
+    now = governed.newest(sec.get("PRAXIS_NOW", []))
 
     if installed_code is None or not installed_version_upstream:
         add(
@@ -2078,73 +1635,14 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
     else:
         add("installed_code_version", "pass", f"the installed code is {installed_code}")
 
-    revision_source = None
-    live = installed_revisions(outputs[4])
-    want = revision_key(expected_revision, expected_epoch)
-    if not want:
-        add(
-            "package_revision",
-            "unknown",
-            "the package revision that should be installed is not known",
-        )
-    else:
-        relevant = [
-            e
-            for e in live
-            if not expected_architecture or e["arch"] == expected_architecture
-        ]
-        installed = [e for e in relevant if e["state"] == "installed"]
-        if live and not relevant:
-            add(
-                "package_revision",
-                "fail",
-                "the package manager reports the package only for architecture "
-                + ", ".join(sorted({e["arch"] for e in live}))
-                + f", not {expected_architecture}",
-            )
-        elif relevant and not installed:
-            states = ", ".join(sorted({e["state"] for e in relevant}))
-            add(
-                "package_revision",
-                "fail",
-                f"the package manager reports the package as {states}, not installed",
-            )
-        elif len({e["revision"] for e in installed}) > 1:
-            add(
-                "package_revision",
-                "unknown",
-                "the package manager reports more than one installed revision: "
-                + ", ".join(sorted({e["revision"] for e in installed})),
-            )
-        elif installed:
-            if installed[0]["revision"] == want:
-                revision_source = "live"
-                add(
-                    "package_revision",
-                    "pass",
-                    f"the package manager reports {want} installed",
-                )
-            else:
-                add(
-                    "package_revision",
-                    "fail",
-                    f"the package manager reports {installed[0]['revision']} "
-                    f"installed, not the expected {want}",
-                )
-        elif audited and audited.get("status") == "pass":
-            revision_source = "audited"
-            add(
-                "package_revision",
-                "pass",
-                audited["detail"] + " (the live check was not answered)",
-            )
-        else:
-            why = (audited or {}).get("detail") or "no inventory evidence"
-            add(
-                "package_revision",
-                "unknown",
-                "the package manager did not report the installed revision and " + why,
-            )
+    status, detail, revision_source = governed.package_revision_check(
+        outputs[4],
+        expected_revision=expected_revision,
+        expected_epoch=expected_epoch,
+        expected_architecture=expected_architecture,
+        audited=audited,
+    )
+    add("package_revision", status, detail)
 
     identities = runtime_identity(outputs[3])
     seen = {(i["version"], i["revision"]) for i in identities}
@@ -2242,138 +1740,13 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
     else:
         add("readiness", "unknown", "the readiness endpoint did not answer")
 
-    statuses = {c["status"] for c in checks}
-    state = (
-        "failed"
-        if "fail" in statuses
-        else ("pending" if "unknown" in statuses else "verified")
-    )
+    state = governed.verification_state(checks)
     return {
         "state": state,
         "running_version": running,
         "checks": checks,
         "revision_source": revision_source,
     }
-
-
-def _package_names(doc: Dict[str, Any]) -> List[str]:
-    return sorted({p["name"] for ed in doc["editions"] for p in ed["packages"]})
-
-
-def _approved_identity(
-    db: Session, host: PatchUpdateExecutionHost, package: Any
-) -> Dict[str, Any]:
-    """The epoch and architecture of the candidate that was approved for this
-    deployment, from the plan's selected package. Unknown when the plan row is
-    gone or several approved candidates name the same version with different
-    identities."""
-    unknown: Dict[str, Any] = {"epoch": None, "architecture": None}
-    row = (
-        db.query(PatchUpdatePlanSelectedPackage)
-        .filter(
-            PatchUpdatePlanSelectedPackage.plan_host_id == host.plan_host_id,
-            PatchUpdatePlanSelectedPackage.package_name == package.package_name,
-        )
-        .first()
-    )
-    if row is None:
-        return unknown
-    matches = [
-        c
-        for c in ((row.details or {}).get("candidates") or [])
-        if c.get("offered_version") == package.requested_version_snapshot
-    ]
-    epochs = {c.get("offered_epoch") for c in matches}
-    arches = {c.get("package_architecture") for c in matches}
-    return {
-        "epoch": next(iter(epochs)) if len(epochs) == 1 else None,
-        "architecture": next(iter(arches)) if len(arches) == 1 else None,
-    }
-
-
-def latest_deployment(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
-    """The most recent successful deployment of a server package to the host,
-    from the execution records: the revision it requested with the approved epoch
-    and architecture, and when it finished. Read only; the execution is recorded
-    by the shared dispatch."""
-    doc = mappings.get_mapping(MAPPING_ID)
-    row = (
-        db.query(PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost)
-        .join(
-            PatchUpdateExecutionHost,
-            PatchUpdateExecutionHost.id
-            == PatchUpdateExecutionHostPackage.execution_host_id,
-        )
-        .filter(
-            PatchUpdateExecutionHost.system_id_snapshot == system_id,
-            PatchUpdateExecutionHostPackage.package_name.in_(_package_names(doc)),
-            # PACKAGE_OUTCOME_SUCCEEDED of the dispatcher.
-            PatchUpdateExecutionHostPackage.outcome == "succeeded",
-        )
-        .order_by(PatchUpdateExecutionHostPackage.id.desc())
-        .first()
-    )
-    if row is None:
-        return None
-    package, host = row
-    moments = [
-        t for t in (host.completed_at, package.updated_at, package.created_at) if t
-    ]
-    approved = _approved_identity(db, host, package)
-    return {
-        "package": package.package_name,
-        "target": package.requested_version_snapshot,
-        "epoch": approved["epoch"],
-        "architecture": approved["architecture"],
-        "at": max(moments) if moments else None,
-    }
-
-
-def _latest_run(
-    db: Session, system_id: int, name: str
-) -> Optional[Tuple[PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost]]:
-    """The newest governed run of ``name`` on the host, whatever its outcome."""
-    return (
-        db.query(PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost)
-        .join(
-            PatchUpdateExecutionHost,
-            PatchUpdateExecutionHost.id
-            == PatchUpdateExecutionHostPackage.execution_host_id,
-        )
-        .filter(
-            PatchUpdateExecutionHost.system_id_snapshot == system_id,
-            PatchUpdateExecutionHostPackage.package_name == name,
-        )
-        .order_by(PatchUpdateExecutionHostPackage.id.desc())
-        .first()
-    )
-
-
-def _approved_candidate(
-    db: Session, host: PatchUpdateExecutionHost, package: Any
-) -> Optional[Dict[str, Any]]:
-    """The one candidate snapshot that was approved for the exact revision this
-    run installed, or None when none or several differing ones were."""
-    row = (
-        db.query(PatchUpdatePlanSelectedPackage)
-        .filter(
-            PatchUpdatePlanSelectedPackage.plan_host_id == host.plan_host_id,
-            PatchUpdatePlanSelectedPackage.package_name == package.package_name,
-        )
-        .first()
-    )
-    if row is None:
-        return None
-    matches = [
-        c
-        for c in ((row.details or {}).get("candidates") or [])
-        if c.get("offered_version") == package.requested_version_snapshot
-    ]
-    keys = {
-        (c.get("offered_epoch"), c.get("package_architecture"), c.get("origin_repo"))
-        for c in matches
-    }
-    return matches[0] if matches and len(keys) == 1 else None
 
 
 def _run_claim(
@@ -2407,7 +1780,7 @@ def _run_claim(
         or repo not in {r for r, _c in instances}
     ):
         return "the approved revision was not offered by exactly one known source"
-    if not any(_repo_matches(manager, repo, base) for base in bases):
+    if not any(governed.repo_matches(manager, repo, base) for base in bases):
         return f"{repo} is not the official repository of the {marker} edition"
     target = package.requested_version_snapshot
     problem = _release_marker_problem(target, marker, "installed")
@@ -2421,458 +1794,30 @@ def _run_claim(
     return repo, want
 
 
-def _run_moment(
-    package: PatchUpdateExecutionHostPackage, host: PatchUpdateExecutionHost
-) -> Optional[datetime]:
-    """When the governed run was complete. An inventory observation counts, to
-    confirm the installation or to withdraw it, only if it is strictly later."""
-    moments = [
-        t for t in (host.completed_at, package.updated_at, package.created_at) if t
-    ]
-    return max(moments) if moments else None
+# -- records -------------------------------------------------------------------
 
 
-def _revocation(
-    db: Session, package: PatchUpdateExecutionHostPackage
-) -> Optional[PackageAcquisitionRevocation]:
-    """The record that this governed run stopped vouching, if one was written."""
-    return (
-        db.query(PackageAcquisitionRevocation)
-        .filter(PackageAcquisitionRevocation.execution_package_id == package.id)
-        .first()
-    )
+def latest_deployment(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
+    """The most recent successful deployment of a server package to the host."""
+    return _APPLICATION.latest_deployment(db, system_id)
 
 
-def revoke_changed_acquisitions(  # pylint: disable=too-many-locals
-    db: Session,
-    system_id: int,
-    inventory: Sequence[Dict[str, Any]],
-    *,
-    observed_at: datetime,
-    complete: bool,
-) -> List[PackageAcquisitionRevocation]:
-    """Withdraw the authority of a governed installation the host has left.
+_APPLICATION = governed.GovernedApplication(
+    MAPPING_ID,
+    "GitLab",
+    _run_claim,
+    lambda db, system_id: latest_deployment(
+        db, system_id
+    ),  # pylint: disable=unnecessary-lambda
+)
+revoke_changed_acquisitions = _APPLICATION.revoke_changed_acquisitions
+acquisition_binding = _APPLICATION.acquisition_binding
+record_acquisition = _APPLICATION.record_acquisition
+verification_target = _APPLICATION.verification_target
+verification_status = _APPLICATION.verification_status
+record_verification = _APPLICATION.record_verification
 
-    ``inventory`` is an APT package listing observed from ``observed_at`` (taken
-    before the listing was read) and ``complete`` says it ran to its end: the
-    producer exited zero, nothing was clipped and no diagnostic came with it.
-    Only the mapping's configured APT server packages are considered, and only
-    their newest governed run on the host, when it succeeded, was an eligible
-    repository execution (the plan approved the exact revision on the strict
-    repository path from the edition's one official repository) and completed
-    before ``observed_at``. A listing that holds the package's architecture at
-    any other revision writes one durable record against that run. A listing
-    that lacks the package does so only when it is ``complete``: absence from a
-    partial or incomplete listing proves nothing and withdraws nothing.
-
-    The record is keyed by the run, not by the package row, so deleting and
-    recreating the row does not clear it, and a later scan that finds the exact
-    approved revision again does not either: only a newer successful governed
-    installation, a different run, can restore it. Observations that cannot be
-    shown to follow the run (taken at or before it completed) never withdraw
-    anything, which keeps the rule symmetric with the one that lets an
-    observation confirm it."""
-    doc = mappings.get_mapping(MAPPING_ID)
-    if doc is None:
-        return []
-    cfg = config(doc)
-    editions = {
-        entry["name"]: edition["id"]
-        for edition in doc.get("editions") or []
-        for entry in edition.get("packages") or []
-        if entry.get("manager") == origins.MANAGER_APT
-    }
-    if not editions:
-        return []
-    newest = [
-        row_id
-        for (row_id,) in db.query(func.max(PatchUpdateExecutionHostPackage.id))
-        .join(
-            PatchUpdateExecutionHost,
-            PatchUpdateExecutionHost.id
-            == PatchUpdateExecutionHostPackage.execution_host_id,
-        )
-        .filter(
-            PatchUpdateExecutionHost.system_id_snapshot == system_id,
-            PatchUpdateExecutionHostPackage.package_name.in_(sorted(editions)),
-        )
-        .group_by(PatchUpdateExecutionHostPackage.package_name)
-        .all()
-    ]
-    if not newest:
-        return []
-    runs = (
-        db.query(PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost)
-        .join(
-            PatchUpdateExecutionHost,
-            PatchUpdateExecutionHost.id
-            == PatchUpdateExecutionHostPackage.execution_host_id,
-        )
-        .filter(
-            PatchUpdateExecutionHostPackage.id.in_(newest),
-            PatchUpdateExecutionHostPackage.outcome == "succeeded",
-        )
-        .all()
-    )
-    listed: Dict[Tuple[str, str], Optional[str]] = {}
-    for entry in inventory:
-        listed[(entry.get("name") or "", entry.get("architecture") or "")] = (
-            origins.package_identity(
-                "deb",
-                entry.get("epoch"),
-                entry.get("version"),
-                entry.get("architecture"),
-            )
-        )
-    written: List[PackageAcquisitionRevocation] = []
-    for package, host in runs:
-        moment = _run_moment(package, host)
-        if moment is None or observed_at <= moment or _revocation(db, package):
-            continue
-        snap = _approved_candidate(db, host, package)
-        if snap is None:
-            continue
-        claim = _run_claim(
-            cfg, editions[package.package_name], origins.MANAGER_APT, package, snap
-        )
-        if isinstance(claim, str):
-            continue
-        _repo, want = claim
-        key = (package.package_name, snap.get("package_architecture") or "")
-        present = key in listed
-        if present and listed[key] == want:
-            continue
-        if not present and not complete:
-            continue
-        row = PackageAcquisitionRevocation(
-            system_id=system_id,
-            package_name=package.package_name,
-            architecture=snap.get("package_architecture"),
-            execution_package_id=package.id,
-            reason="different_revision" if present else "removed",
-            observed_identity=listed[key] if present else None,
-            observed_at=observed_at,
-        )
-        db.add(row)
-        written.append(row)
-    if written:
-        db.commit()
-    return written
-
-
-def acquisition_binding(  # pylint: disable=too-many-return-statements
-    db: Session,
-    pkg: Package,
-    *,
-    cfg: Dict[str, Any],
-    edition_id: Optional[str],
-    manager: str,
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Whether the installed APT package is, on trustworthy evidence, the exact
-    revision a governed installation put there from the edition's official
-    repository.
-
-    dpkg keeps no source and a repository listing cannot say how a package got
-    onto the host, so the only evidence is Praxis's own run. All of this must
-    hold: the newest governed run of this package on this host succeeded; the
-    plan it ran under approved this exact revision on the strict repository
-    path, offered by exactly one fully known repository that is the edition's
-    official one (the shared dispatch re-checked that against the host
-    immediately before installing, pinned to the exact version); the revision
-    carries the edition marker; the installed epoch, version and architecture
-    are exactly the approved ones; the newest observation of the package's
-    inventory is strictly after that run, not in the future and no older than
-    the mapping's age limit (every scan refreshes that observation, so the
-    limit is on the latest observation, not on the time since the run or the
-    verification); and no scan has since seen the package at another revision or
-    gone (``revoke_changed_acquisitions``), which no later scan undoes. Anything
-    less is reported as not holding, never as official."""
-    now = now or datetime.utcnow()
-
-    def no(reason: str) -> Dict[str, Any]:
-        return {"status": "invalid", "reason": reason}
-
-    if manager != origins.MANAGER_APT:
-        return no("only APT hosts use governed installation evidence")
-    spec = (cfg.get("editions") or {}).get(edition_id or "") or {}
-    marker = spec.get("release_marker")
-    bases = (spec.get("repositories") or {}).get(manager) or []
-    if not marker or not bases:
-        return no("the mapping names no official repository for this edition")
-    run = _latest_run(db, pkg.system_id, pkg.name)
-    if run is None:
-        return no("no governed installation of this package is recorded for the host")
-    package, host = run
-    if package.outcome != "succeeded":
-        return no("the newest governed run for this package did not succeed")
-    revoked = _revocation(db, package)
-    if revoked is not None:
-        what = (
-            "was no longer installed"
-            if revoked.reason == "removed"
-            else f"was installed as {revoked.observed_identity}"
-        )
-        return no(
-            f"after that run the package {what} at a later scan, so the run no "
-            "longer vouches for what is installed; only a newer successful "
-            "governed installation restores it"
-        )
-    snap = _approved_candidate(db, host, package)
-    if snap is None:
-        return no("the approved candidate of that run is not recorded exactly")
-    claim = _run_claim(cfg, edition_id, manager, package, snap)
-    if isinstance(claim, str):
-        return no(claim)
-    repo, want = claim
-    target = package.requested_version_snapshot
-    have = origins.package_identity(
-        pkg.package_type, pkg.epoch, pkg.installed_version, pkg.architecture
-    )
-    if want != have:
-        return no(f"the installed revision {have} is not the revision {want} installed")
-    deployed_at = _run_moment(package, host)
-    if deployed_at is None:
-        return no("the run has no recorded time")
-    fresh = audited_revision(
-        cfg,
-        installed_version=pkg.installed_version,
-        installed_epoch=pkg.epoch,
-        audited_at=pkg.last_audited,
-        expected=target,
-        expected_epoch=snap.get("offered_epoch"),
-        deployed_at=deployed_at,
-        now=now,
-    )
-    if fresh["status"] != "pass":
-        return no(fresh["detail"])
-    later = (
-        db.query(PackageHistory.id)
-        .filter(
-            PackageHistory.package_id == pkg.id,
-            PackageHistory.performed_at > deployed_at,
-        )
-        .first()
-    )
-    if later is not None:
-        return no("a package operation was recorded for this package after that run")
-    return {
-        "status": "ok",
-        "repository": repo,
-        "identity": have,
-        "deployed_at": deployed_at,
-        "edition": edition_id,
-    }
-
-
-def record_acquisition(  # pylint: disable=too-many-arguments
-    db: Session,
-    pkg: Package,
-    *,
-    cfg: Dict[str, Any],
-    edition_id: Optional[str],
-    manager: str,
-    verdict: Dict[str, Any],
-    target: Dict[str, Any],
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Bind the installed origin of an APT package to the governed installation
-    that put it there, at a verification that confirmed it.
-
-    Recorded only when the operator-run verification passed on a live dpkg
-    answer (not the inventory fallback) for the revision the inventory itself
-    lists, and the governed run holds (``acquisition_binding``). The record is
-    the package row's origin columns with their own evidence kind, so the scan
-    that sees any other revision clears it, and the assessment checks the run
-    again on every read. A verification that cannot establish it clears an
-    earlier record of this kind and leaves everything else alone."""
-    if manager != origins.MANAGER_APT:
-        return {"state": "not_applicable", "reason": "only APT hosts need it"}
-    binding = acquisition_binding(
-        db, pkg, cfg=cfg, edition_id=edition_id, manager=manager, now=now
-    )
-    reason = None
-    if binding["status"] != "ok":
-        reason = binding["reason"]
-    elif verdict.get("state") != "verified" or verdict.get("revision_source") != "live":
-        reason = "the verification did not confirm the revision on a live answer"
-    elif revision_key(target["version"], target["epoch"]) != revision_key(
-        pkg.installed_version, pkg.epoch
-    ):
-        reason = "the inventory does not list the deployed revision yet"
-    if reason is not None:
-        if pkg.install_origin_evidence == ACQUISITION_EVIDENCE:
-            pkg.install_origin_repo = None
-            pkg.install_origin_evidence = None
-            pkg.install_origin_identity = None
-            db.flush()
-        return {"state": "not_recorded", "reason": reason}
-    pkg.install_origin_repo = binding["repository"]
-    pkg.install_origin_evidence = ACQUISITION_EVIDENCE
-    pkg.install_origin_identity = binding["identity"]
-    db.flush()
-    return {"state": "recorded", "repository": binding["repository"]}
-
-
-def verification_target(  # pylint: disable=too-many-arguments
-    db: Session,
-    system_id: int,
-    installed_version: str,
-    inventory_audited_at: Optional[datetime] = None,
-    *,
-    installed_epoch: Optional[int] = None,
-    architecture: Optional[str] = None,
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """The revision the host is now expected to run. Normally the installed
-    revision in the inventory. After a successful deployment of a different
-    revision (epoch included) the inventory is stale unless it was audited
-    strictly after that deployment finished and not in the future
-    (``Package.last_audited``; the row's update time moves on unrelated writes);
-    then the deployed target is what a check must confirm."""
-    now = now or datetime.utcnow()
-    dep = latest_deployment(db, system_id)
-    target = {
-        "version": installed_version,
-        "epoch": installed_epoch,
-        "architecture": architecture,
-        "deployment": dep,
-    }
-    if dep is None or not dep["target"] or dep["at"] is None:
-        return target
-    if revision_key(dep["target"], dep["epoch"]) == revision_key(
-        installed_version, installed_epoch
-    ):
-        return target
-    audited_after = (
-        inventory_audited_at is not None
-        and inventory_audited_at <= now
-        and inventory_audited_at > dep["at"]
-    )
-    if audited_after:
-        return target
-    return {
-        "version": dep["target"],
-        "epoch": dep["epoch"],
-        "architecture": dep["architecture"] or architecture,
-        "deployment": dep,
-    }
-
-
-def verification_status(  # pylint: disable=too-many-arguments,too-many-return-statements
-    db: Session,
-    system_id: int,
-    installed_version: Optional[str],
-    inventory_audited_at: Optional[datetime] = None,
-    *,
-    installed_epoch: Optional[int] = None,
-    architecture: Optional[str] = None,
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Verification state for the revision the host should now run. The package
-    being installed is not evidence that the service runs it, so without a
-    recorded check made for exactly that revision, after the latest successful
-    deployment, the state is pending. A successful new deployment invalidates an
-    earlier verified result until a check confirms the new target."""
-    if not installed_version:
-        return {
-            "state": "not_applicable",
-            "reason": "no GitLab server package is installed",
-        }
-    target = verification_target(
-        db,
-        system_id,
-        installed_version,
-        inventory_audited_at,
-        installed_epoch=installed_epoch,
-        architecture=architecture,
-        now=now,
-    )
-    expected = revision_key(target["version"], target["epoch"])
-    dep = target["deployment"]
-    deployed = expected != revision_key(installed_version, installed_epoch)
-    rows = (
-        db.query(AuditEvent)
-        .filter(
-            AuditEvent.action == VERIFICATION_ACTION,
-            AuditEvent.target_system_id == system_id,
-        )
-        .order_by(AuditEvent.id.desc())
-        .limit(20)
-        .all()
-    )
-    for row in rows:
-        try:
-            ctx = json.loads(row.context_json or "{}")
-        except ValueError:
-            continue
-        if ctx.get("mapping_id") != MAPPING_ID:
-            continue
-        if revision_key(ctx.get("installed_version"), ctx.get("epoch")) != expected:
-            return {
-                "state": "pending",
-                "reason": (
-                    f"{target['version']} was deployed after the last check; the "
-                    "running version and health of the new release are not confirmed"
-                    if deployed
-                    else "the installed package changed after the last check; "
-                    "the running version and health are not confirmed"
-                ),
-            }
-        if dep is not None and dep["at"] is not None and row.timestamp < dep["at"]:
-            return {
-                "state": "pending",
-                "reason": "a deployment finished after the last check; the running "
-                "version and health of the new release are not confirmed",
-            }
-        return {
-            "state": ctx.get("state") or "pending",
-            "checked_at": row.timestamp.isoformat() + "Z",
-            "running_version": ctx.get("running_version"),
-            "checks": ctx.get("checks") or [],
-            "reason": None,
-        }
-    return {
-        "state": "pending",
-        "reason": (
-            f"{target['version']} was deployed; the running version and health are "
-            "not confirmed"
-            if deployed
-            else "the package is installed; the running version and health are not "
-            "confirmed"
-        ),
-    }
-
-
-def record_verification(  # pylint: disable=too-many-arguments
-    db: Session,
-    *,
-    system: System,
-    installed_version: str,
-    result: Dict[str, Any],
-    actor: Dict[str, Any],
-    epoch: Optional[int] = None,
-    architecture: Optional[str] = None,
-) -> None:
-    emit(
-        db,
-        action=VERIFICATION_ACTION,
-        outcome="success" if result["state"] == "verified" else "failure",
-        actor_user_id=actor.get("user_id"),
-        actor_username=actor.get("username"),
-        actor_ip=actor.get("ip"),
-        target_system_id=system.id,
-        target_kind="application",
-        target_id=MAPPING_ID,
-        context={
-            "mapping_id": MAPPING_ID,
-            "installed_version": installed_version,
-            "epoch": epoch,
-            "architecture": architecture,
-            "state": result["state"],
-            "running_version": result["running_version"],
-            "checks": result["checks"],
-            "revision_source": result.get("revision_source"),
-            "acquisition": result.get("acquisition"),
-        },
-    )
+# Names the shared module provides that this assessor's callers read here.
+_latest_run = governed.latest_run
+_run_moment = governed.run_moment
+_sections = governed.sections

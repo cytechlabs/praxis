@@ -43,8 +43,9 @@ validator is the schema.
    any source. A source Praxis would download needs a separate review of its
    terms and outbound handling.
 7. **Running-version evidence.** Declare how the running version can be
-   confirmed. Only `package_inventory` is collected by the core, so any other
-   entry must say `"collected": false`.
+   confirmed. The core collects the `package_inventory`, and a `host_command`
+   that the mapping's assessor runs; any other entry must say
+   `"collected": false`.
 8. **Capabilities.** Declare `detection`, `guided_upgrade`, `package_update`
    and `verification` each as `supported`, `partial` or `unsupported`. Any
    status other than `supported` needs a `reason`. The validator rejects a
@@ -60,7 +61,11 @@ validator is the schema.
     `assessor_config`. The assessor is code that reads inventory and stored
     evidence and adds what the generic checks cannot know. It is only for facts
     the format cannot express. A mapping that names an assessor which is not
-    available is never judged without it: the candidate is blocked.
+    available is never judged without it: the candidate is blocked. An assessor
+    whose route depends on facts only the host has may also offer a host check
+    (`host_check_binding`, `host_checks`, `record_host_check`): operator
+    triggered, recorded for exactly one installation and pinned offer, and
+    repeated by its pre-install commands at dispatch.
 11. **Do not write product rules anywhere else.** The interface and the
    services read the mapping through the API. A change that needs a product
    name in the frontend or in a service is a sign that the mapping format needs
@@ -159,7 +164,7 @@ mapping records them. Re-check them whenever the vendor adds a stop.
   epoch/version/architecture) and a fresh inventory observation, and
   `record_acquisition` writes it into the package's origin columns with the
   evidence kind `governed_install` only at an operator-run verification that
-  passed on the live dpkg answer. Only the GitLab assessor reads that kind (the
+  passed on the live dpkg answer. Only an application assessor reads that kind (the
   generic reader accepts `dnf_from_repo` alone) and it re-derives the binding
   on every read, so a later non-successful run, a recorded package operation,
   another revision or an old latest observation voids it, and the scan's
@@ -329,3 +334,207 @@ product's own parsers. The package is about 1.3 GB, so the run needs network
 access to the vendor repository, several GB of memory and some minutes. It checks
 one release pair of the Community Edition on Debian, not the RPM packages or
 Enterprise Edition.
+
+## The Grafana pilot
+
+`grafana.json` with `grafana_update_service.py` is the second assessed mapping.
+It reuses the discovery, plan, dispatch, API and interface paths unchanged. What
+the first assessor had that is not about its product (provenance of a recorded
+origin, topology tags, free space, recovery archives, live package revision
+checks, governed-installation acquisition and revocation, and host check and
+verification records) lives in `governed_application_service.py`, which both
+assessors use. Authenticating a vendor package artifact and comparing a host's
+installed files with it lives in `vendor_artifact_service.py`, which knows
+nothing about a product: a mapping gives it the program tree, the
+documentation paths that may be absent, the APT and RPM repository layout and
+the pinned signing key (`assessor_config.artifact`).
+
+### Sources
+
+- Security advisories: <https://grafana.com/security/security-advisories/>
+- APT installation and repository:
+  <https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/>
+- RPM installation and repository:
+  <https://grafana.com/docs/grafana/latest/setup-grafana/installation/redhat-rhel-fedora/>
+- Upgrade guide:
+  <https://grafana.com/docs/grafana/latest/upgrade-guide/>
+
+Fix evidence is the vendor's own CVE records (assigner `GRAFANA`) from the
+structured CVE record intake. Nothing is scraped from the advisory pages.
+
+### Exceptions specific to this application
+
+Each of these needed code or configuration that another application is unlikely
+to reuse as it is.
+
+| Exception | Handling |
+|---|---|
+| Security builds extend a release: vendor `11.6.14+security-04`, APT `11.6.14-04`, RPM `11.6.14^security_04-1` | `grafana_releases.py` reads all three into one release of four numbers; the grammar is in `assessor_config.release`. |
+| Records name the product as `Grafana`, `Grafana OSS`, `Grafana Enterprise` or both | `assessor_config.vendor_records.products` maps vendor and product to editions. Plain `Grafana` settles only the open source edition. |
+| Record version statements are not uniform: no default status (CVE-2025-3454), ranges that start at a security build (CVE-2025-4123), change markers that cannot be placed (CVE-2024-9264), overlapping ranges (CVE-2026-21720) | `RecordView` answers affected, clear or unknown and never guesses; unknown withholds the claim. The overlapping case leaves current releases of some series undecided. |
+| No required intermediate releases are published | Guided upgrades list steps and the vendor guide, with no ordered path. |
+| The RPM repository id equals the package name, and DNF can print repository download progress in the update listing | The shared DNF listing parser skips transfer progress lines. Without this a bogus `grafana` candidate is stored. |
+| A repository id says nothing about where it points | The host check asks DNF where the repository resolves the exact installed and offered NEVRA. Another address blocks; the vendor's address today is necessary for the offer and says nothing about where the installed package came from. |
+| Neither package manager shows where a first installation came from | APT records no origin and DNF records a repository id. The installed package is identified instead by comparing its files with the authenticated official artifact of the exact name, native revision and architecture. That is what is installed, kept apart from how it was acquired; anything short of a full match is guided, even where an origin change is accepted. |
+| The package ships about 9,400 to 9,800 files, and its configuration includes the service unit | The listing is bounded and judged as a whole. Files the artifact declares as configuration are reported and not judged; the service check observes the binary that really runs. |
+| The artifact is about 175 MB | It is fetched inside the host check and the dispatch, read from a temporary file and kept only as a file list, in memory, for a day. |
+| Provenance and readiness are answered by one set of host commands | Each requirement is recorded on its own, so a failed backup or plugin leaves provenance as established, while an unconfirmed package manager answer withdraws the claim. |
+| A refusal at dispatch must outlive the dispatch | It is recorded as a host check in a transaction of its own, and stands until a fresh check passes. |
+| The running server can use another database file (`[database]` `path`, `GF_DATABASE_PATH`) while the packaged one stays behind | Configuration, process environment and the SQLite files the process holds open must all name the packaged file; a backup of that file says nothing otherwise. |
+| The repository carries every series | Operators restrict it (APT pin, DNF `includepkgs`). |
+| The RPM repository signs its metadata, and DNF keeps a cache per user | A scan with a credential other than `root` shows no update from it until the key is accepted for that user. The operator guide says how; the scan itself reports success. |
+| The server installs plugins of its own on first start | Every plugin descriptor's `grafanaDependency` range is read by `grafana_plugin_ranges.py`, where a `-0` bound sorts below its release; anything it cannot read refuses. |
+| The health endpoint reports the running version including the security build | It is the running-version evidence, tied to the packaged process that owns the listener. |
+
+### Recurring advisory maintenance
+
+Nothing is scheduled, so these are review tasks.
+
+- When the vendor publishes records, check that new ones can be read for the
+  supported series: a new product or vendor spelling is silently not applied
+  until `vendor_records.products` names it, and a new range style shows up as
+  unsettled results. Add the record as an excerpt fixture when it does.
+- Watch the vendor signing key. Its signing subkey expires in August 2027, and
+  a rotation or expiry leaves every installation unconfirmed until
+  `assessor_config.artifact` carries the new key and fingerprint.
+- Check that the artifact is still what the comparison reads when the vendor
+  changes its packaging: the program tree, files shipped outside it, declared
+  configuration files, the archive compression and the RPM digest algorithm.
+- The online record refresh covers roughly a month of changes. Hosts only get
+  claims from retrieved records, so a deployment that starts late has findings
+  without claims for older records.
+- Re-check the package version grammar, repository addresses, channel names and
+  plugin dependency syntax when the vendor changes its packaging.
+- Rerun the installation smoke for a current release pair and update the
+  supported range when a new major series appears.
+
+### Onboarding effort
+
+Measured as elapsed wall-clock time of one automated coding assistant doing this
+onboarding, with the first assessed application already in place. It includes
+waiting for tests and containers, overlaps between stages, and excludes human
+review. It is not a measure of engineer hours.
+
+| Stage | Elapsed (about) | Output |
+|---|---|---|
+| Source assessment | 6 min | Vendor repositories, version grammar, record shapes |
+| Mapping and design | 5 min | `grafana.json`, evidence and route rules |
+| Shared-code changes and assessor | 30 min | Shared module extracted (about 1,300 lines, mostly moved), assessor, release and plugin range readers (about 2,000 lines) |
+| Fixtures, tests and APT qualification | 20 min | 6 synthetic records, 8 vendor record excerpts, release, assessor and API tests, both editions on Debian |
+| RPM qualification | 12 min | Both editions on AlmaLinux; found the DNF listing defect |
+| Interface and documentation | 10 min | Prerequisite detail and guided steps, operator and contributor pages |
+| Corrections after independent review | 75 min | Host check with API and interface, fail-closed provenance, running database path, plugin pre-release bounds, common-fix rule, verification bound to one installation, requalification on all four packages; about 35 min of it is one full backend test run |
+| Corrections after a second review | 65 min | Package manager answer required for a claim, repository id and current address no longer taken as installed origin, dispatch refusals recorded and kept until a fresh pass, requalification on all four packages; about 35 min of it is one full backend test run |
+| Corrections after a third review | 50 min | Location lookup exit status kept, unreadable epoch refused, RPM requalification on both editions; about 35 min of it is one full backend test run |
+| First-installation qualification, after a maintainer decision | 130 min | Artifact authentication and comparison (about 1,000 lines), synthetic signed vendor repositories and tests (about 1,100 lines), an end-to-end run of both editions on both package families through the running backend, requalification on all four packages, interface and documentation; about 35 min of it is one full backend test run |
+| Corrections after a fourth review | 100 min | The host's file list and digests required to agree; host checks and dispatches followed past the interface's request limit (a backend operation record, a client for it and two interface actions, with tests), proven through the production interface and ingress with slow success and refusal; about 55 min of it is one full backend test run |
+| Correction after a fifth review | 15 min | A lost answer with no operation record reported as unconfirmed instead of as never started, with regressions and a live backend restart through the interface; no backend change |
+
+The first six stages ended with defects a review found: they treated a
+repository id as an origin, let an accepted origin change plan an unknown
+installation, did not read which database file was in use, misread `-0` plugin
+bounds and let other records fall out of a short verification history. A second
+review found that where a repository points today was still taken as where the
+package came from, that an unconfirmed package manager answer kept a claim and
+that what dispatch refused was forgotten. A third found two partial RPM answers
+still read as whole: names printed by a location lookup that failed, and a row
+for the offered version whose epoch could not be read. Those corrections still
+left every installation guided, because nothing established a first one; planned
+updates needed a maintainer decision on what does, and the row for that is the
+cost of building it. A fourth review found two more: a directory that changed
+between the list of its files and their digests could still compare as a match,
+and an operator did not learn how a check or dispatch ended when it outlasted the
+interface's request limit, although this pilot had made both long. A fifth found
+that the new following still read a missing record, after a lost answer, as proof
+that nothing had started. Count every correction round as part of the cost of
+this application.
+
+### Changes worth making before more applications
+
+1. Fetch and read artifacts apart from the request that needs them, and keep
+   the file lists across restarts. A host check now waits for a download that
+   can outlast a proxy's patience; the interface follows it to its end, but the
+   operation records are only in the memory of one backend process.
+2. Offer one bounded, address-pinned streaming download in the shared outbound
+   helper; the artifact service has its own around the same validation.
+3. Decide whether GitLab should identify its installed packages the same way.
+   It reads dnf's repository id as RPM installed origin, and an APT
+   installation is confirmed only after a governed upgrade.
+4. Identify an upgraded RPM server when no further update is pending. The
+   comparison runs with a host check, which needs a pending offer.
+5. Move the remaining skeleton the two assessors repeat (identity assembly,
+   route selection, claim assembly, the verification check framework) into the
+   shared module and state the assessor interface in one place.
+6. Share the reading of vendor CVE record ranges, with per-product release
+   ordering and naming supplied by the mapping.
+7. Provide a way to retrieve specific older records, so claims do not depend on
+   a record having changed recently.
+8. Decide, as policy, whether a series-specific fixed bound may settle a release
+   that wider ranges of the same record still cover.
+9. Make the disposable installation smoke a shared driver: both scripts repeat
+   the same stages.
+
+### Estimate for a similar third application
+
+The estimate includes what the reviews of this pilot taught: state up front what
+establishes each origin on each package family, which data the running service
+really uses, and what must remain known when a dispatch refuses.
+
+Assumptions: the vendor ships official APT and RPM repositories; one server
+package per edition runs as a systemd service with a local health endpoint that
+reports its version; the vendor authors its own CVE records; no required
+intermediate releases; recovery readiness can be judged from files on the host;
+signed repository metadata and per-file digests, so the artifact comparison is
+reused through the mapping; long host checks and dispatches followed through the
+existing operation records; the same assistant and review process; and no new
+shared surface beyond the items above.
+
+| Stage | Estimate |
+|---|---|
+| Source assessment | 5 to 15 min |
+| Mapping and design | 10 to 20 min |
+| Assessor, reusing the host check records | 30 to 50 min, about 1,000 to 1,800 lines |
+| Fixtures and tests | 20 to 35 min |
+| Artifact configuration: tree, key, repository layout, a real comparison per family | 10 to 30 min |
+| Qualification on real packages, both families, including adverse hosts | 20 to 45 min |
+| Interface and documentation | 5 to 15 min |
+| Review corrections | 50 to 150 min |
+| Total | about 150 to 360 min elapsed, plus full verification and human review |
+
+The first stage that can break the estimate is source assessment: how uniform the
+vendor's records are decides how much of the assessor is exceptions.
+
+An application with required upgrade stops, an external database, several
+cooperating services or prose-only advisories is not similar in this sense and
+should be assessed again; the first pilot has several of these and is
+considerably larger.
+
+### Checking it
+
+```sh
+python -m app.cli.mappings validate app/application_mappings/grafana.json
+pytest tests/services/test_pra463_grafana_releases.py \
+    tests/services/test_pra463_grafana_artifacts.py \
+    tests/services/test_pra463_grafana_pilot.py \
+    tests/api/test_pra463_grafana_applications_api.py
+```
+
+The fixtures under `tests/fixtures/third_party/grafana/` with identifiers
+`CVE-2099-*` are synthetic. Those under `official/` are excerpts of published
+CVE records; their README states the terms. The artifact tests build their own
+packages and signed repositories with a key made for the run
+(`tests/helpers/vendor_repo.py`); the product's authentication, parsing and
+comparison run unchanged against them.
+
+`tests/realpm/grafana_installation.sh` installs a server package from the
+vendor's repository in a throwaway systemd container (`GRAFANA_FAMILY=apt` or
+`rpm`, `GRAFANA_PACKAGE=grafana` or `grafana-enterprise`), lists its files
+against the authenticated artifact (untouched, with one file changed and after
+the upgrade), runs the commands the product builds with each prerequisite broken
+in turn, including a server really running on another database file beside a
+fresh backup of the packaged one, upgrades with the pinned command and records
+the output. `tests/realpm/test_pra463_grafana_installation.py` judges a
+recording with the product's own parsers, scan, artifact comparison, host check,
+dispatcher and verification when `PRAXIS_GRAFANA_SMOKE_DIR` names it. Both need
+network access to the vendor repositories, and the script a container runtime
+that offers a private writable cgroup namespace.

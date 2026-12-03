@@ -183,7 +183,7 @@ def test_verify_refuses_hosts_and_applications_it_cannot_verify(
     )
     assert (
         authed_client.post(
-            f"{BASE}/systems/{host.id}/applications/grafana/verify"
+            f"{BASE}/systems/{host.id}/applications/nope/verify"
         ).status_code
         == 404
     )

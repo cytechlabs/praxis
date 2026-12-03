@@ -213,6 +213,12 @@ def _split_rpm_advisory_columns(columns: List[str]) -> Tuple[str, str]:
     return columns[-1], ""
 
 
+# A repository download progress line, which DNF can print on stdout while it
+# refreshes metadata during a listing: "<repository>  4.1 kB/s | 810  B  00:00".
+# A repository may carry the name of a package, so it must never be read as one.
+_RPM_TRANSFER_LINE_RE = re.compile(r"\s(?:[\d.]+|-+)\s+[kMGT]?B/s\s*\|")
+
+
 def _parse_rpm_nevra(token: str) -> Optional[Dict[str, str]]:
     """Split ``name-[epoch:]version-release.arch`` into its fields.
 
@@ -1390,6 +1396,8 @@ class PackageService:
                         }
                     )
             elif pkg_manager in ("yum", "dnf"):
+                if _RPM_TRANSFER_LINE_RE.search(line):
+                    continue
                 # Format: package.arch  version  repo
                 parts = line.split()
                 if len(parts) >= 2:
@@ -1504,11 +1512,13 @@ class PackageService:
         installation no longer vouches for a package this listing shows at
         another revision, or (only when ``complete``) not at all. Written ahead of the upsert so the
         record exists even though the package row is then changed or deleted."""
-        # Imported here: the assessor reads this service's tables, not the
-        # reverse, and the scan must not depend on it at import time.
-        from . import gitlab_update_service  # pylint: disable=import-outside-toplevel
+        # Imported here: the assessors read this service's tables, not the
+        # reverse, and the scan must not depend on them at import time.
+        from . import (  # pylint: disable=import-outside-toplevel
+            third_party_update_service,
+        )
 
-        gitlab_update_service.revoke_changed_acquisitions(
+        third_party_update_service.revoke_changed_acquisitions(
             self.db, system_id, packages, observed_at=scanned_at, complete=complete
         )
 

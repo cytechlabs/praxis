@@ -927,13 +927,18 @@ def test_probe_commands_name_the_exact_identity():
     )
 
 
+def unassessed(listing):
+    """The same RPM answers for a package no application assessor covers."""
+    return listing.replace("grafana\tx86_64", "vendortool\tx86_64")
+
+
 def rpm_host(db, make_host, **kw):
     host = make_host("dnf")
     trust(db, "grafana", manager="rpm")
     pkg, upd = add_candidate(
         db,
         host,
-        name="grafana",
+        name="vendortool",
         installed="10.4.2-1",
         offered="10.4.9-1",
         repo="grafana",
@@ -952,11 +957,13 @@ def test_dispatch_installs_the_rpm_identity_the_host_confirmed(
 ):
     host, _, _ = rpm_host(db, make_host)
     rec = Recorder(
-        rpm_installed=RPM_INSTALLED, rpm_origin=RPM_ORIGIN, rpm_offered=RPM_OFFERED
+        rpm_installed=unassessed(RPM_INSTALLED),
+        rpm_origin=unassessed(RPM_ORIGIN),
+        rpm_offered=unassessed(RPM_OFFERED),
     )
     summary, row = execute(db, admin_user, host, "disp-rpm", rec)
     assert summary.succeeded_count == 1 and row.state == "succeeded"
-    assert rec.installs == [["dnf", "install", "-y", "grafana-0:10.4.9-1.x86_64"]]
+    assert rec.installs == [["dnf", "install", "-y", "vendortool-0:10.4.9-1.x86_64"]]
     assert [c[0] for c in rec.calls[:3]] == ["rpm", "dnf", "dnf"]
 
 
@@ -965,9 +972,9 @@ def test_dispatch_refuses_an_rpm_candidate_offered_by_a_second_repository(
 ):
     host, _, _ = rpm_host(db, make_host)
     rec = Recorder(
-        rpm_installed=RPM_INSTALLED,
-        rpm_origin=RPM_ORIGIN,
-        rpm_offered=RPM_OFFERED + "grafana\tx86_64\t0:10.4.9-1\tother\n",
+        rpm_installed=unassessed(RPM_INSTALLED),
+        rpm_origin=unassessed(RPM_ORIGIN),
+        rpm_offered=unassessed(RPM_OFFERED + "grafana\tx86_64\t0:10.4.9-1\tother\n"),
     )
     _, row = execute(db, admin_user, host, "disp-rpm2", rec)
     assert row.state == "failed" and rec.installs == []

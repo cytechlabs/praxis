@@ -31,7 +31,7 @@ def test_summary_is_generic_and_hides_the_matching_pattern():
     assert {c: v["status"] for c, v in summary["capabilities"].items()} == {
         "detection": "supported",
         "guided_upgrade": "partial",
-        "package_update": "supported",
+        "package_update": "partial",
         "verification": "partial",
     }
 
@@ -195,12 +195,20 @@ def test_rpm_qualification_needs_known_epochs_and_orders_natively():
     assert q(doc, "zypper", "1", "2")["code"] == "version_unreadable"
 
 
-def test_grafana_minor_updates_qualify_and_majors_are_guided():
+def test_grafana_patch_updates_qualify_and_leaving_the_series_is_guided():
     doc = svc.get_mapping("grafana")
-    assert svc.qualify_update(doc, "apt", "10.4.2", "10.4.9-1")["qualified"] is True
-    assert svc.qualify_update(doc, "apt", "10.4.2", "10.5.0")["qualified"] is True
+    assert svc.qualify_update(doc, "apt", "10.4.2", "10.4.9-01")["qualified"] is True
+    for candidate in ("10.5.0", "11.0.0"):
+        assert (
+            svc.qualify_update(doc, "apt", "10.4.2", candidate)["code"]
+            == "cross_series_guided"
+        )
+    # A mapping that allows leaving a series still holds back a major upgrade.
+    relaxed = copy.deepcopy(doc)
+    relaxed["upgrade_constraints"]["cross_series"] = "allow"
+    assert svc.qualify_update(relaxed, "apt", "10.4.2", "10.5.0")["qualified"] is True
     assert (
-        svc.qualify_update(doc, "apt", "10.4.2-1", "11.0.0-1")["code"]
+        svc.qualify_update(relaxed, "apt", "10.4.2-1", "11.0.0-1")["code"]
         == "major_upgrade"
     )
     assert (
