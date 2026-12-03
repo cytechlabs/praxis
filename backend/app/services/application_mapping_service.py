@@ -73,6 +73,9 @@ _TOP_KEYS = {
     "upgrade_constraints",
     "running_version_evidence",
     "capabilities",
+    "non_server_components",
+    "assessor",
+    "assessor_config",
 }
 
 
@@ -149,6 +152,60 @@ def _check_editions(doc: Dict[str, Any], errors: List[str]) -> None:
             if key in seen_pkgs:
                 errors.append(f"{plabel}: package {name!r} is mapped twice")
             seen_pkgs.add(key)
+
+
+def _check_components(doc: Dict[str, Any], errors: List[str]) -> None:
+    """Packages of the vendor that are not the product itself.
+
+    A component such as a build agent is released and patched separately from the
+    server it serves. Listing it here keeps a host that carries only the component
+    from being reported as an installation of the product, and says why.
+    """
+    if "non_server_components" not in doc:
+        return
+    editions = {
+        (pkg.get("manager"), pkg.get("name"))
+        for ed in doc.get("editions") or []
+        if isinstance(ed, dict)
+        for pkg in ed.get("packages") or []
+        if isinstance(pkg, dict)
+    }
+    seen = set()
+    for i, item in enumerate(
+        _list_of_dicts("non_server_components", doc["non_server_components"], errors)
+    ):
+        label = f"non_server_components[{i}]"
+        _unknown(label, item, {"manager", "name", "role", "reason"}, errors)
+        if item.get("manager") not in MANAGERS:
+            errors.append(f"{label}.manager: must be one of {list(MANAGERS)}")
+        name = item.get("name")
+        if not isinstance(name, str) or not _PACKAGE_NAME_RE.match(name):
+            errors.append(f"{label}.name: not a valid package name")
+        else:
+            key = (item.get("manager"), name)
+            if key in editions:
+                errors.append(f"{label}: {name!r} is already a product package")
+            elif key in seen:
+                errors.append(f"{label}: package {name!r} is listed twice")
+            seen.add(key)
+        _text(f"{label}.role", item.get("role"), errors, 120)
+        _text(f"{label}.reason", item.get("reason"), errors, 500)
+
+
+def _check_assessor(doc: Dict[str, Any], errors: List[str]) -> None:
+    """The optional product-specific assessor and its configuration. The
+    configuration is plain data; the assessor that reads it validates its own
+    keys, and a mapping without an assessor carries none."""
+    assessor = doc.get("assessor")
+    if assessor is not None and (
+        not isinstance(assessor, str) or not _ID_RE.match(assessor)
+    ):
+        errors.append(f"assessor: must match {_ID_RE.pattern}")
+    config = doc.get("assessor_config")
+    if config is not None and not isinstance(config, dict):
+        errors.append("assessor_config: must be an object")
+    if config is not None and assessor is None:
+        errors.append("assessor_config: needs an assessor")
 
 
 def _check_origins(doc: Dict[str, Any], errors: List[str]) -> None:
@@ -313,10 +370,19 @@ def _check_evidence(doc: Dict[str, Any], errors: List[str]) -> None:
             errors.append(f"{label}.kind: must be one of {list(EVIDENCE_KINDS)}")
         if not isinstance(item.get("collected"), bool):
             errors.append(f"{label}.collected: must be true or false")
-        elif item["collected"] and item.get("kind") != "package_inventory":
+        elif item["collected"] and item.get("kind") not in (
+            "package_inventory",
+            "host_command",
+        ):
             errors.append(
-                f"{label}.collected: only the package inventory is collected by the core"
+                f"{label}.collected: only the package inventory and a command "
+                "run by the mapping's assessor are collected by the core"
             )
+        elif item["collected"] and item.get("kind") == "host_command":
+            if doc.get("assessor") is None:
+                errors.append(
+                    f"{label}.collected: a collected host command needs an assessor"
+                )
         _text(f"{label}.description", item.get("description"), errors, 500)
 
 
@@ -407,6 +473,8 @@ def validate_mapping(doc: Any) -> List[str]:
             errors.append(
                 "installation_types: a type cannot be both supported and unsupported"
             )
+    _check_components(doc, errors)
+    _check_assessor(doc, errors)
     _check_origins(doc, errors)
     _check_version(doc, errors)
     _check_fix_sources(doc, errors)
@@ -481,6 +549,10 @@ def mapping_summary(doc: Dict[str, Any]) -> Dict[str, Any]:
             for ed in doc["editions"]
         ],
         "installation_types": dict(doc["installation_types"]),
+        "non_server_components": [
+            dict(c) for c in doc.get("non_server_components", [])
+        ],
+        "assessed": doc.get("assessor") is not None,
         "trusted_origins": [dict(o) for o in doc["trusted_origins"]],
         "version": {
             "scheme": doc["version"]["scheme"],
@@ -539,6 +611,18 @@ def find_mapping_for_package(
             for pkg in edition["packages"]:
                 if pkg["name"] == name and pkg["manager"] == manager:
                     return doc, edition
+    return None
+
+
+def find_component_for_package(
+    manager: Optional[str], name: str
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(mapping, component)`` when the package is a listed non-server
+    component of a product. Such a package is never an installation of it."""
+    for doc in _shipped():
+        for component in doc.get("non_server_components", []):
+            if component["name"] == name and component["manager"] == manager:
+                return doc, component
     return None
 
 

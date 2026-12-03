@@ -100,7 +100,8 @@ def test_invalid_mappings_are_rejected_with_the_reason(mutate, fragment):
 def test_verification_cannot_be_supported_without_collected_evidence():
     doc = _doc()
     doc["capabilities"]["verification"] = {"status": "supported"}
-    doc["running_version_evidence"][0]["collected"] = False
+    for item in doc["running_version_evidence"]:
+        item["collected"] = False
     assert any("collected evidence" in e for e in svc.validate_mapping(doc))
 
 

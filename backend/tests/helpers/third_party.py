@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 
 import pytest
 
-from app.db.models import Credential, Group, HostFacts, Package, PackageUpdate, System
+from app.db.models import (
+    Credential,
+    Group,
+    HostFacts,
+    Package,
+    PackageUpdate,
+    System,
+    Tag,
+)
 from app.services import update_origin_service as origins
 from tests.conftest import unique_test_ip
 
@@ -49,6 +58,104 @@ def policy_text(
     return "\n".join(lines)
 
 
+def installed_policy(name, installed, repos, header=None, candidate=None):
+    """``apt-cache policy`` output whose table lists the INSTALLED revision with
+    each of ``repos`` (``(repo, channel)``) as a source that carries it."""
+    lines = [
+        f"{header or name}:",
+        f"  Installed: {installed}",
+        f"  Candidate: {candidate or installed}",
+        "  Version table:",
+        f" *** {installed} 500",
+    ]
+    for repo, channel in repos:
+        lines.append(f"        500 {repo} {channel} amd64 Packages")
+    lines += ["        100 /var/lib/dpkg/status", ""]
+    return "\n".join(lines)
+
+
+GITLAB_SERVICES = (
+    "alertmanager",
+    "gitaly",
+    "gitlab-exporter",
+    "gitlab-kas",
+    "gitlab-workhorse",
+    "logrotate",
+    "nginx",
+    "postgresql",
+    "puma",
+    "redis",
+    "sidekiq",
+)
+HOST_NOW = 1_800_000_000
+
+
+def gitlab_status_text(down=(), missing=(), uptime=60):
+    """``gitlab-ctl status`` output for an all-in-one installation."""
+    lines = []
+    for name in GITLAB_SERVICES:
+        if name in missing:
+            continue
+        state = "down" if name in down else "run"
+        tail = (
+            f"{uptime}s, normally up"
+            if state == "down"
+            else f"(pid 1234) {uptime}s; run: log: (pid 1233) {uptime}s"
+        )
+        lines.append(f"{state}: {name}: {tail}")
+    return "\n".join(lines) + "\n"
+
+
+def gitlab_answer(
+    cmd,
+    *,
+    backup_age=3600,
+    config_age=3600,
+    pending="",
+    status=None,
+    backup_version="17.5.1",
+    backup_edition="ce",
+    backup_size=4096,
+    backup_ts_skew=60,
+    free_kib=50 * 1024 * 1024,
+    ready="200",
+):
+    """Canned output for the read-only GitLab host checks, or None when ``cmd`` is
+    not one of them. The defaults describe a healthy single-node host whose
+    backups were taken from the version installed by ``add_candidate``."""
+    if cmd[0] != "sh" or len(cmd) < 3:
+        return None
+    script = cmd[2]
+    if script.startswith("gitlab-ctl status"):
+        return status if status is not None else gitlab_status_text()
+    if "PRAXIS_DATA" in script:
+        edition = "-ee" if backup_edition == "ee" else ""
+        data = conf = ""
+        if backup_age is not None:
+            mtime = HOST_NOW - backup_age
+            name = f"{mtime - backup_ts_skew}_2027_01_15_{backup_version}{edition}_gitlab_backup.tar"
+            data = f"{mtime}.0 {backup_size} {name}\n"
+        if config_age is not None:
+            mtime = HOST_NOW - config_age
+            conf = f"{mtime}.0 {backup_size} gitlab_config_{mtime - backup_ts_skew}_2027_01_15.tar\n"
+        return f"PRAXIS_DATA\n{data}PRAXIS_CONFIG\n{conf}PRAXIS_NOW\n{HOST_NOW}\n"
+    if "gitlab-psql" in script:
+        return f"{pending}PRAXIS_QUERY_OK\n"
+    if "PRAXIS_DF" in script:
+        out = ""
+        for path in re.findall(r"PRAXIS_DF (\S+)'", script):
+            row = (
+                f"/dev/vda1 104857600 1048576 {free_kib} 2% /\n"
+                if free_kib is not None
+                else ""
+            )
+            out += f"PRAXIS_DF {path}\n{row}"
+        return out
+    if "-/readiness" in script:
+        return f"PRAXIS_READY https 000\nPRAXIS_READY http {ready}\n"
+    return None
+
+
 @pytest.fixture
 def group(db):
     g = Group(name="pra189-group", description="t")
@@ -68,10 +175,10 @@ def cred(db):
 
 
 @pytest.fixture
-def make_host(db, seed_distro, group, cred):
+def make_host(db, seed_distro, group, cred, admin_user):
     n = {"i": 0}
 
-    def make(manager="apt"):
+    def make(manager="apt", topology="single"):
         n["i"] += 1
         s = System(
             hostname=f"pra189-{n['i']}.example.com",
@@ -95,9 +202,28 @@ def make_host(db, seed_distro, group, cred):
             )
         )
         db.flush()
+        declare_topology(db, s, admin_user, topology)
         return s
 
     return make
+
+
+def declare_topology(db, host, user, topology):
+    """Declare the installation shape with the host tags the GitLab mapping reads;
+    ``None`` leaves the topology undeclared."""
+    names = {"single": "gitlab-single-node", "multi": "gitlab-multi-node"}
+    host.tags[:] = []
+    for key in ("single", "multi") if topology == "both" else (topology,):
+        if key is None:
+            continue
+        name = names[key]
+        tag = db.query(Tag).filter(Tag.name == name).first()
+        if tag is None:
+            tag = Tag(name=name, created_by=user.id)
+            db.add(tag)
+            db.flush()
+        host.tags.append(tag)
+    db.flush()
 
 
 def add_candidate(
@@ -131,7 +257,9 @@ def add_candidate(
         install_origin_repo=install_origin,
         install_origin_evidence="dnf_from_repo" if install_origin else None,
         install_origin_identity=(
-            origins.rpm_identity(0, installed, arch) if install_origin else None
+            origins.package_identity(ptype, 0 if rpm else None, installed, arch)
+            if install_origin
+            else None
         ),
     )
     db.add(pkg)

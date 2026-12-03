@@ -58,6 +58,119 @@ export interface InstalledOrigin {
   state: 'same' | 'different' | 'unknown';
 }
 
+export type PrerequisiteStatus = 'met' | 'unmet' | 'unknown' | 'checked_before_install';
+
+export interface PrerequisiteCheck {
+  id: string;
+  label: string;
+  status: PrerequisiteStatus;
+  detail: string;
+}
+
+export type FixState =
+  | 'fix_offered'
+  | 'repository_lag'
+  | 'no_branch_fix'
+  | 'no_vendor_finding'
+  | 'insufficient_evidence';
+
+export type UpdateRoute = 'package_update' | 'guided_upgrade' | 'blocked' | 'none';
+
+/** How many official release notices are held and how current they are. */
+export interface ReleaseNoticeStatus {
+  /** Notices retrieved from the vendor; only these can corroborate a fix. */
+  count: number;
+  /** Operator-supplied notices that are stored but never used as evidence. */
+  unverified_imports?: number;
+  newest_published: string | null;
+  last_observed: string | null;
+}
+
+/** Whether the official release notices bear out the vendor's records for a host. */
+export interface NoticeReview {
+  held: ReleaseNoticeStatus;
+  /** The notice that announces the offered release for the installed edition. */
+  released: { title: string; url: string; published: string | null } | null;
+  /** CVEs whose notice states the same editions and ranges as the record. */
+  corroborated: string[];
+  /** CVEs whose record and notice disagree; no fixed version is shown for them. */
+  disputed?: string[];
+  /** Why the notices do not confirm the records; empty when they do. */
+  problems: Array<{ cve_id: string | null; reason: string }>;
+}
+
+/** What the vendor's own records say about the installed release and its fix. */
+export interface VendorEvidence {
+  state: FixState;
+  reason: string;
+  installed_upstream: string | null;
+  offered_upstream: string | null;
+  required_fixed_version: string | null;
+  records_considered: number;
+  claimed: boolean;
+  /** Releases of the vendor's records the offered version is still inside. */
+  offered_affected?: string[];
+  /** The official release notices read against the records; absent from older servers. */
+  notices?: NoticeReview;
+  /** Whether the offered release is the official release of the installed edition. */
+  identity?: {
+    verified: boolean;
+    edition: string | null;
+    reason: string;
+    /** Provenance of the installed package, judged even when nothing is offered. */
+    installed?: {
+      status: 'official' | 'unknown' | 'unofficial';
+      repository?: string | null;
+      /** How the origin is known: the package manager's record or a governed installation. */
+      evidence?: 'dnf_from_repo' | 'governed_install' | null;
+      reason: string;
+    };
+    /** Provenance of the offered release. */
+    offered?: { status: 'official' | 'unofficial' | 'none'; reason: string };
+  } | null;
+  findings: Array<{
+    cve_id: string;
+    title: string | null;
+    affected_branch: string;
+    fixed_in: string | null;
+    fixed_branches: Array<{ branch: string; fixed: string }>;
+    published: string | null;
+  }>;
+  unresolved: Array<{ cve_id: string; reason: string }>;
+}
+
+export interface GuidedUpgrade {
+  reasons: Blocker[];
+  /** The release the repository offers; the guidance never goes past it. */
+  target?: string | null;
+  next_required_stop: string | null;
+  /** A required stop above the target, which the repository does not offer yet. */
+  stop_beyond_target?: string | null;
+  /** Every release to install, in order: the remaining required stops, then the target. */
+  ordered_path?: Array<{ version: string; kind: 'required_stop' | 'target'; conditional: boolean; target?: boolean }>;
+  required_stops: Array<{ series: string; patch?: number; conditional?: boolean }>;
+  reference: string | null;
+  steps: string[];
+}
+
+export interface InstallationCoverage {
+  observed: string[];
+  unknown: Array<{ type: string; status: 'unknown'; reason: string }>;
+}
+
+/** The product assessment an application mapping's assessor adds to a candidate or host. */
+export interface ApplicationAssessment {
+  role?: string;
+  versions: { installed: string; offered: string | null; fixed: string | null };
+  vendor: VendorEvidence;
+  topology: { state: string; detail: string };
+  prerequisites: PrerequisiteCheck[];
+  route: UpdateRoute;
+  guided_upgrade: GuidedUpgrade | null;
+  coverage: InstallationCoverage;
+  blockers: Blocker[];
+}
+
 export interface CandidateApplication {
   mapping_id: string;
   product: string;
@@ -69,6 +182,41 @@ export interface CandidateApplication {
     reason: string;
     required_stop: string | null;
   };
+  assessment?: ApplicationAssessment | null;
+}
+
+export type VerificationState = 'not_applicable' | 'pending' | 'verified' | 'failed';
+
+export interface ApplicationVerification {
+  state: VerificationState;
+  reason?: string | null;
+  checked_at?: string;
+  running_version?: string | null;
+  checks?: Array<{ id: string; status: 'pass' | 'fail' | 'unknown'; detail: string }>;
+}
+
+export interface HostApplication {
+  mapping_id: string;
+  product: string;
+  role: 'server' | 'excluded_component';
+  package?: string;
+  edition?: string;
+  installed_version: string;
+  assessment?: ApplicationAssessment | null;
+  verification?: ApplicationVerification | null;
+  /** Whether the caller's role may run the verify action on this host. */
+  can_verify?: boolean;
+  component_role?: string;
+  excluded_reason?: string;
+}
+
+export interface ApplicationHostsReport {
+  mapping_id: string;
+  product: string;
+  servers: Array<{ system_id: number; hostname: string; items: HostApplication[] }>;
+  excluded_hosts: Array<{ system_id: number; hostname: string; items: HostApplication[] }>;
+  coverage: InstallationCoverage | null;
+  release_notices?: ReleaseNoticeStatus | null;
 }
 
 export interface UpdateCandidate {
@@ -88,7 +236,7 @@ export interface UpdateCandidate {
   held: boolean;
   pinned: boolean;
   application: CandidateApplication | null;
-  fix_claim: { claimed: boolean; basis: string };
+  fix_claim: { claimed: boolean; basis: string; fixed_version?: string; cves?: string[] };
   governed: boolean;
   /**
    * `repository`: a trusted repository or an application mapping names the
@@ -148,6 +296,10 @@ export interface ApplicationMapping {
     packages: Array<{ manager: 'apt' | 'rpm'; name: string }>;
   }>;
   installation_types: { supported: string[]; unsupported: string[] };
+  /** Packages of the vendor that are not the product, excluded from its findings. */
+  non_server_components?: Array<{ manager: 'apt' | 'rpm'; name: string; role: string; reason: string }>;
+  /** True when the mapping has a product assessor, so hosts carry an assessment. */
+  assessed?: boolean;
   trusted_origins: Array<{ manager: 'apt' | 'rpm'; origin: string; note?: string }>;
   version: {
     scheme: string;
@@ -271,6 +423,44 @@ export async function deleteTrustedOrigin(id: number): Promise<void> {
 export async function listApplicationMappings(): Promise<ApplicationMapping[]> {
   const res = await apiFetch(`${BASE}/mappings`);
   await expectOk(res, 'list application mappings failed');
+  return res.json();
+}
+
+export async function listApplicationHosts(
+  mappingId: string,
+  scope?: PackageScope,
+): Promise<ApplicationHostsReport> {
+  const qs = new URLSearchParams(scope ? scopeSearchParams(scope) : {}).toString();
+  const res = await apiFetch(
+    `${BASE}/applications/${encodeURIComponent(mappingId)}/hosts${qs ? `?${qs}` : ''}`,
+  );
+  await expectOk(res, 'list application hosts failed');
+  return res.json();
+}
+
+/** Load the vendor's patch release notices from its official address (administrators and maintainers). */
+export async function fetchReleaseNotices(): Promise<{
+  imported: number;
+  refreshed: number;
+  unchanged: number;
+  stale: number;
+  errors: Array<{ entry: string; error: string }>;
+}> {
+  const res = await apiFetch(`${BASE}/release-notices/gitlab/fetch`, { method: 'POST' });
+  await expectOk(res, 'fetch release notices failed');
+  return res.json();
+}
+
+/** Run the read-only running-version and health check on a host and record it. */
+export async function verifyApplication(
+  systemId: number,
+  mappingId: string,
+): Promise<{ state: VerificationState; verification: ApplicationVerification }> {
+  const res = await apiFetch(
+    `${BASE}/systems/${systemId}/applications/${encodeURIComponent(mappingId)}/verify`,
+    { method: 'POST' },
+  );
+  await expectOk(res, 'verify application failed');
   return res.json();
 }
 

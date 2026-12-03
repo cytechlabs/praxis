@@ -79,7 +79,12 @@ PKG_COMMANDS = {
     "apt": {
         # Architecture and the source package are collected with each binary so
         # vendor advisories keyed by source package can be mapped to it.
-        "list_installed": "dpkg-query -W -f='${Package}\\t${Version}\\t${Status}\\t${Architecture}\\t${Source}\\n' | grep 'install ok installed'",
+        # No pipeline: dpkg-query's own exit status is the command's, so a
+        # failing producer cannot be hidden by a filter after it. Its
+        # diagnostics are merged into the listing (where they are detected),
+        # the end marker is printed only after a zero exit, and the rows of
+        # packages that are not fully installed are dropped by the parser.
+        "list_installed": 'dpkg-query -W -f=\'${Package}\\t${Version}\\t${Status}\\t${Architecture}\\t${Source}\\n\' 2>&1; rc=$?; [ "$rc" -eq 0 ] && echo PRAXIS_DPKG_LISTING_END; exit "$rc"',
         # The parsed commands run in the C locale: the refresh and listing
         # parsers read apt's untranslated progress, error and "upgradable from"
         # text, which a host's configured language would otherwise rewrite.
@@ -228,6 +233,22 @@ def _parse_rpm_nevra(token: str) -> Optional[Dict[str, str]]:
 
 # APT metadata observation states. ``fresh`` is the only state that vouches for
 # the candidate versions a scan reports.
+APT_LISTING_END = "PRAXIS_DPKG_LISTING_END"
+
+
+def dpkg_state(status: str) -> Tuple[bool, bool]:
+    """``(installed, held)`` from a dpkg ``${Status}`` value, ``want flag state``.
+
+    Whether a package is installed is the state word alone (``installed``, as
+    ``${db:Status-Status}`` reports it for the live checks), whatever the
+    selection says: ``hold ok installed`` and ``deinstall ok installed`` are
+    installed. Held is the selection ``hold``."""
+    words = status.split()
+    if len(words) != 3:
+        return False, False
+    return words[2] == "installed", words[0] == "hold"
+
+
 APT_FRESH = "fresh"
 APT_PARTIAL = "partial"
 APT_FAILED = "failed"
@@ -589,6 +610,43 @@ class PackageService:
         ) in (0, None)
 
     @staticmethod
+    def _apt_listing_noise(stdout: str) -> List[str]:
+        """Lines of an APT listing that are neither package rows (they carry
+        tabs) nor the end marker: dpkg-query's own diagnostics."""
+        return [
+            line.strip()
+            for line in (stdout or "").splitlines()
+            if line.strip() and "\t" not in line and line.strip() != APT_LISTING_END
+        ]
+
+    @staticmethod
+    def _apt_listing_rows(stdout: str) -> List[str]:
+        """The package rows of an APT listing (they carry tabs)."""
+        return [line for line in (stdout or "").splitlines() if "\t" in line]
+
+    @staticmethod
+    def _apt_inventory_complete(result: Dict[str, Any]) -> bool:
+        """The APT listing ran to its end, so a package missing from it is not
+        installed: dpkg-query exited zero (the end marker is printed only then),
+        the capture was not clipped, the marker closes the output, no
+        diagnostic came with it and at least one package was listed (a dpkg
+        host always has some; an empty listing, such as dpkg-query prints for a
+        database directory it cannot find, proves nothing)."""
+        lines = [
+            line.strip()
+            for line in (result.get("stdout") or "").splitlines()
+            if line.strip()
+        ]
+        return (
+            PackageService._exited_cleanly(result)
+            and not result.get("truncated")
+            and bool(lines)
+            and lines[-1] == APT_LISTING_END
+            and bool(PackageService._apt_listing_rows(result.get("stdout", "")))
+            and not PackageService._apt_listing_noise(result.get("stdout", ""))
+        )
+
+    @staticmethod
     def _apt_list_ok(result: Dict[str, Any]) -> bool:
         """``apt list`` succeeded: apt's own exit status was zero.
 
@@ -913,12 +971,22 @@ class PackageService:
             system_id, commands["list_installed"], timeout=120
         )
 
-        listing_error = self._package_listing_error(system_id, system.hostname, result)
+        listing_error = self._package_listing_error(
+            system_id, system.hostname, result, pkg_manager
+        )
         if listing_error:
             return listing_error
 
         # Parse output based on package manager
         packages = self._parse_installed_packages(result["stdout"], pkg_manager)
+
+        if pkg_manager == "apt":
+            self._withdraw_changed_acquisitions(
+                system_id,
+                packages,
+                scanned_at,
+                complete=self._apt_inventory_complete(result),
+            )
 
         # Upsert packages into DB
         added, updated = self._upsert_packages(
@@ -998,15 +1066,67 @@ class PackageService:
 
     @staticmethod
     def _package_listing_error(
-        system_id: int, hostname: str, result: Dict[str, Any]
+        system_id: int,
+        hostname: str,
+        result: Dict[str, Any],
+        pkg_manager: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Error summary when the installed-package listing is unusable, else None."""
+        """Error summary when the installed-package listing is unusable, else None.
+
+        A listing command that exited nonzero, or an APT listing that carries
+        dpkg-query's own diagnostics (which can mean packages were skipped), is
+        incomplete: reconciling it would delete rows that are still installed,
+        so the stored inventory is left as the last-known state."""
         if not PackageService._ssh_result_ok(result):
             return {
                 "system_id": system_id,
                 "hostname": hostname,
                 "status": "error",
                 "message": f"Failed to scan packages: {result.get('stderr', '').strip() or 'no output from remote host'}",
+                "packages_found": 0,
+            }
+
+        if not PackageService._exited_cleanly(result):
+            return {
+                "system_id": system_id,
+                "hostname": hostname,
+                "status": "error",
+                "evidence_incomplete": True,
+                "message": (
+                    "Failed to scan packages: the listing command exited with "
+                    f"status {result.get('exit_code')}; the stored inventory is "
+                    "unchanged."
+                ),
+                "packages_found": 0,
+            }
+        if pkg_manager == "apt" and not PackageService._apt_listing_rows(
+            result.get("stdout", "")
+        ):
+            return {
+                "system_id": system_id,
+                "hostname": hostname,
+                "status": "error",
+                "evidence_incomplete": True,
+                "message": (
+                    "Failed to scan packages: the host listed no packages at all "
+                    "(dpkg-query may not have found its package database), so "
+                    "the stored inventory is unchanged."
+                ),
+                "packages_found": 0,
+            }
+        if pkg_manager == "apt" and PackageService._apt_listing_noise(
+            result.get("stdout", "")
+        ):
+            return {
+                "system_id": system_id,
+                "hostname": hostname,
+                "status": "error",
+                "evidence_incomplete": True,
+                "message": (
+                    "Failed to scan packages: dpkg-query reported problems with "
+                    "the package database, so the listing may be missing "
+                    "packages; the stored inventory is unchanged."
+                ),
                 "packages_found": 0,
             }
 
@@ -1172,11 +1292,21 @@ class PackageService:
                 # Format: name\tversion\tstatus\tarchitecture\tsource
                 parts = line.split("\t")
                 if len(parts) >= 2:
+                    held = False
+                    if len(parts) > 2:
+                        installed, held = dpkg_state(parts[2])
+                        if not installed:
+                            # dpkg lists removed-but-configured and
+                            # half-installed packages too; only one whose state
+                            # is installed is inventory.
+                            continue
                     entry = {
                         "name": parts[0].strip(),
                         "version": parts[1].strip(),
                         "type": "deb",
                     }
+                    if held:
+                        entry["held"] = True
                     entry.update(
                         self._deb_identity(
                             entry["name"],
@@ -1362,6 +1492,26 @@ class PackageService:
 
         return updates, unreadable
 
+    def _withdraw_changed_acquisitions(
+        self,
+        system_id: int,
+        packages: List[Dict[str, Any]],
+        scanned_at: datetime,
+        *,
+        complete: bool,
+    ) -> None:
+        """Record, before the inventory is rewritten, that a governed
+        installation no longer vouches for a package this listing shows at
+        another revision, or (only when ``complete``) not at all. Written ahead of the upsert so the
+        record exists even though the package row is then changed or deleted."""
+        # Imported here: the assessor reads this service's tables, not the
+        # reverse, and the scan must not depend on it at import time.
+        from . import gitlab_update_service  # pylint: disable=import-outside-toplevel
+
+        gitlab_update_service.revoke_changed_acquisitions(
+            self.db, system_id, packages, observed_at=scanned_at, complete=complete
+        )
+
     @staticmethod
     def _apply_identity(pkg: Package, data: Dict[str, Any]) -> None:
         """Record the identity fields a scan reported. A field the host did not
@@ -1431,6 +1581,10 @@ class PackageService:
                 # changed, but do NOT inflate the updated count for a mere refresh.
                 pkg.last_audited = scanned_at
                 self._apply_identity(pkg, pkg_data)
+                if pkg_data.get("held"):
+                    # dpkg itself holds it, whoever set that: the plan-time
+                    # hold gate must see it. Only an unhold clears the flag.
+                    pkg.is_held = True
             else:
                 pkg = Package(
                     system_id=system_id,
@@ -1440,6 +1594,7 @@ class PackageService:
                     last_audited=scanned_at,
                     created_at=scanned_at,
                     updated_at=scanned_at,
+                    is_held=bool(pkg_data.get("held")),
                 )
                 self._apply_identity(pkg, pkg_data)
                 self.db.add(pkg)
@@ -2834,6 +2989,8 @@ class PackageService:
             or not self._ssh_result_ok(result)
             or result.get("truncated")
         ):
+            return None
+        if pkg_manager == "apt" and self._apt_listing_noise(result.get("stdout", "")):
             return None
         versions = {
             pkg["name"]: pkg["version"]

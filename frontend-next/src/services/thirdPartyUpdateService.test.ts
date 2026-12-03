@@ -4,10 +4,13 @@ import {
   blockedReason,
   createTrustedOrigin,
   deleteTrustedOrigin,
+  fetchReleaseNotices,
+  listApplicationHosts,
   listCandidates,
   listObservedOrigins,
   ThirdPartyUpdateApiError,
   updateTrustedOrigin,
+  verifyApplication,
 } from './thirdPartyUpdateService';
 
 const fetchMock = vi.fn();
@@ -82,6 +85,46 @@ describe('trusted repository requests', () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
     await deleteTrustedOrigin(3);
     expect(fetchMock.mock.calls[1][1].method).toBe('DELETE');
+  });
+});
+
+describe('application requests', () => {
+  it('reads the per-host report for one mapping within the fleet scope', async () => {
+    fetchMock.mockResolvedValue(json(200, { mapping_id: 'a b', servers: [] }));
+    await listApplicationHosts('a b', { type: 'group', id: 4 });
+    const url = new URL(fetchMock.mock.calls[0][0], 'http://x');
+    expect(url.pathname).toBe('/api/backend/third-party-updates/applications/a%20b/hosts');
+    expect(url.searchParams.get('scope_type')).toBe('group');
+  });
+
+  it('posts a verification and reports a refusal with its reason', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(200, { state: 'verified', verification: { state: 'verified' } }),
+    );
+    const out = await verifyApplication(7, 'app');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/backend/third-party-updates/systems/7/applications/app/verify',
+    );
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(out.state).toBe('verified');
+    fetchMock.mockResolvedValueOnce(json(409, { detail: 'no server package is installed' }));
+    await expect(verifyApplication(7, 'app')).rejects.toBeInstanceOf(ThirdPartyUpdateApiError);
+  });
+});
+
+describe('release notices', () => {
+  it('posts the fetch to the notice route and surfaces a failure as an API error', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(200, { imported: 1, refreshed: 0, unchanged: 0, stale: 0, errors: [] }),
+    );
+    const out = await fetchReleaseNotices();
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/backend/third-party-updates/release-notices/gitlab/fetch',
+    );
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(out.imported).toBe(1);
+    fetchMock.mockResolvedValueOnce(json(502, { detail: 'the vendor release feed could not be retrieved' }));
+    await expect(fetchReleaseNotices()).rejects.toBeInstanceOf(ThirdPartyUpdateApiError);
   });
 });
 

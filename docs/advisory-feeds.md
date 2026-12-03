@@ -222,6 +222,8 @@ Not used: `cpeApplicability` and other additional containers of a record, produc
 
 An import goes through the same parse, bounds, apply, provenance and audit path as a refresh. It is recorded as a manual run, its rows are marked as imported, the same-document and older-catalog rules apply, and it does not move a refresh's position. An unusable document is refused before anything is stored. The API is `POST /patch/advisories/feeds/{source_kind}/import` with the JSON document as the body. KEV entries and CVE records can be listed, by any signed-in user, at `/patch/advisories/enrichment`; a host's own matches follow the caller's fleet scope.
 
+Vendor patch release notices are not a feed of this page. They corroborate a vendor's CVE records for an application mapping and are loaded separately by an administrator or maintainer; see [third-party repository updates](third-party-updates.md#official-release-notices).
+
 ### Scope options
 
 | Source | Options |
