@@ -14,8 +14,8 @@
 # version from agent/GO_VERSION, and the multi-architecture index digest of
 # that image, which is immutable. Keep GO_VERSION, the tag, and the digest in
 # step; the release contract tests fail if they drift apart.
-ARG GO_VERSION=1.26.5
-FROM golang:${GO_VERSION}-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2
+ARG GO_VERSION=1.26.11
+FROM golang:${GO_VERSION}-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
 
 ENV CGO_ENABLED=0 \
     GOFLAGS="-mod=readonly"
