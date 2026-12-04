@@ -10,7 +10,7 @@ services:
     # Alpine-based (the `apk add` below works), ships the `bao` CLI plus a
     # `vault`->`bao` shim, and honors VAULT_ADDR/VAULT_TOKEN. The Docker service
     # name, /vault paths, and volume names are intentionally kept for 1.0 compat.
-    image: openbao/openbao:2.6.1
+    image: openbao/openbao:2.6.6
     # OpenBao's image defaults to the non-root `openbao` user (uid 100), whereas
     # hashicorp/vault ran as root. The startup command needs root to `apk add`
     # jq/openssl and to chown the broker TLS files, so pin root explicitly to
@@ -175,7 +175,7 @@ services:
 
   db:
     profiles: [bundled]
-    image: postgres:15.18-alpine
+    image: postgres:15.20-alpine
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       # Superuser password for the bundled database. No fallback: the

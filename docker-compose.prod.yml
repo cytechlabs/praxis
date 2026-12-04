@@ -203,7 +203,7 @@ services:
   # (loopback-only, not public). Run production with --profile proxy for ingress.
   caddy:
     profiles: [proxy]
-    image: caddy:2.11.4-alpine
+    image: caddy:2.11.9-alpine
     ports:
       - "80:80"
       - "443:443"
