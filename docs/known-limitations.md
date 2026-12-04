@@ -87,6 +87,51 @@ source content (for example file-content and command-output checks) resolve to
 control. Treat remediation as governed change management, not a guarantee that
 every finding is auto-resolved. See [Remediation Workflow](remediation-workflow.md).
 
+## Direct updates have bounded coverage
+
+[Direct and bulk updates](packages.md#direct-and-bulk-updates) are governed by
+patch policy, with these limits:
+
+- Scheduled jobs, package removal and holds do not create update operations and
+  are not placed on the patch reboot queue.
+- Sending and verifying queued reboots are operator actions. Verification is a
+  single attempt: verifying before the host has returned records the reboot as
+  failed, and it is not sent again.
+- In a staged rollout, a failed reboot keeps the later waves waiting until the
+  operation is canceled and the remaining hosts are submitted again.
+- A host whose pending updates cannot be traced to a repository, for example one
+  using APT `mirror+file:` sources, cannot be updated through Praxis until its
+  sources name the repositories directly.
+- The commands of one generated plan are sent one host after another, so a large
+  group takes as long as its hosts take in sequence.
+- A running package command is not interrupted by cancel. When Praxis stops
+  waiting for one, the command may finish or may end part way, and the host stays
+  unresolved, keeping its place against the operation's concurrency limit, until
+  it can be settled or an administrator closes it.
+- A command with no result is settled from the host only when it was sent over
+  SSH. One sent through the agent may still be queued for delivery, so it always
+  waits for an administrator, who has to establish outside Praxis that it can no
+  longer arrive. A backend restart while the transport is being chosen has the
+  same effect.
+- The check for running package work reads process names on the host. Any `apt`,
+  `dpkg`, `dnf`, `yum` or `rpm` process counts, so an unrelated one keeps the
+  host unresolved, and work that goes on only under another name, such as a
+  package script that outlived the package manager, is not seen. A host whose
+  credential cannot run the check or whose process list is hidden stays
+  unresolved until an administrator closes it.
+- Rollback of a patch execution compares versions without the RPM epoch. For a
+  direct update that changed a package to or from a nonzero epoch, rollback is
+  refused or not verified; revert such a change on the host.
+- Installed architectures offered different revisions of one package are blocked,
+  because a plan row carries one version.
+- The time limit on the package command applies to direct and bulk updates. A
+  plan you build and execute yourself waits for its command as before.
+- Background work runs in the backend process. After a restart, waiting work
+  resumes on the next scheduled pass, and a command that was out is settled from
+  what the host reports rather than sent again.
+- A security-only update needs advisory data. On a host with none, a package
+  classified as a security update by the package manager alone is not selected.
+
 ## Managed-host support has a defined boundary
 
 Package servicing and the patch lifecycle are supported on a specific set of

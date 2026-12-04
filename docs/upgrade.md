@@ -50,6 +50,32 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
     logs -f backend
 ```
 
+### Direct package updates become governed
+
+From the release that adds **Update Operations**, updates from the package pages
+and the package API run as generated patch plans. Before upgrading:
+
+- make sure every host you update directly has an effective patch policy, either
+  bound or as the fleet default; a host without one is refused;
+- review automation that calls the update endpoints. They no longer wait for the
+  package command: accepted work answers `202` with an `operation_id` to read
+  the outcome from, and work no policy allows answers `409`. A host that does
+  not reach every requested revision is reported as failed.
+- sync or import [advisories](advisory-feeds.md) if you apply security-only
+  updates. A security-only update installs only a pending revision that an active
+  applicable security advisory selects, and advisory feeds are off by default;
+- scan RPM hosts: a package whose epoch no scan has recorded cannot be updated
+  directly until one does;
+- note that reboot handling changes for all patch plans: a reboot with unknown
+  evidence is no longer scheduled, and the reboots of a completed rollout wave
+  can be sent while the execution is still running.
+
+See [API and compatibility](packages.md#api-and-compatibility). The database
+change adds tables for operation records, request keys and undelivered audit
+events, and widens the update history version columns. Its downgrade discards
+those tables, leaves patch plans and executions in place, and narrows the columns
+again, which the database refuses while a longer version is stored.
+
 ## Confirm the upgrade
 
 - Every service reports healthy.

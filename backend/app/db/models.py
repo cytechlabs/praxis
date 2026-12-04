@@ -534,8 +534,9 @@ class PackageHistory(Base):  # pylint: disable=too-few-public-methods
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False)
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     operation = Column(String(50), nullable=False)  # install, update, remove
-    old_version = Column(String(50))
-    new_version = Column(String(50))
+    # Wide enough for a listed version with an RPM epoch in front of it.
+    old_version = Column(String(64))
+    new_version = Column(String(64))
     status = Column(String(50), nullable=False, server_default="completed")
     error_message = Column(Text, nullable=True)
     performed_at = Column(DateTime, nullable=False)
@@ -2858,6 +2859,93 @@ class PatchRemediationItem(Base):  # pylint: disable=too-few-public-methods
         ),
         Index("ix_patch_remediation_items_plan", "plan_id"),
         Index("ix_patch_remediation_items_status", "status"),
+    )
+
+
+class DirectPackageOperation(Base):  # pylint: disable=too-few-public-methods
+    """One accepted direct or bulk package update request.
+
+    The work itself is carried by ordinary patch plans, whose ids are in
+    ``plan_ids``. ``request`` and ``hosts`` freeze what was asked for and what
+    the caller was shown, including hosts for which no work was planned.
+    Progress, approval and reboot state are read from the plans and never copied
+    here.
+    """
+
+    __tablename__ = "direct_package_operations"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    requested_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    requested_username = Column(String(150), nullable=True)
+    actor_ip = Column(String(64), nullable=True)
+    request_digest = Column(String(64), nullable=False)
+    request = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    hosts = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    plan_ids = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class DirectPackageRequestKey(Base):  # pylint: disable=too-few-public-methods
+    """The operation that answered one caller's request key. A submission that
+    joined work already open has its own, so its caller can find that work even
+    when the response was lost."""
+
+    __tablename__ = "direct_package_request_keys"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    requested_by = Column(
+        Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    request_key = Column(String(64), nullable=False)
+    request_digest = Column(String(64), nullable=False)
+    operation_id = Column(
+        Integer,
+        ForeignKey("direct_package_operations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "requested_by",
+            "request_key",
+            name="uq_direct_package_request_keys_caller_key",
+        ),
+    )
+
+
+class DirectPackageAuditOutbox(Base):  # pylint: disable=too-few-public-methods
+    """An audit event of a direct update, stored with the state change it
+    describes and removed in the transaction that writes it to the audit log."""
+
+    __tablename__ = "direct_package_audit_outbox"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    operation_id = Column(
+        Integer,
+        ForeignKey("direct_package_operations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    event = Column(JSONB, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
 
 

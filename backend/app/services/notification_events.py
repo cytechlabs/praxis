@@ -191,6 +191,32 @@ def emit_patch_executed(
     )
 
 
+def emit_package_verification_problem(
+    db: Session,
+    *,
+    execution_id: int,
+    system_id: Optional[int],
+    system_hostname: Optional[str],
+    status: str,
+) -> None:
+    """Emit when a direct update ran but the installed versions do not confirm
+    it: ``failed``, ``partial`` or ``unavailable``."""
+    host_label = system_hostname or (
+        f"system #{system_id}" if system_id is not None else "unknown host"
+    )
+    _safe_emit(
+        db,
+        event_type=EVENT_PATCH_EXECUTED,
+        title=f"Update verification {status}: {host_label}",
+        message=(
+            f"Patch update execution #{execution_id} ran on {host_label}, but "
+            f"post-update verification is {status}. Review the installed packages."
+        ),
+        severity="error" if status == "failed" else "warning",
+        system_id=system_id,
+    )
+
+
 def emit_patch_reboot_required(
     db: Session,
     *,

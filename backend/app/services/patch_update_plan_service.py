@@ -436,6 +436,7 @@ def _request_snapshot(
     maintenance_window_id: Optional[int],
     reboot_window_id: Optional[int],
     remediation: Optional[Dict[str, Any]] = None,
+    direct_update: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Capture exactly what the operator asked for so the audit row
     survives later policy/host/window changes.
@@ -462,6 +463,8 @@ def _request_snapshot(
     }
     if remediation is not None:
         snapshot["remediation"] = remediation
+    if direct_update is not None:
+        snapshot["direct_update"] = direct_update
     return snapshot
 
 
@@ -930,25 +933,11 @@ def _advisory_snapshot(
     }
 
 
-def _compute_host_selection(
-    db: Session,
-    *,
-    system_id: int,
-    policy: PatchPolicy,
-    remediation: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
-    """Compute the selection-preview row dicts for one ``planned``
-    host. Returns rows ready for ``PatchUpdatePlanSelectedPackage``
-    construction (caller adds ``plan_host_id``).
-
-    Reads only ``Package`` / ``PackageUpdate`` /
-    ``PatchAdvisoryHostApplicability`` for ``system_id``. Never calls
-    package managers, SSH, agents, or live facts collection.
-    """
-    installed_rows: List[Package] = (
-        db.query(Package).filter(Package.system_id == system_id).all()
-    )
-    update_rows: List[Tuple[PackageUpdate, Package]] = (
+def _host_update_rows(
+    db: Session, system_id: int
+) -> List[Tuple[PackageUpdate, Package]]:
+    """The pending updates of one host with the packages they replace."""
+    return (
         db.query(PackageUpdate, Package)
         .join(Package, Package.id == PackageUpdate.package_id)
         .filter(
@@ -961,6 +950,71 @@ def _compute_host_selection(
         )
         .all()
     )
+
+
+def candidate_refusals(
+    db: Session, system_id: int, package_names: Sequence[str]
+) -> Dict[str, str]:
+    """``package -> reason`` for the pending updates of one host that a plan
+    would hold back because of where they come from. Changes nothing."""
+    rows = [
+        {
+            "package_name": name,
+            "state": SELECTION_STATE_SELECTED,
+            "selection_reason": SELECTION_REASON_POLICY_FULL,
+            "details": {},
+        }
+        for name in package_names
+    ]
+    return {
+        row["package_name"]: row["details"]["message"]
+        for row in _apply_candidate_guards(db, rows, _host_update_rows(db, system_id))
+        if row["state"] != SELECTION_STATE_SELECTED
+    }
+
+
+def security_selection(db: Session, system_id: int) -> Dict[str, List[Dict[str, Any]]]:
+    """The rows a security-only plan would make for one host, by package name:
+    one per active applicable advisory, after the architecture, publisher
+    evidence and candidate checks. Changes nothing."""
+    installed = db.query(Package).filter(Package.system_id == system_id).all()
+    update_rows = _host_update_rows(db, system_id)
+    rows = _apply_candidate_guards(
+        db,
+        _select_security_only(
+            db,
+            system_id=system_id,
+            installed_by_name={pkg.name: pkg for pkg in installed},
+            update_by_name={pkg.name: (upd, pkg) for upd, pkg in update_rows},
+        ),
+        update_rows,
+    )
+    by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        by_name.setdefault(row["package_name"], []).append(row)
+    return by_name
+
+
+def _compute_host_selection(
+    db: Session,
+    *,
+    system_id: int,
+    policy: PatchPolicy,
+    remediation: Optional[Dict[str, Any]] = None,
+    direct_update: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Compute the selection-preview row dicts for one ``planned``
+    host. Returns rows ready for ``PatchUpdatePlanSelectedPackage``
+    construction (caller adds ``plan_host_id``).
+
+    Reads only ``Package`` / ``PackageUpdate`` /
+    ``PatchAdvisoryHostApplicability`` for ``system_id``. Never calls
+    package managers, SSH, agents, or live facts collection.
+    """
+    installed_rows: List[Package] = (
+        db.query(Package).filter(Package.system_id == system_id).all()
+    )
+    update_rows = _host_update_rows(db, system_id)
 
     # Inventory-missing short-circuit (spec: host has no Package AND
     # no PackageUpdate rows -> single placeholder row).
@@ -1007,6 +1061,18 @@ def _compute_host_selection(
         rows = patch_remediation_service.selection_rows(
             db, system_id, entry, remediation=remediation
         )
+        return _apply_candidate_guards(db, rows, update_rows)
+
+    if direct_update is not None:
+        # A direct update plan holds only the packages and revisions its request
+        # froze. The policy governs approval, rings, windows, failure handling
+        # and reboots.
+        from . import direct_update_service
+
+        entry = (direct_update.get("hosts") or {}).get(str(system_id))
+        if entry is None:
+            return []
+        rows = direct_update_service.selection_rows(db, system_id, entry, policy)
         return _apply_candidate_guards(db, rows, update_rows)
 
     if scope_kind == "security_only":
@@ -1590,6 +1656,7 @@ def _materialize_selection_for_host(
         system_id=plan_host.system_id,
         policy=policy,
         remediation=(plan_host.plan.request_snapshot or {}).get("remediation"),
+        direct_update=(plan_host.plan.request_snapshot or {}).get("direct_update"),
     )
     for row in rows:
         db.add(PatchUpdatePlanSelectedPackage(plan_host_id=plan_host.id, **row))
@@ -1933,6 +2000,15 @@ def _materialize_preflight_for_host(
         db.query(HostFacts).filter(HostFacts.system_id == plan_host.system_id).first()
     )
     package_manager_family = _derive_package_manager_family(facts)
+    if (
+        package_manager_family == PACKAGE_MANAGER_FAMILY_UNKNOWN
+        and (plan_host.plan.request_snapshot or {}).get("direct_update") is not None
+    ):
+        from . import direct_update_service
+
+        package_manager_family = direct_update_service.package_family(
+            db, plan_host.system_id
+        )
 
     installed_by_name: Dict[str, str] = {
         pkg.name: pkg.installed_version
@@ -2124,6 +2200,7 @@ def create_plan(
     maintenance_window_id: Optional[int] = None,
     reboot_window_id: Optional[int] = None,
     remediation: Optional[Dict[str, Any]] = None,
+    direct_update: Optional[Dict[str, Any]] = None,
     after_commit: Optional[List[Callable[[], None]]] = None,
 ) -> PatchUpdatePlan:
     """Create a dry-run :class:`PatchUpdatePlan` and its host rows.
@@ -2137,6 +2214,9 @@ def create_plan(
     packages to update. Selection then builds exactly those rows from current
     evidence (see ``patch_remediation_service.selection_rows``) instead of
     applying the policy's scope.
+
+    ``direct_update`` freezes a direct or bulk package update the same way (see
+    ``direct_update_service.selection_rows``).
 
     The plan is always persisted: plan-level invariant failures land
     the plan in state ``blocked`` with structured reasons rather than
@@ -2186,6 +2266,7 @@ def create_plan(
             maintenance_window_id=maintenance_window_id,
             reboot_window_id=reboot_window_id,
             remediation=remediation,
+            direct_update=direct_update,
         ),
         block_reasons=plan_block_reasons,
         created_by=actor_user_id,
@@ -2291,6 +2372,11 @@ def refresh_plan(
         raise PatchUpdatePlanError(
             f"plan {plan_id} is in state {plan.state!r}; only "
             f"{sorted(REFRESHABLE_STATES)} plans may be refreshed"
+        )
+    if (plan.request_snapshot or {}).get("direct_update") is not None:
+        raise PatchUpdatePlanError(
+            f"plan {plan_id} carries a direct update whose scope is frozen; "
+            "submit a new direct update instead of refreshing it"
         )
 
     request = plan.request_snapshot or {}
@@ -3089,6 +3175,13 @@ def schedule_plan(
         raise PatchUpdatePlanError("scheduled_start_at must be a datetime")
     _validate_plan_window(db, maintenance_window_id, "maintenance_window_id")
     _validate_plan_window(db, reboot_window_id, "reboot_window_id")
+    if (plan.request_snapshot or {}).get("direct_update") is not None and (
+        maintenance_window_id is not None or reboot_window_id is not None
+    ):
+        raise PatchUpdatePlanError(
+            f"plan {plan_id} carries a direct update; its maintenance and reboot "
+            "windows are frozen from the policy and cannot be replaced"
+        )
 
     plan.scheduled_start_at = scheduled_start_at
     if maintenance_window_id is not None:

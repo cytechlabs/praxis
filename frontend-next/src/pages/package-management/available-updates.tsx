@@ -13,13 +13,17 @@ import {
   scanPackages,
   fetchPackages,
   PackageUpdateItem,
-  ApplyUpdatesResult,
+  UpdateRequestSpec,
+  UpdateSubmitOptions,
 } from '@/services/packageService';
-import { notifyRebootStatus } from '@/utils/rebootStatus';
+import { notifyUpdateResult } from '@/utils/updateResult';
+import PendingSubmissionNotice from '@/components/packages/PendingSubmissionNotice';
+import UpdatePreviewDialog from '@/components/packages/UpdatePreviewDialog';
+import { useRouter } from 'next/router';
 import { ChevronUp, ChevronDown, Search, CheckCircle2, Download } from 'lucide-react';
 import Head from 'next/head';
 import { useFormatTimestamp } from '@/context/TimestampPreferencesContext';
-import { PageHeader, Button, Card, CardBody, StatCard, ConfirmModal, EmptyState } from '@/components/ui';
+import { PageHeader, Button, Card, CardBody, StatCard, EmptyState } from '@/components/ui';
 import HelpLink from '@/components/help/HelpLink';
 import { useUrlState } from '@/hooks/useUrlState';
 import Link from 'next/link';
@@ -38,19 +42,17 @@ interface SystemOption {
   last_audited?: string | null;
 }
 
-interface ConfirmState {
-  open: boolean;
+interface PendingUpdate {
   title: string;
-  message: string;
-  confirmLabel: string;
-  variant: 'danger' | 'warning';
-  onConfirm: () => void;
+  systemId: number;
+  spec: UpdateRequestSpec;
+  /** The row being updated, or null for the page-level action. */
+  updateId: number | null;
 }
-
-const noop = () => undefined;
 
 const AvailableUpdates = () => {
   const formatTimestamp = useFormatTimestamp();
+  const router = useRouter();
   const [systems, setSystems] = useState<SystemOption[]>([]);
   // Cohort scope (all / system / group / smart group). A single-system
   // scope preserves the original per-system behavior; every other scope is an
@@ -77,11 +79,7 @@ const AvailableUpdates = () => {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [pageOffset, setPageOffset] = useState(0);
   const pageLimit = 25;
-  const [confirm, setConfirm] = useState<ConfirmState>({
-    open: false, title: '', message: '', confirmLabel: 'Confirm', variant: 'danger', onConfirm: noop,
-  });
-
-  const closeConfirm = () => setConfirm((prev) => ({ ...prev, open: false }));
+  const [pending, setPending] = useState<PendingUpdate | null>(null);
 
   useEffect(() => {
     fetchAllSystems()
@@ -202,47 +200,21 @@ const AvailableUpdates = () => {
     return sys ? sys.hostname : String(systemId);
   }, [systems]);
 
-  const reportRebootStatus = (result: ApplyUpdatesResult) => {
-    notifyRebootStatus(result, toast);
-  };
-
   const handleUpdateAll = () => {
     if (selectedSystem === 'all') return;
-    const hostname = getSystemHostname(selectedSystem);
     const unheldUpdates = updates.filter((u) => !heldPackageNames.has(u.package_name));
-    const heldCount = updates.length - unheldUpdates.length;
     if (unheldUpdates.length === 0) {
       toast.error('All packages are held. Unhold packages before updating.');
       return;
     }
-    setConfirm({
-      open: true,
-      title: 'Update All Packages',
-      message: `Update ${unheldUpdates.length} packages on ${hostname}?${heldCount > 0 ? ` ${heldCount} held package(s) will be skipped.` : ''} This will run the update command on the remote system.`,
-      confirmLabel: 'Update All',
-      variant: 'danger',
-      onConfirm: async () => {
-        closeConfirm();
-        setUpdating(true);
-        try {
-          const packageNames = unheldUpdates.map((u) => u.package_name);
-          const result = await applyUpdates(selectedSystem, packageNames);
-          if (result.status === 'success') {
-            toast.success(`Updated ${result.packages_updated} package(s) on ${result.hostname}`);
-            reportRebootStatus(result);
-            if (heldCount > 0) {
-              toast.info(`${heldCount} held package(s) skipped`);
-            }
-            loadUpdates();
-          } else {
-            toast.error(result.message || 'Update failed');
-          }
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : 'Update failed');
-        } finally {
-          setUpdating(false);
-        }
+    setPending({
+      title: `Update all packages on ${getSystemHostname(selectedSystem)}`,
+      systemId: selectedSystem,
+      spec: {
+        systemIds: [selectedSystem],
+        packageNames: unheldUpdates.map((u) => u.package_name),
       },
+      updateId: null,
     });
   };
 
@@ -251,34 +223,28 @@ const AvailableUpdates = () => {
       toast.error(`${packageName} is held. Unhold it before updating.`);
       return;
     }
-    const hostname = getSystemHostname(systemId);
-    setConfirm({
-      open: true,
-      title: 'Update Package',
-      message: `Update ${packageName} on ${hostname}? This will run the update command on the remote system.`,
-      confirmLabel: 'Update',
-      variant: 'danger',
-      onConfirm: async () => {
-        closeConfirm();
-        setUpdatingPackage(updateId);
-        try {
-          const result = await applyUpdates(systemId, [packageName]);
-          if (result.status === 'success' && result.packages_updated > 0) {
-            toast.success(`Updated ${packageName} on ${result.hostname}`);
-            reportRebootStatus(result);
-            loadUpdates();
-          } else if (result.message) {
-            toast.error(result.message);
-          } else {
-            toast.error(`Failed to update ${packageName}`);
-          }
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : `Failed to update ${packageName}`);
-        } finally {
-          setUpdatingPackage(null);
-        }
-      },
+    setPending({
+      title: `Update ${packageName} on ${getSystemHostname(systemId)}`,
+      systemId,
+      spec: { systemIds: [systemId], packageNames: [packageName] },
+      updateId,
     });
+  };
+
+  const submitUpdate = async (options: UpdateSubmitOptions) => {
+    if (!pending) return;
+    const { systemId, spec, updateId } = pending;
+    if (updateId === null) setUpdating(true);
+    else setUpdatingPackage(updateId);
+    try {
+      const result = await applyUpdates(systemId, spec.packageNames, options);
+      setPending(null);
+      notifyUpdateResult(result, toast, (path) => router.push(path));
+      loadUpdates();
+    } finally {
+      setUpdating(false);
+      setUpdatingPackage(null);
+    }
   };
 
   const filteredUpdates = useMemo(() => {
@@ -346,7 +312,21 @@ const AvailableUpdates = () => {
         <Head>
           <title>Available Updates | Praxis</title>
         </Head>
-      <PageHeader title="Available Updates" actions={<HelpLink slug="packages" />} />
+      <PageHeader
+        title="Available Updates"
+        actions={
+          <>
+            <Link
+              href="/package-management/operations"
+              className="text-sm text-link hover:text-link-hover"
+            >
+              Update operations
+            </Link>
+            <HelpLink slug="packages" />
+          </>
+        }
+      />
+      <PendingSubmissionNotice />
       <Card>
         <CardBody>
           <AptMetadataBanner rows={metadata} formatTimestamp={formatTimestamp} />
@@ -489,7 +469,7 @@ const AvailableUpdates = () => {
                     <div>
                       {/* PRA-270: quiet icon action per row; the primary emphasis
                           lives on the single page-level "Update All", and the
-                          confirmation modal carries the danger treatment. */}
+                          preview dialog confirms it. */}
                       <Button
                         variant="ghost"
                         size="sm"
@@ -528,14 +508,11 @@ const AvailableUpdates = () => {
         </CardBody>
       </Card>
 
-      <ConfirmModal
-        open={confirm.open}
-        onClose={closeConfirm}
-        onConfirm={confirm.onConfirm}
-        title={confirm.title}
-        message={confirm.message}
-        confirmLabel={confirm.confirmLabel}
-        variant={confirm.variant}
+      <UpdatePreviewDialog
+        spec={pending?.spec ?? null}
+        title={pending?.title ?? 'Update packages'}
+        onClose={() => setPending(null)}
+        onConfirm={submitUpdate}
       />
     </MainLayout>
   );

@@ -37,6 +37,8 @@ A security-only plan selects a publisher finding only when the host's own reposi
 
 On a plan's detail page you see the per-wave, per-host package changes *before* anything runs. Building a plan flips metadata only - it never touches a host.
 
+[Direct and bulk updates](packages.md#direct-and-bulk-updates) from the package pages are plans too, generated from each host's effective policy and named `Direct update on ...`. Their packages, revisions and windows are frozen: they cannot be refreshed, their windows cannot be replaced, and each runs only once. Submit a new update to change the scope.
+
 **A plan with nothing to install will not start.** If no host in the plan has selected package work that can actually be dispatched, starting the execution is **refused with `no_selected_packages`** rather than recorded as a run. Praxis does not create a successful execution that installed nothing, so a green execution always means real package work was attempted. Mixed plans are unaffected: hosts with no applicable work are skipped individually, and the hosts that do have work still patch. The refusal says which case it is - the plan selected nothing at all, the selected work has no dispatchable host left (for example its target system was removed), an earlier run already applied the work, or an earlier attempt failed or only partly succeeded, in which case it reports how many package results succeeded out of the total.
 
 ## Approvals
@@ -66,7 +68,7 @@ An observation is reused for up to an hour, and only when it was collected at or
 
 **Unknown evidence fails closed.** A row reads `not_required` only on a fresh, successful, negative observation. Everything else - missing, stale, unsupported, timed out, transport failure, malformed output, or a failed probe - produces a **pending** row with the decision code `reboot_evidence_unknown`. On such a row `reboot_required_fact` is `null`, and null does not mean "no reboot needed": read it together with the decision code. Pending rows keep dependent waves blocked with the gate reason `prior_wave_reboots_in_progress`.
 
-To clear one, fix why the host could not answer (install `dnf-utils` on an RPM host, restore connectivity), then re-run the reboot reconcile for that execution.
+An unknown row is never scheduled, and no reboot is sent for it. To clear it, fix why the host could not answer (install `dnf-utils` on an RPM host, restore connectivity), then re-run the reboot reconcile for that execution. The reconcile removes the reboot when the host reports that none is needed, and schedules it when one is. A scheduled reboot that is still needed keeps its time. A reboot that has been sent is never scheduled or sent again, including one that then failed verification. A reboot refused before anything was sent because of the credential's sudo method can be reconciled back into the queue.
 
 ### When the reboot queue is incomplete
 
@@ -77,6 +79,10 @@ While `action_required` is set, **the counts are not that answer**, and the plan
 A failed pass also records a marker on the execution, emits the audit action `patch_update_execution_reboot.reconcile_failed` with outcome `failure`, raises a `patch.reboot_required` notification at `error` severity, and blocks dependent waves with the gate reason `reboot_reconcile_failed`.
 
 Re-run the reboot reconcile for the execution to rebuild the queue. A successful pass clears the marker.
+
+**A staged rollout waits on its reboots.** The reboots of a wave are scheduled as soon as the wave completes, and can be sent and verified while the execution is still running. A later wave starts only when every reboot of the earlier waves is healthy or not needed. A failed reboot keeps the later waves waiting; check the host, then cancel the execution and create a new plan for the remaining hosts.
+
+**Sending and verifying.** Sending due reboots acts on completed waves of a running execution, or on a finished one. Praxis collects the host's facts immediately before sending, stores them with the record that the reboot is being sent, and does not send a reboot without that baseline. A pause or cancel that arrives while a batch is being sent stops the reboots not yet sent. For a direct update, the confirmed window and policy and the access of the requester and the sender are checked again for each host after its facts are read, the window is judged against the clock once more immediately before the command is sent, and a host with a package command that has no result yet is not rebooted. Praxis waits up to 60 seconds for the reboot command; a direct update's reboot with no answer is left for verification to decide and is not sent again. Verification collects the facts again and compares uptime and kernel. A verification interrupted by a restart is taken up again by the next **Verify reboots**.
 
 **Pending reboots retry once you fix the window.** If a reboot can't be scheduled because the maintenance window is missing, disabled, or unusable (for example, bound but with no valid time range), the reboot stays **pending** with a structured reason (`window_missing`, `window_disabled`, or `window_unusable`) instead of failing. Correct the window and re-run scheduling/promotion - the pending reboots dispatch on the next pass, with no need to rebuild the plan.
 

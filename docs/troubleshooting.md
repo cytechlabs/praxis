@@ -109,13 +109,36 @@ rather than guessing.
 | `missing_sudo_method` | The credential does not declare how to escalate. Set one and re-dispatch. |
 | `unknown_sudo_method` | The escalation method is not recognised. Same fix. |
 | `window_missing`, `window_disabled`, `window_unusable` | A reboot could not be scheduled. It stays **pending** rather than failing. Fix the maintenance window and re-run scheduling; pending reboots dispatch on the next pass without rebuilding the plan. |
-| `reboot_evidence_unknown` | The host could not say whether it needs a reboot, so the row stays **pending** instead of reading as "not required". On an RPM host the usual cause is `needs-restarting` not being installed; otherwise the probe timed out, the transport failed, or the output was unusable. Fix that, then re-run the reboot reconcile for the execution. |
+| `reboot_evidence_unknown` | The host could not say whether it needs a reboot, so the row stays **pending** instead of reading as "not required", and nothing is scheduled or sent. On an RPM host the usual cause is `needs-restarting` not being installed; otherwise the probe timed out, the transport failed, or the output was unusable. Fix that, then re-run the reboot reconcile for the execution. |
+| `reboot_baseline_unavailable` | The host's facts could not be collected just before the reboot, so it was not sent. Restore connectivity and send due reboots again. |
 
 Dispatch refusing is deliberate. It is better than running unprivileged and
 failing opaquely partway through a fleet.
 
 A pending row also holds back dependent waves. That is the point: a wave that
 cannot prove the previous one finished rebooting must not start.
+
+## A direct update is waiting or did not verify
+
+Open the record under `Update > Update Operations`. It names the pending action for each host.
+
+**The update was refused.** `no_effective_policy`, `policy_conflict` or `policy_disabled` means the host has no single enabled patch policy; fix the binding or the fleet default. `no_selectable_packages` means nothing requested has a recorded pending update that the policy allows; scan the host and check holds and the policy scope.
+
+**Every package of a security-only update is blocked.** A security-only selection needs an active security advisory that applies to the host and selects the pending revision. Check `Update > Patch Advisories`: sync a feed or import the advisory, refresh the host's facts and package scan, and read the reason shown against each package. Advisory feeds are off by default.
+
+**It is blocked at dispatch.** Nothing was installed. The requester lost access to the host, the policy changed, or a package was held, moved version, got a different pending revision (including a different RPM epoch), or lost its security classification or covering advisory after the request. Scan the host if needed and submit a new update.
+
+**It is waiting.** Approval is decided on the generated plan. A closed maintenance window needs no action; a disabled, missing or unusable one does, and a window that changed since confirmation needs a new request. A host waiting for capacity starts when another host of the operation finishes updating or its reboot is verified.
+
+**A host stays running with no result.** After a restart, or when the result of its command never arrived, the host is not sent the command again, and no amount of time settles it. The record shows what the last check found. `busy` names the package processes still running: let them finish, or investigate them on the host. `unknown` means the host could not be reached or its process list could not be read: restore connectivity, and check that the credential's escalation method allows running `sh`. `versions_unreadable` means the installed package list could not be read. `delivery_unconfirmed` means the host is idle but the command may still be queued, which is the case for a command sent through the agent: restart the agent broker, stop or restart the agent on the host, then have an administrator [resolve it](packages.md#a-command-with-no-result) and confirm that it can no longer arrive. If an SSH host cannot be made to answer, check it directly and have an administrator resolve it. A command may have been cut off part way, so check the package manager on a host that failed this way (on Debian, `dpkg --audit`).
+
+**Reboot evidence is unknown.** Under `if_required` the host is queued as unknown and no reboot is scheduled or sent. Install `dnf-utils` (or `yum-utils`) on an RPM host so `needs-restarting` exists, or restore connectivity or fix the credential's escalation method. Then use **Reconcile reboot queue** on the record, or `POST /patch/update-executions/{id}/reboots/reconcile`.
+
+**Every update on a host is blocked because its repositories could not be established.** Praxis reads where each pending update comes from during a package scan, and holds back an update it cannot trace in full. APT sources written as `mirror+file:` lists, which some Debian cloud images ship by default, cannot be traced. List the repository addresses directly in the host's APT sources, run `apt-get update`, and scan the host again.
+
+**The reboot is marked failed although the host restarted.** Verification collects the host's facts and compares them with those collected just before the reboot. `no_reboot_evidence` means the facts could not be collected after the host answered, or neither uptime nor kernel showed a restart; verifying before the host has actually gone down gives the same result. Wait until the host has returned before verifying. A row marked failed stays failed and the reboot is not sent again; check the host's running kernel and uptime to confirm the restart.
+
+**Verification failed, was partial, or was unavailable.** The command's exit status did not match what the host reported afterward, or the host could not be read. Check the per-package results, look at the package manager log on the host, check whether it needs a reboot, run a package scan, and submit a new update for what is still pending. A host that could not be read after the command is recorded as failed because the update is unproven, not because it is known not to have happened.
 
 ## The reboot queue says it is incomplete
 

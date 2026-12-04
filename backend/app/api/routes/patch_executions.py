@@ -1038,16 +1038,23 @@ def list_patch_update_execution_reboots(
 def reconcile_patch_update_execution_reboots(
     execution_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(require_role("admin", "maintainer")),  # noqa: F841
+    current_user=Depends(require_role("admin", "maintainer")),
 ) -> Any:
-    """Initialize or refresh the reboot queue for a terminal execution.
+    """Initialize or refresh the reboot queue.
 
     Slice 1: explicit, idempotent reconcile (no background daemon).
-    Refuses with 422 when the execution is non-terminal; later
-    slices will revisit the gate when reboot scheduling/dispatch
-    lands."""
+    A running or paused execution is reconciled for its completed
+    rollout waves. Refuses with 422 when it has none."""
     try:
-        patch_reboot_service.reconcile_reboot_queue(db, execution_id)
+        patch_reboot_service.reconcile_reboot_queue(
+            db,
+            execution_id,
+            actor={
+                "actor_user_id": current_user.id,
+                "actor_username": getattr(current_user, "username", None),
+                "actor_ip": None,
+            },
+        )
         execution, rows, summary = patch_reboot_service.get_reboot_queue(
             db, execution_id
         )
@@ -1085,10 +1092,10 @@ def dispatch_due_patch_update_execution_reboots(
     so the operator UI can render the new state without a follow-up
     round-trip.
 
-    Refuses with 422 when the execution is non-terminal (Slice 3
-    only dispatches reboots for executions that have already
-    reached their final state — the reboot queue is only populated
-    by Slice 2's auto-reconcile hook after finalize)."""
+    Refuses with 422 unless the execution has reached its final state
+    or is running with completed rollout waves, whose reboots must
+    finish before a later wave runs. A due row that may not be sent
+    stays ``scheduled`` and ``pause_reason`` says why."""
     try:
         summary = patch_reboot_dispatch_service.dispatch_due_reboots(
             db,
@@ -1159,7 +1166,8 @@ def verify_due_patch_update_execution_reboots(
     failure threshold; on breach the batch stops mid-verify with
     structured pause context.
 
-    Refuses with 422 when the execution is non-terminal."""
+    Refuses with 422 unless the execution has reached its final state
+    or is running or paused with completed rollout waves."""
     try:
         summary = patch_reboot_verify_service.verify_due_reboots(
             db,

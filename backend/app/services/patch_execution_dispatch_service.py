@@ -63,13 +63,15 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import functools
 import logging
 import shlex
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import func, null
 from sqlalchemy.orm import Session
 
 from ..db.models import (
@@ -83,8 +85,9 @@ from ..db.models import (
     System,
     User,
 )
-from . import patch_scope
+from . import direct_update_builds, patch_scope
 from . import third_party_update_service as candidates
+from . import transport_control
 from .audit_event_service import safe_emit
 from .patch_execution_service import (  # noqa: F401  (re-export friendliness)
     AUDIT_EXECUTION_PAUSED,
@@ -94,6 +97,7 @@ from .patch_execution_service import (  # noqa: F401  (re-export friendliness)
     EXECUTION_HOST_STATE_RUNNING,
     EXECUTION_HOST_STATE_SKIPPED,
     EXECUTION_HOST_STATE_SUCCEEDED,
+    EXECUTION_STATE_CANCELED,
     EXECUTION_STATE_FAILED,
     EXECUTION_STATE_PAUSED,
     EXECUTION_STATE_RUNNING,
@@ -158,6 +162,10 @@ ERROR_CODE_TRANSPORT_ERROR = "transport_error"
 ERROR_CODE_PACKAGE_MANAGER_FAILED = "package_manager_failed"
 ERROR_CODE_NO_SELECTED_PACKAGES = "no_selected_packages"
 ERROR_CODE_CANDIDATE_REVALIDATION = "candidate_revalidation_failed"
+# The caller stopped waiting for a command that had been handed to the host.
+ERROR_CODE_TIMEOUT = "timeout"
+# The last check before a command failed, so it was not sent.
+ERROR_CODE_SEND_REFUSED = "send_refused"
 
 
 # Cap stored stdout/stderr size so the result table doesn't grow
@@ -198,6 +206,10 @@ class DispatchResult:
     transport_name: str = ""
     error: Optional[str] = None
     effective_argv: Optional[List[str]] = None
+    # What the last check before the command returned, when it was not sent.
+    send_refusal: Optional[Dict[str, Any]] = None
+    # The command was handed to the host and what became of it is not known.
+    unconfirmed: bool = False
 
 
 # Sync callable: takes (System ORM row, command argv list) and returns
@@ -225,6 +237,12 @@ def default_dispatch(db: Session, system: System, cmd: List[str]) -> DispatchRes
     (callers passing ``dispatch_callable=fake``) bypasses this
     function entirely, so existing dispatch tests that record raw
     planned argv remain accurate.
+
+    A caller that set :func:`transport_control.controlled` gets a bounded wait.
+    The connection is opened first, so a host that cannot be reached is known
+    not to have been sent anything, then the caller's last check runs, and only
+    then is the command written. Giving up on it returns ``timeout``: the host
+    may still be running it.
     """
     from .broker_client import BrokerClient
     from .dispatch_sudo import (
@@ -249,10 +267,21 @@ def default_dispatch(db: Session, system: System, cmd: List[str]) -> DispatchRes
             stderr=exc.operator_message(),
             effective_argv=None,
         )
+    control = transport_control.current()
 
     async def _run() -> DispatchResult:
         broker_client = BrokerClient()
         ssh_service = SSHService(db)
+
+        def _unsent(error: str, stderr: str, **extra: Any) -> DispatchResult:
+            return DispatchResult(
+                exit_code=-1,
+                error=error,
+                stderr=stderr,
+                effective_argv=list(effective_argv),
+                **extra,
+            )
+
         try:
             try:
                 transport = await get_transport(
@@ -270,15 +299,61 @@ def default_dispatch(db: Session, system: System, cmd: List[str]) -> DispatchRes
                     stderr=str(exc),
                     effective_argv=list(effective_argv),
                 )
+            if control is not None:
+                if control.on_transport is not None:
+                    control.on_transport(transport.name)
+                if transport.name == "ssh":
+                    try:
+                        await asyncio.to_thread(ssh_service.get_connection, system.id)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        return _unsent(
+                            ERROR_CODE_TRANSPORT_UNAVAILABLE, type(exc).__name__
+                        )
+                if control.before_send is not None:
+                    refusal = control.before_send()
+                    if refusal is not None:
+                        return _unsent(
+                            ERROR_CODE_SEND_REFUSED,
+                            "the command was not sent",
+                            send_refusal=refusal,
+                        )
             try:
-                result = await transport.run_command(effective_argv, stdin=sudo_stdin)
-            except TransportError as exc:
+                if control is None:
+                    result = await transport.run_command(
+                        effective_argv, stdin=sudo_stdin
+                    )
+                else:
+                    result = await asyncio.wait_for(
+                        transport.run_command(
+                            effective_argv,
+                            stdin=sudo_stdin,
+                            timeout_seconds=control.seconds,
+                        ),
+                        control.seconds,
+                    )
+            except asyncio.TimeoutError:
+                # Closing the connection releases the thread still reading it.
+                ssh_service.close_all_connections()
+                return DispatchResult(
+                    exit_code=-1,
+                    error=ERROR_CODE_TIMEOUT,
+                    stderr="no result within the time limit",
+                    transport_name=transport.name,
+                    effective_argv=list(effective_argv),
+                    unconfirmed=True,
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                # A bounded caller must learn that the command may have reached
+                # the host, whatever broke while its result was awaited.
+                if control is None and not isinstance(exc, TransportError):
+                    raise
                 return DispatchResult(
                     exit_code=-1,
                     error=ERROR_CODE_TRANSPORT_ERROR,
-                    stderr=str(exc),
+                    stderr=str(exc) if control is None else type(exc).__name__,
                     transport_name=transport.name,
                     effective_argv=list(effective_argv),
+                    unconfirmed=control is not None,
                 )
             return DispatchResult(
                 exit_code=int(result.exit_code),
@@ -623,27 +698,40 @@ def _emit_unrecorded_wave_completions(
                 )
                 .all()
             }
+            from . import direct_update_service
+
+            # A completed wave's reboots are scheduled at once, so a staged
+            # rollout can finish them before its next wave is released.
             wave_reboot_rows = patch_reboot_service.reconcile_wave_reboots(
-                db, execution.id, wave_index
+                db,
+                execution.id,
+                wave_index,
+                promote=True,
+                actor={
+                    "actor_user_id": actor_user_id,
+                    "actor_username": actor_username,
+                    "actor_ip": actor_ip,
+                },
             )
-            # Emit queued / skipped audits for any newly-created
-            # reboot rows from this wave. ``scheduled`` rows aren't
-            # produced here — promotion happens later in
-            # ``auto_reconcile_on_terminal``.
+            # A direct update records this audit with the rows themselves.
+            direct = direct_update_service.is_direct_execution(db, execution)
             for row in wave_reboot_rows:
                 if row.id in existing_reboot_ids:
                     continue
-                if row.state == patch_reboot_service.REBOOT_STATE_PENDING:
-                    patch_reboot_service._emit_reboot_audit(
-                        action=patch_reboot_service.AUDIT_REBOOT_QUEUED,
-                        row=row,
-                        actor_user_id=actor_user_id,
-                        actor_username=actor_username,
-                        actor_ip=actor_ip,
-                    )
+                actions: List[str] = []
+                if row.state in (
+                    patch_reboot_service.REBOOT_STATE_PENDING,
+                    patch_reboot_service.REBOOT_STATE_SCHEDULED,
+                ):
+                    actions.append(patch_reboot_service.AUDIT_REBOOT_QUEUED)
+                    if row.state == patch_reboot_service.REBOOT_STATE_SCHEDULED:
+                        actions.append(patch_reboot_service.AUDIT_REBOOT_SCHEDULED)
+                    direct_update_service.notify_queued_reboot(db, execution, row)
                 elif row.state == patch_reboot_service.REBOOT_STATE_SKIPPED:
+                    actions.append(patch_reboot_service.AUDIT_REBOOT_SKIPPED)
+                for action in [] if direct else actions:
                     patch_reboot_service._emit_reboot_audit(
-                        action=patch_reboot_service.AUDIT_REBOOT_SKIPPED,
+                        action=action,
                         row=row,
                         actor_user_id=actor_user_id,
                         actor_username=actor_username,
@@ -1017,13 +1105,23 @@ def _record_per_package_outcomes(
     after the bundle command returns. ``outcome`` applies to every
     package in this slice (per-package output parsing is deferred)."""
     for sp in selected_packages:
+        requested = sp.available_version_snapshot
+        before = (
+            preflight_versions.get(sp.package_name) or sp.installed_version_snapshot
+        )
+        if (sp.details or {}).get("scope_kind") == "direct_update":
+            build = direct_update_builds.of_row(sp)[0]
+            requested = build["target_version"]
+            before = build["installed_version"]
+            if ":" in requested:
+                # Stated, so an earlier epoch is never read as the same revision.
+                before = direct_update_builds.explicit(before, build["rpm"])
         db.add(
             PatchUpdateExecutionHostPackage(
                 execution_host_id=execution_host.id,
                 package_name=sp.package_name,
-                requested_version_snapshot=sp.available_version_snapshot,
-                installed_version_before=preflight_versions.get(sp.package_name)
-                or sp.installed_version_snapshot,
+                requested_version_snapshot=requested,
+                installed_version_before=before,
                 installed_version_after=None,
                 package_manager_family_snapshot=package_family,
                 outcome=outcome,
@@ -1113,7 +1211,7 @@ def _revalidate_candidates(
     *,
     system: System,
     selected_packages: List[PatchUpdatePlanSelectedPackage],
-    dispatch_callable: DispatchCallable,
+    dispatch_callable: Optional[DispatchCallable],
     actor: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[int, List[Tuple[str, str]]]]:
     """Check the selected candidates again immediately before dispatch.
@@ -1140,14 +1238,32 @@ def _revalidate_candidates(
     * ``ordinary`` rows are untouched unless a trusted repository or mapping
       names the package now, in which case the strict check applies against what
       was approved.
+
+    Without a ``dispatch_callable`` the host is not asked anything and no specs
+    are built: only what stored state decides is checked again, for use after
+    the host has already been probed. That form covers direct update and
+    repository rows.
     """
     failures: List[Dict[str, Any]] = []
     specs: Dict[int, List[Tuple[str, str]]] = {}
     entries = None
+    # Readings shared by the direct update rows of this one check.
+    direct_readings: Dict[str, Any] = {}
     for sp in selected_packages:
         version = sp.available_version_snapshot
         path = _policy_path(db, sp)
         identity_specs: List[Tuple[str, str]] = []
+        if (sp.details or {}).get("scope_kind") == "direct_update":
+            from . import direct_update_service
+
+            stale = direct_update_service.revalidate_row(
+                db, system, sp, (actor or {}).get("user_id"), direct_readings
+            )
+            if stale:
+                failures.append(
+                    {"package": sp.package_name, "version": version, "blockers": stale}
+                )
+                continue
         if (sp.details or {}).get("scope_kind") == "remediation":
             # A CVE remediation row is installed only while current evidence
             # still shows the approved candidate meets each fixed version.
@@ -1238,7 +1354,7 @@ def _revalidate_candidates(
                 snapshot=snapshot,
             )
             found = list(verdict["blockers"])
-            if not found:
+            if not found and dispatch_callable is not None:
                 if entries is None:
                     entries = list_origin_trusts(db)
                 if candidates.has_host_check(snapshot):
@@ -1470,11 +1586,174 @@ OUTCOME_DEFERRED = "deferred"
 # The execution was paused, cancelled or finished by another session after the
 # caller last looked: nothing was claimed and nothing is sent.
 OUTCOME_NOT_RUNNING = "not_running"
+# The command was handed to the host and its result is not known.
+OUTCOME_UNCONFIRMED = "unconfirmed"
 PAUSE_REASON_AT_CAPACITY = "max_parallel_reached"
 PAUSE_REASON_RECHECK_FAILED = "recheck_failed"
+PAUSE_REASON_HOST_BUSY = "host_busy"
 DEFERRED_PAUSE_REASONS = frozenset(
     {PAUSE_REASON_AT_CAPACITY, PAUSE_REASON_RECHECK_FAILED}
 )
+
+
+def _last_check(
+    db: Session,
+    *,
+    execution_id: int,
+    system: System,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    actor: Dict[str, Any],
+    clock: Callable[[], datetime],
+) -> Tuple[Optional[Dict[str, Any]], Callable[[], Optional[Dict[str, Any]]]]:
+    """Why a claimed direct update host must not be sent its command, or
+    ``None``, with a final window judgement for the caller to make once it has
+    committed. Runs after the host has been probed, with the execution locked,
+    so a pause, cancel, closed window or changed governance that arrived while
+    the host was being read is honored. Stored state is checked first and the
+    window last, so time spent checking cannot carry a command past it."""
+    from . import direct_update_service
+
+    execution = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+
+    def nothing() -> Optional[Dict[str, Any]]:
+        return None
+
+    if execution.state != EXECUTION_STATE_RUNNING:
+        stop = {"outcome": OUTCOME_NOT_RUNNING, "execution_state": execution.state}
+        return stop, nothing
+    failures, _specs = _revalidate_candidates(
+        db,
+        system=system,
+        selected_packages=selected_packages,
+        dispatch_callable=None,
+        actor=actor,
+    )
+    if failures:
+        return {"outcome": "failed", "failures": failures}, nothing
+    deferral = direct_update_service.dispatch_deferral(
+        db, execution, selected_packages, now=clock()
+    )
+    if deferral is not None:
+        return {"outcome": OUTCOME_DEFERRED, "reason": deferral["code"]}, nothing
+    gate = direct_update_service.command_window_gate(db, execution, selected_packages)
+
+    def at_send() -> Optional[Dict[str, Any]]:
+        closed = gate(clock())
+        if closed is None:
+            return None
+        return {"outcome": OUTCOME_DEFERRED, "reason": closed["code"]}
+
+    return None, at_send
+
+
+def release_unsent_host(
+    db: Session,
+    execution: PatchUpdateExecution,
+    execution_host: PatchUpdateExecutionHost,
+) -> None:
+    """Give up the claim on a host that was sent nothing, and commit. It waits
+    for a later batch, or ends with a canceled run."""
+    from . import direct_update_service
+
+    execution = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution.id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    direct_update_service.discard_history(db, execution_host.mutation_intent)
+    execution_host.mutation_intent = null()
+    if execution.state == EXECUTION_STATE_CANCELED:
+        execution_host.state = EXECUTION_HOST_STATE_CANCELED
+        execution_host.completed_at = datetime.utcnow()
+    else:
+        execution_host.state = EXECUTION_HOST_STATE_PENDING
+        execution_host.started_at = None
+    db.commit()
+
+
+def _fail_unqualified_host(
+    db: Session,
+    *,
+    execution: PatchUpdateExecution,
+    execution_host: PatchUpdateExecutionHost,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    package_family: str,
+    failures: List[Dict[str, Any]],
+    direct: bool,
+    actor_user_id: int,
+    actor_username: Optional[str],
+    actor_ip: Optional[str],
+) -> Dict[str, Any]:
+    """Fail a claimed host whose selected candidates no longer qualify."""
+    from . import direct_update_service
+
+    execution_host.state = EXECUTION_HOST_STATE_FAILED
+    execution_host.completed_at = datetime.utcnow()
+    execution_host.error_details = {
+        "code": ERROR_CODE_CANDIDATE_REVALIDATION,
+        "message": "a selected candidate no longer qualifies; nothing was installed",
+        "failures": failures,
+    }
+    _record_per_package_outcomes(
+        db,
+        execution_host=execution_host,
+        selected_packages=selected_packages,
+        package_family=package_family,
+        outcome=PACKAGE_OUTCOME_FAILED,
+        error_code=ERROR_CODE_CANDIDATE_REVALIDATION,
+        preflight_versions=_preflight_versions_for_host(
+            db, execution_host.plan_host_id
+        ),
+    )
+    db.flush()
+    _emit_host_audit(
+        action=AUDIT_EXECUTION_HOST_FAILED,
+        execution=execution,
+        execution_host=execution_host,
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        actor_ip=actor_ip,
+        extra={
+            "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
+            "failures": failures,
+        },
+    )
+    if direct:
+        direct_update_service.refuse_host(
+            db, execution, execution_host, selected_packages, failures
+        )
+    return {
+        "execution_host_id": execution_host.id,
+        "system_id": execution_host.system_id_snapshot,
+        "outcome": "failed",
+        "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
+    }
+
+
+def _stop_unsent_host(db: Session, stop: Dict[str, Any], **host: Any) -> Dict[str, Any]:
+    """End a claimed host's turn after its last check refused the command."""
+    execution_host = host["execution_host"]
+    if "failures" in stop:
+        from . import direct_update_service
+
+        direct_update_service.discard_history(db, execution_host.mutation_intent)
+        execution_host.mutation_intent = null()
+        return _fail_unqualified_host(db, failures=stop["failures"], **host)
+    summary = {
+        "execution_host_id": execution_host.id,
+        "system_id": execution_host.system_id_snapshot,
+        **stop,
+    }
+    release_unsent_host(db, host["execution"], execution_host)
+    return summary
 
 
 def _process_host(
@@ -1514,6 +1793,11 @@ def _process_host(
     # transaction begins, so that giving this host up (a rollback that drops its
     # uncommitted claim) can never take another host's result with it.
     db.commit()
+    # A direct update's limit spans every plan of its request, so it is judged
+    # under the request's own lock, taken before the execution's.
+    from . import direct_update_service
+
+    operation_full = direct_update_service.capacity_hold(db, execution)
     locked = (
         db.query(PatchUpdateExecution)
         .filter(PatchUpdateExecution.id == execution.id)
@@ -1556,6 +1840,7 @@ def _process_host(
     )
     if (
         locked is None
+        or operation_full is not None
         or running_here >= locked.max_parallel_per_wave
         or running_earlier > 0
     ):
@@ -1597,6 +1882,26 @@ def _process_host(
 
     selected_packages = _selected_packages_for_host(db, plan_host_id)
     package_family = _resolve_package_family(db, plan_host_id)
+
+    # A direct update host outside its maintenance window gives up the claim and
+    # stays pending, whoever asked for the batch.
+    deferral = direct_update_service.dispatch_deferral(
+        db, execution, selected_packages, now=(clock or datetime.utcnow)()
+    )
+    if deferral is not None:
+        host_id = execution_host.id
+        system_snapshot = execution_host.system_id_snapshot
+        db.rollback()
+        return {
+            "execution_host_id": host_id,
+            "system_id": system_snapshot,
+            "outcome": OUTCOME_DEFERRED,
+            "reason": deferral["code"],
+        }
+    direct = any(
+        (sp.details or {}).get("scope_kind") == "direct_update"
+        for sp in selected_packages
+    )
 
     # Audit the host start BEFORE the dispatch call so the audit row is
     # in place even if the transport call hangs and we abort.
@@ -1720,49 +2025,31 @@ def _process_host(
             "error_code": ERROR_CODE_TRANSPORT_UNAVAILABLE,
         }
 
-    failures, verified_specs = _revalidate_candidates(
-        db,
-        system=system,
-        selected_packages=selected_packages,
-        dispatch_callable=dispatch_callable,
-        actor={"user_id": actor_user_id, "username": actor_username, "ip": actor_ip},
-    )
-    if failures:
-        execution_host.state = EXECUTION_HOST_STATE_FAILED
-        execution_host.completed_at = datetime.utcnow()
-        execution_host.error_details = {
-            "code": ERROR_CODE_CANDIDATE_REVALIDATION,
-            "message": "a selected candidate no longer qualifies; nothing was installed",
-            "failures": failures,
-        }
-        _record_per_package_outcomes(
+    actor = {"user_id": actor_user_id, "username": actor_username, "ip": actor_ip}
+    host_args = {
+        "execution": execution,
+        "execution_host": execution_host,
+        "selected_packages": selected_packages,
+        "package_family": package_family,
+        "direct": direct,
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+    }
+    with (
+        transport_control.controlled(transport_control.PROBE_SECONDS)
+        if direct
+        else contextlib.nullcontext()
+    ):
+        failures, verified_specs = _revalidate_candidates(
             db,
-            execution_host=execution_host,
+            system=system,
             selected_packages=selected_packages,
-            package_family=package_family,
-            outcome=PACKAGE_OUTCOME_FAILED,
-            error_code=ERROR_CODE_CANDIDATE_REVALIDATION,
-            preflight_versions=_preflight_versions_for_host(db, plan_host_id),
+            dispatch_callable=dispatch_callable,
+            actor=actor,
         )
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_FAILED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={
-                "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
-                "failures": failures,
-            },
-        )
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": "failed",
-            "error_code": ERROR_CODE_CANDIDATE_REVALIDATION,
-        }
+    if failures:
+        return _fail_unqualified_host(db, failures=failures, **host_args)
 
     remediation_rows = [
         sp
@@ -1805,38 +2092,139 @@ def _process_host(
 
     package_specs: List[Tuple[str, Optional[str]]] = []
     for sp in selected_packages:
-        package_specs.extend(
-            verified_specs.get(
-                sp.id, [(sp.package_name, sp.available_version_snapshot)]
+        default = [(sp.package_name, sp.available_version_snapshot)]
+        if direct:
+            default = direct_update_builds.install_specs(
+                db, system.id, sp, package_family
             )
-        )
+        package_specs.extend(verified_specs.get(sp.id, default))
     cmd = build_command_for_family(package_family, package_specs)
+
+    versions_before = None
+    send_check = functools.partial(
+        _last_check,
+        db,
+        execution_id=execution.id,
+        system=system,
+        selected_packages=selected_packages,
+        actor=actor,
+        clock=clock or datetime.utcnow,
+    )
+    if direct:
+        # The claim is made durable before the host is read. A crash from here
+        # to the intent below leaves a running host with nothing recorded as
+        # sent, which reconciliation gives back.
+        db.commit()
+        versions_before = direct_update_service.observe(db, system)
+        # Everything that has to be read from the host has been. The window,
+        # the run and the governance are judged once more, and stay held until
+        # the intent is committed.
+        stop, at_send = send_check()
+        if stop is not None:
+            return _stop_unsent_host(db, stop, **host_args)
 
     # Record what is about to be submitted, and commit it with the claim, before
     # the remote call. A crash after the host accepted the command then leaves a
     # running host with an intent instead of a rolled-back claim that would be
     # dispatched a second time.
-    execution_host.mutation_intent = _mutation_intent(
-        db, system.id, cmd, package_specs, selected_packages
-    )
+    intent = _mutation_intent(db, system.id, cmd, package_specs, selected_packages)
+    if direct:
+        intent["history_ids"] = direct_update_service.prepare_history(
+            db, execution, system, selected_packages
+        )
+        intent["versions_before"] = versions_before
+    execution_host.mutation_intent = intent
     db.commit()
+    if direct:
+        stop = at_send()
+        if stop is not None:
+            return _stop_unsent_host(db, stop, **host_args)
+
+    def before_send() -> Optional[Dict[str, Any]]:
+        # Opening the connection takes time too, so the default transport asks
+        # once more with nothing left but the command. The window is judged
+        # after that check has been committed.
+        refusal, final = send_check()
+        db.commit()
+        return refusal or final()
+
+    chosen: List[str] = []
+    claimed_id = execution_host.id
+
+    def on_transport(name: str) -> None:
+        direct_update_service.record_delivery(db, claimed_id, name)
+        chosen.append(name)
 
     # Hand off to the adapter. Catch broad exceptions defensively so
     # one host's transport blowup cannot crash the rest of the batch.
     try:
-        result = dispatch_callable(system, cmd)
+        with (
+            transport_control.controlled(
+                transport_control.COMMAND_SECONDS, before_send, on_transport
+            )
+            if direct
+            else contextlib.nullcontext()
+        ):
+            result = dispatch_callable(system, cmd)
     except Exception as exc:  # pragma: no cover - defensive
+        # A direct update answers its caller with this text, so it names the
+        # exception class only: the message can carry host or credential detail.
+        if direct:
+            db.rollback()
         result = DispatchResult(
             exit_code=-1,
             error=ERROR_CODE_TRANSPORT_ERROR,
-            stderr=f"adapter raised: {exc}",
+            stderr=type(exc).__name__ if direct else f"adapter raised: {exc}",
+            transport_name=chosen[-1] if chosen else None,
+            # Whatever broke, a transport that can still deliver a command may
+            # have taken this one.
+            unconfirmed=bool(chosen)
+            and not direct_update_service.host_evidence_settles(chosen[-1]),
         )
 
-    preflight_versions = _preflight_versions_for_host(db, plan_host_id)
+    if direct and result.send_refusal is not None:
+        return _stop_unsent_host(db, result.send_refusal, **host_args)
+    if direct and direct_update_service.send_is_unconfirmed(result):
+        # The host may have the command and may still be running it. It stays
+        # claimed by this run, is never sent again, and is settled from what the
+        # host reports later.
+        direct_update_service.hold_unconfirmed(db, execution_host, result)
+        return {
+            "execution_host_id": execution_host.id,
+            "system_id": execution_host.system_id_snapshot,
+            "outcome": OUTCOME_UNCONFIRMED,
+            "transport": result.transport_name,
+        }
 
-    if result.error or result.exit_code != 0:
+    verification = (
+        direct_update_service.verify_host(
+            db,
+            execution,
+            system,
+            selected_packages,
+            intent["history_ids"],
+            versions_before,
+            result,
+        )
+        if direct
+        else None
+    )
+    preflight_versions = _preflight_versions_for_host(db, plan_host_id)
+    # A direct update's host fails on what verification found, before the
+    # thresholds, the audit, the reboot queue or a later wave read its result.
+    unconfirmed = (
+        direct_update_service.verification_failure(verification)
+        if verification is not None
+        else None
+    )
+
+    if result.error or result.exit_code != 0 or unconfirmed is not None:
         host_outcome = "failed"
-        error_code = result.error or ERROR_CODE_PACKAGE_MANAGER_FAILED
+        error_code = (
+            unconfirmed[0]
+            if unconfirmed is not None
+            else result.error or ERROR_CODE_PACKAGE_MANAGER_FAILED
+        )
         execution_host.state = EXECUTION_HOST_STATE_FAILED
         execution_host.completed_at = datetime.utcnow()
         # PRA-175 Slice 2: ``command`` is the planned/raw argv (the
@@ -1850,6 +2238,7 @@ def _process_host(
         # never persisted.
         execution_host.error_details = {
             "code": error_code,
+            **({"message": unconfirmed[1]} if unconfirmed is not None else {}),
             "exit_code": result.exit_code,
             "stdout": _truncate(result.stdout),
             "stderr": _truncate(result.stderr),
@@ -1867,8 +2256,14 @@ def _process_host(
             execution_host=execution_host,
             selected_packages=selected_packages,
             package_family=package_family,
-            outcome=PACKAGE_OUTCOME_FAILED,
-            error_code=error_code,
+            # After a clean exit, verification below marks exactly the packages
+            # it could not confirm.
+            outcome=(
+                PACKAGE_OUTCOME_SUCCEEDED
+                if unconfirmed is not None
+                else PACKAGE_OUTCOME_FAILED
+            ),
+            error_code=None if unconfirmed is not None else error_code,
             preflight_versions=preflight_versions,
         )
         db.flush()
@@ -1924,6 +2319,11 @@ def _process_host(
                 "transport": result.transport_name,
                 "duration_ms": result.duration_ms,
             },
+        )
+
+    if verification is not None:
+        direct_update_service.finish_host(
+            db, execution, execution_host, selected_packages, verification
         )
 
     return {
@@ -2084,17 +2484,24 @@ def dispatch_next_batch(
                 f"execution transitioned to {execution.state!r} mid-batch"
             )
             break
-        host_summary = _process_host(
-            db,
-            execution=execution,
-            execution_host=host_row,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            dispatch_callable=dispatch_callable,
-            clock=clock,
-            automatic=automatic,
-        )
+        from . import direct_update_service
+
+        with direct_update_service.host_guard(db, host_row) as free:
+            if not free:
+                summary.dispatched_count -= 1
+                summary.pause_reason = PAUSE_REASON_HOST_BUSY
+                break
+            host_summary = _process_host(
+                db,
+                execution=execution,
+                execution_host=host_row,
+                actor_user_id=actor_user_id,
+                actor_username=actor_username,
+                actor_ip=actor_ip,
+                dispatch_callable=dispatch_callable,
+                clock=clock,
+                automatic=automatic,
+            )
         if host_summary["outcome"] == OUTCOME_NOT_RUNNING:
             summary.dispatched_count -= 1
             summary.pause_reason = (
@@ -2119,6 +2526,9 @@ def dispatch_next_batch(
             summary.dispatched_count -= 1
             continue
         summary.host_outcomes.append(host_summary)
+        if host_summary["outcome"] == OUTCOME_UNCONFIRMED:
+            # Neither succeeded nor failed yet: nothing completes or breaches.
+            continue
         if host_summary["outcome"] == "succeeded":
             summary.succeeded_count += 1
             _record_cve_status_for_host(db, host_row)
@@ -2217,10 +2627,12 @@ def settle_interrupted_host(
     *,
     succeeded: bool,
     now: datetime,
+    commit: bool = True,
 ) -> None:
     """Record the outcome of a host whose dispatch was interrupted, from package
     evidence collected afterwards. The caller decides ``succeeded``; nothing is
-    dispatched again."""
+    dispatched again. With ``commit`` False the caller commits it with the rest
+    of what it records, and then records the CVE status."""
     package_family = _resolve_package_family(db, execution_host.plan_host_id)
     execution_host.completed_at = now
     if succeeded:
@@ -2245,5 +2657,6 @@ def settle_interrupted_host(
             db, execution_host.plan_host_id
         ),
     )
-    db.commit()
-    _record_cve_status_for_host(db, execution_host)
+    if commit:
+        db.commit()
+        _record_cve_status_for_host(db, execution_host)
