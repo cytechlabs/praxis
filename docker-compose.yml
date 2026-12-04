@@ -98,6 +98,10 @@ services:
       # dispatch. Reached via the docker network only —
       # the broker doesn't publish 8444 to the host.
       - PRAXIS_BROKER_INTERNAL_URL=${PRAXIS_BROKER_INTERNAL_URL:-http://agent-broker:8444}
+      # Timing of the background reboot worker. Empty uses the built-in
+      # defaults; see .env.example.
+      - PRAXIS_REBOOT_VERIFY_GRACE_SECONDS=${PRAXIS_REBOOT_VERIFY_GRACE_SECONDS:-}
+      - PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS=${PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS:-}
     depends_on:
       db:
         condition: service_healthy

@@ -185,6 +185,14 @@ const HostRecord: React.FC<HostRecordProps> = ({
                     An administrator can resolve it after checking the host.
                   </p>
                 ))}
+              {host.reboot && host.plan_id && (
+                <Link
+                  href={`/patch-update-plans/${host.plan_id}`}
+                  className="mt-2 block text-link hover:text-link-hover"
+                >
+                  Open reboot controls
+                </Link>
+              )}
               {action.code === 'verify_reboot' && host.execution_id && (
                 <Button
                   className="mt-2"
@@ -345,11 +353,16 @@ const UpdateOperationRecord: React.FC<UpdateOperationRecordProps> = ({
     });
 
   const verifyReboots = (host: UpdateOperationHost) =>
-    perform(async () => {
-      const result = await runDueReboots(host.execution_id as number, 'verify-due');
-      if (result.no_due) toast.info('No reboot is ready to verify yet');
-      else if (result.failed_count > 0) toast.error(`${result.failed_count} host(s) failed verification`);
-      else toast.success(`Verified ${result.succeeded_count} host(s)`);
+    setConfirm({
+      title: 'Verify reboots',
+      message: `Check the sent reboots of execution ${host.execution_id} once, now. A host that has not come back yet is recorded as failed. Praxis otherwise keeps checking on its own until each verification deadline.`,
+      confirmLabel: 'Verify now',
+      run: async () => {
+        const result = await runDueReboots(host.execution_id as number, 'verify-due');
+        if (result.no_due) toast.info('No reboot is ready to verify yet');
+        else if (result.failed_count > 0) toast.error(`${result.failed_count} host(s) failed verification`);
+        else toast.success(`Verified ${result.succeeded_count} host(s)`);
+      },
     });
 
   const reconcile = (host: UpdateOperationHost) =>

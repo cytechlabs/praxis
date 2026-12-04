@@ -141,18 +141,19 @@ The policy's failure behavior applies. A host fails when its command fails, and 
 | Maintenance window closed, changed, disabled, missing or unusable | A closed window needs no action. Fix a disabled, missing or unusable window. After a changed window, cancel and submit again. |
 | Requester lost access | Restore the requester's access, or cancel and have someone with access submit again. |
 | Execution paused | Resume or cancel it on the plan page. |
-| Waiting for capacity | Another host of the operation is being updated or rebooted. Verify sent reboots to free their place. |
+| Waiting for capacity | Another host of the operation is being updated or rebooted. A sent reboot frees its place once verified. |
 | Waiting for an earlier rollout ring | See the earlier host in the same record. |
 | Command sent, result not received | Nothing to resend. Praxis keeps checking the host; let running package work finish, or restore connectivity. An administrator can [resolve it](#a-command-with-no-result). |
 | Closed by an administrator | What is installed is unknown. Check the host, scan it, check whether it needs a reboot, and submit a new update. |
-| Reboot evidence unknown | Nothing is scheduled. See [unknown reboot evidence](troubleshooting.md#a-direct-update-is-waiting-or-did-not-verify), then use **Reconcile reboot queue**. |
-| Reboot scheduled | Use **Send due reboots** once the scheduled time arrives, while the window is open. |
+| Reboot evidence unknown | Nothing is scheduled. See [unknown reboot evidence](troubleshooting.md#a-direct-update-is-waiting-or-did-not-verify), then use **Reconcile reboot queue** or **Re-check evidence**. |
+| Reboot scheduled | Nothing. Praxis sends it once the scheduled time arrives, while the window is open. |
 | Reboot not sent: window or policy | The confirmed window is closed, disabled or changed, or the policy changed. A closed window opens again; otherwise handle the reboot through your change process. |
-| Reboot not sent: package command unresolved | A package command sent to the host has no result yet. Settle or resolve that command first, then send due reboots again. |
-| Reboot not sent: no baseline | The host's facts could not be collected before the reboot. Restore connectivity, then send due reboots again. |
-| Reboot refused before sending | Set a valid sudo method on the credential, then use **Reconcile reboot queue**. |
-| Reboot sent | After the host returns, use **Verify reboots**. |
-| Reboot failed | It is not sent again. Check the host, then cancel the operation if later hosts are still waiting on it. |
+| Reboot not sent: package command unresolved | A package command sent to the host has no result yet. Settle or resolve that command first. |
+| Reboot not sent: no baseline | The host's facts could not be collected before the reboot. Restore connectivity; it is tried again. |
+| Reboots paused or canceled | Resume the reboots on the plan page, or, after a cancellation, cancel the operation if later hosts are waiting. |
+| Reboot refused before sending | Set a valid sudo method on the credential, then **Reset** the reboot or reconcile the queue. |
+| Reboot sent | Nothing. Praxis verifies it after the grace period and keeps checking until its deadline. |
+| Reboot failed | It is not sent again on its own. Check the host, then use **Retry verification** or **Reset** on the plan page, or cancel the operation if later hosts are still waiting on it. |
 | Reboot needed, no reboot window | Reboot the host through your own change process. Praxis does not schedule it. |
 | Update not confirmed | The host is not at every confirmed revision, or could not be read. Scan it, check whether it needs a reboot, and submit a new update. |
 | Update failed | Fix the cause, scan the host, and submit a new update. |
@@ -175,7 +176,7 @@ Whether a reboot follows depends on the policy:
 
 A queued reboot is scheduled for the next opening of the policy's reboot window after the decision, even if that window is open at the time; without a window it stays pending. An unknown row stays pending until a reconcile of the reboot queue gets an answer from the host. In a staged rollout, the reboots of a completed wave can be sent and verified while the execution is running, and the next wave starts once they are healthy.
 
-Sending and verifying reboots are operator actions, as for any patch plan. A reboot of a direct update is sent only while the confirmed reboot window is enabled, open and unchanged, and the confirmed policy still applies. Praxis collects the host's facts just before sending and again when you verify, and compares the two; a host whose facts cannot be collected before the reboot is not rebooted. The reboot window is judged against the clock once more immediately before the reboot command is sent, and a host with a package command that has no result yet is not rebooted. A reboot that was sent is never sent again, whatever its verification shows. See [reboot scheduling](patch-workflows.md#reboot-scheduling).
+Praxis sends and verifies these reboots on its own, as for any patch plan. A reboot of a direct update is sent only while the confirmed reboot window is enabled, open and unchanged, and the confirmed policy still applies. Praxis collects the host's facts just before sending and again when it verifies, and compares the two; a host whose facts cannot be collected before the reboot is not rebooted. The reboot window is judged against the clock once more immediately before the reboot command is sent, and a host with a package command that has no result yet is not rebooted. A sent reboot is queued again only by an operator, after the host shows that it never restarted. See [reboot scheduling](patch-workflows.md#reboot-scheduling) and its [controls](patch-workflows.md#reboot-controls).
 
 An API result carries `reboot_required` and a structured `reboot_evidence` block when at least one installed version moved, or when that could not be verified. Their absence means no observation applies, not that no reboot is needed. The outcome `not_collected` means the host was not asked.
 
@@ -187,7 +188,7 @@ An API result carries `reboot_required` and a structured `reboot_evidence` block
 - A generated plan runs once.
 - Every caller whose submission was accepted can find the operation by their own `request_key`, including one whose request matched work another submission had already opened.
 - A restart before the command was recorded as sent returns the host to waiting.
-- A command is never sent a second time, and a reboot that has been sent is never queued again.
+- A command is never sent a second time. A reboot that has been sent is never sent again on its own.
 
 ### A command with no result
 
@@ -207,7 +208,7 @@ The record shows the transport and the last check:
 | `versions_unreadable` | No package process was seen, but the installed versions could not be read. |
 | `delivery_unconfirmed` | No package process was seen, but the command may still be queued for delivery. |
 
-Once an SSH host is idle and readable, it succeeds if every approved architecture is at its confirmed revision and fails otherwise. A late result is handled like any other: update history, audit, rescan, failure behavior and the reboot decision, including for an execution that was canceled or has already ended. Sending that reboot is still an operator action.
+Once an SSH host is idle and readable, it succeeds if every approved architecture is at its confirmed revision and fails otherwise. A late result is handled like any other: update history, audit, rescan, failure behavior and the reboot decision, including for an execution that was canceled or has already ended. The reboot of a canceled execution is not sent automatically; an operator can send it.
 
 While it is unresolved, the host keeps its place against the operation's concurrency limit and is not rebooted.
 

@@ -94,11 +94,13 @@ patch policy, with these limits:
 
 - Scheduled jobs, package removal and holds do not create update operations and
   are not placed on the patch reboot queue.
-- Sending and verifying queued reboots are operator actions. Verification is a
-  single attempt: verifying before the host has returned records the reboot as
-  failed, and it is not sent again.
-- In a staged rollout, a failed reboot keeps the later waves waiting until the
-  operation is canceled and the remaining hosts are submitted again.
+- A reboot is sent only inside the reboot window its plan was approved with, and
+  there is no force option or way to approve a changed window for an existing
+  plan. A host outside those bounds is rebooted through your own change
+  process.
+- In a staged rollout, a failed reboot keeps the later waves waiting until it is
+  verified or reset, or the operation is canceled and the remaining hosts are
+  submitted again.
 - A host whose pending updates cannot be traced to a repository, for example one
   using APT `mirror+file:` sources, cannot be updated through Praxis until its
   sources name the repositories directly.

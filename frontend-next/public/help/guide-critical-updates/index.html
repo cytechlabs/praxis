@@ -82,8 +82,9 @@ between. Approvals can require more than one approver.</p>
 earlier ones are healthy.</p>
 <p>For a genuine emergency where waiting for a window is worse than the risk of
 patching now, dispatch without a window binding. Make that an explicit choice
-rather than a policy you forgot to configure, and note that a policy allowing
-automatic reboots without a window can bounce a production host immediately.</p>
+rather than a policy you forgot to configure. Note that Praxis sends a reboot
+only inside a reboot window and has no force option: a policy with no reboot
+window leaves the restart to your own change process.</p>
 <h2 id="6-confirm-the-fix-landed">6. Confirm the fix landed</h2>
 <p>Do not stop at “the job succeeded”.</p>
 <ul>
@@ -91,7 +92,8 @@ automatic reboots without a window can bounce a production host immediately.</p>
 <li>The advisory’s per-host applicability moves to <code>fixed</code> after the next facts
 refresh.</li>
 <li><strong>Update > Update History</strong> records the version transition per host.</li>
-<li>If the update needed a reboot, confirm the host came back and re-check it.</li>
+<li>If the update needed a reboot, check that its row in the plan’s reboot table
+is <code>healthy</code>.</li>
 </ul>
 <h2 id="7-keep-the-evidence">7. Keep the evidence</h2>
 <p>The plan, its approval, the dispatch, and the per-host results are all audited.

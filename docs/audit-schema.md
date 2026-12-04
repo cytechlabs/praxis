@@ -352,6 +352,31 @@ The attempt read envelope additionally exposes `approval_decided_at`, `transport
 
 The readiness gate is re-checked at dispatch time so a stale UI cannot bypass it by replaying a previously-true `ready_for_execution` flag. Lineage drift (mismatched request_id, plan_kind drift, missing package_name, unsafe package_name, missing/unparsable upgrade version target, unknown host package-manager family, source request no longer approved, plan superseded/stale/unacknowledged/non-`planned`) raises **before** any audit row is written and before any host mutation. The dispatch path uses only the governed transport seam (`patch_execution_dispatch_service.default_dispatch`); there is no raw SSH/agent/subprocess/local-fallback path.
 
+### Patch reboot actions
+
+`target.kind` is `patch_update_execution_reboot` and `target.id` is the reboot row id, with the host in `target`, unless noted.
+
+Automatic sends and verifications are recorded with the actor username `reboot-worker` and `trigger` `automatic` in the context. An automatic send also carries `authorized_by`, the id of the operator who started the run.
+
+| Action | When it fires | `context` keys |
+|---|---|---|
+| `patch_update_execution_reboot.queued`, `.scheduled`, `.skipped` | A reconcile queues, schedules or skips a reboot | reboot row fields |
+| `patch_update_execution_reboot.started` / `.dispatch_failed` | A reboot command was sent, or sending it failed | reboot row fields, the send result, `reason` for a send an operator requested |
+| `patch_update_execution_reboot.verification_passed` / `.verification_failed` | A reboot is proven, or fails verification | reboot row fields and the verification reason. When Praxis stopped while sending and no `.started` or `.dispatch_failed` was recorded, also `dispatch_result` (`not_recorded`) and `send`, with the send's `trigger` and its `authorized_by` or `reason` |
+| `patch_update_execution_reboot.send_requested` | An operator used **Send now**, before anything is sent | operator fields |
+| `patch_update_execution_reboot.skipped_by_operator` | **Skip** | operator fields, `decision_before` |
+| `patch_update_execution_reboot.rescheduled` | **Reschedule** | operator fields, `previous_scheduled_for_at` |
+| `patch_update_execution_reboot.verification_requested` | **Verify now**, before the host is asked | operator fields |
+| `patch_update_execution_reboot.verification_retried` | **Retry verification** | operator fields, `previous_reason` |
+| `patch_update_execution_reboot.reset` | **Reset** | operator fields, `previous_attempt` with the earlier send, its result and the facts that proved no restart |
+| `patch_update_execution_reboot.evidence_rechecked` | **Re-check evidence** | operator fields, `evidence_outcome`, `reboot_required`, `decision_code` |
+| `patch_update_execution_reboot.acknowledged` | **Acknowledge** | operator fields |
+| `patch_update_execution_reboot.batch_paused` (`target.kind` `patch_update_execution`) | **Pause reboots**, or the failure threshold, which has no actor | `execution_id`, `plan_id`, `old_state`, `new_state`, `source` (`operator` or `threshold`), `reason`, `changed_at`, `threshold` |
+| `patch_update_execution_reboot.batch_resumed` (`target.kind` `patch_update_execution`) | **Resume reboots** | `old_state`, `new_state`, `reason`, `accepted_reboot_ids`, `changed_at` |
+| `patch_update_execution_reboot.batch_canceled` (`target.kind` `patch_update_execution`) | **Cancel reboots** | `old_state`, `new_state`, `reason`, `changed_at`, `dropped` with each reboot's host and old and new state |
+
+Operator fields are `execution_id`, `execution_host_id`, `plan_id`, `system_id`, `system_hostname`, `reason`, `old_state`, `new_state`, `scheduled_for_at` and `at`. A control that is refused records nothing, except that `send_requested` and `verification_requested` record the request before its outcome.
+
 ### Patch reboot reconciliation
 
 The reboot queue for an execution is rebuilt by a reconcile pass. When that pass raises, the failure is recorded rather than left to a log line, because the queue counts are what an operator reads as "what still has to reboot".
@@ -374,7 +399,7 @@ Event vocabulary (each is also a valid `disabled_types` entry on the `/notificat
 |---|---|---|
 | `patch.executed` | `info` on succeeded, `warning` on canceled, `error` on failed | `patch_execution_dispatch_service._maybe_finalize_execution` when an execution reaches its terminal state |
 | `patch.reboot_required` | `warning` on a queued reboot, `error` on a failed reconcile | `patch_reboot_service.auto_reconcile_on_terminal` when a `queued` reboot row is added for a host that needs a reboot, and `patch_reboot_service.surface_reconciliation_failure` when a reconcile pass raises. A queue that merely reads as incomplete raises no notification |
-| `patch.reboot_completed` | `info` on healthy, `error` on failed | `patch_reboot_verify_service.verify_due_reboots` once per row's terminal verify transition |
+| `patch.reboot_completed` | `info` on healthy, `error` on failed | `patch_reboot_verify_service` once per row's terminal verify transition, automatic or requested |
 | `patch.rollback_started` | `warning` | `patch_rollback_dispatch_service.start_rollback_execution` |
 | `patch.rollback_completed` | `info` on succeeded, `warning` on canceled, `error` on failed | `patch_rollback_dispatch_service._maybe_finalize_run` when the run reaches its terminal state |
 | `compliance.evaluated` | tracks the dominant per-host verdict (`pass` → info, `fail` → warning, `error` → error) | `compliance_evaluation_service.evaluate_policy_for_host` after the evidence rows commit |

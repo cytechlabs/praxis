@@ -2409,6 +2409,7 @@ def refresh_plan(
     db.flush()
 
     plan.state = PLAN_STATE_BLOCKED if plan_block_reasons else PLAN_STATE_DRAFT
+    plan.approval_reboot_window = None
     plan.policy_snapshot = _policy_snapshot(policy)
     plan.ring_sequence_snapshot = _ring_sequence_snapshot(ordered_rings)
     plan.block_reasons = plan_block_reasons
@@ -2860,6 +2861,14 @@ def _latest_approval_for_plan(
     )
 
 
+def _record_reboot_window(db: Session, plan: PatchUpdatePlan) -> None:
+    """Freeze the reboot window, by id and definition, that this approval is
+    asked or given for."""
+    from . import patch_reboot_authority
+
+    plan.approval_reboot_window = patch_reboot_authority.window_to_approve(db, plan)
+
+
 def _remediation_state_guard(
     db: Session, plan: PatchUpdatePlan, actor_user_id: Optional[int]
 ) -> None:
@@ -2930,6 +2939,7 @@ def request_approval(
         )
     )
     plan.state = PLAN_STATE_AWAITING_APPROVAL
+    _record_reboot_window(db, plan)
     db.commit()
     db.refresh(plan)
 
@@ -2985,6 +2995,7 @@ def approve_directly(
     _remediation_state_guard(db, plan, actor_user_id)
 
     plan.state = PLAN_STATE_APPROVED
+    _record_reboot_window(db, plan)
     db.commit()
     db.refresh(plan)
 
@@ -3075,6 +3086,10 @@ def record_approval_vote(
 
     if new_status == patch_approval_service.STATUS_APPROVED:
         plan.state = PLAN_STATE_APPROVED
+        # The votes cover only the reboot window recorded when approval was asked
+        # for. A vote records none: where the request has no record, nothing
+        # shows what the earlier voters saw, and the reboots need a fresh
+        # approval.
         db.commit()
         db.refresh(plan)
         policy_slug = (

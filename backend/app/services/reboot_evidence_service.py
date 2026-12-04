@@ -305,6 +305,38 @@ def is_fresh(
     return (now - collected_at).total_seconds() <= max_age_seconds
 
 
+def is_reusable(
+    evidence: Optional[RebootEvidence],
+    *,
+    family: str,
+    now: datetime,
+    not_before: Optional[datetime] = None,
+) -> bool:
+    """Whether a stored observation may stand in for asking a host of ``family``
+    again: fresh, answered yes or no, and one that family's supported probe
+    produces, down to the exit status that goes with the answer. A record that
+    does not hang together is observed again."""
+    return (
+        is_fresh(evidence, now=now, not_before=not_before)
+        and isinstance(evidence.value, bool)
+        and probe_script_for_family(family) is not None
+        and evidence.family == family
+        and evidence.source == source_for_family(family)
+        and _exit_status_matches(evidence)
+    )
+
+
+def _exit_status_matches(evidence: RebootEvidence) -> bool:
+    """Whether the recorded exit status is one the parser records with this
+    answer. Debian: the probe script ran, status 0, whichever the answer. RPM:
+    the status of ``needs-restarting -r``, which is the answer itself."""
+    if evidence.exit_code is None:
+        return False
+    if evidence.family == FAMILY_DEB:
+        return evidence.exit_code == 0
+    return _NEEDS_RESTARTING_EXIT_MEANING.get(evidence.exit_code) is evidence.value
+
+
 # ---------------------------------------------------------------------------
 # Family resolution
 # ---------------------------------------------------------------------------

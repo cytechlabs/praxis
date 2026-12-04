@@ -66,6 +66,7 @@ from .patch_advisory_feeds import router as patch_advisory_feeds_router
 from .patch_executions import router as patch_executions_router
 from .patch_findings import router as patch_findings_router
 from .patch_policies import router as patch_policies_router
+from .patch_reboot_controls import router as patch_reboot_controls_router
 from .patch_remediation import router as patch_remediation_router
 from .patch_rings import router as patch_rings_router
 from .patch_update_plans import router as patch_update_plans_router
@@ -153,6 +154,7 @@ __all__ = [
     "patch_findings_router",
     "patch_remediation_router",
     "patch_executions_router",
+    "patch_reboot_controls_router",
     "patch_policies_router",
     "patch_rings_router",
     "patch_update_plans_router",

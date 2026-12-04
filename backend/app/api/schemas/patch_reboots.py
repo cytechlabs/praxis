@@ -19,9 +19,10 @@ only.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, validator
 
 
 class PatchUpdateExecutionRebootRowRead(BaseModel):
@@ -78,8 +79,34 @@ class PatchUpdateExecutionRebootRowRead(BaseModel):
     # ``rebooting`` → ``healthy`` / ``failed`` transition runs.
     verified_at: Optional[str] = None
     verification_details: Dict[str, Any] = {}
+    # Reboot commands claimed for sending and verification probes run over the
+    # row's whole life, and when the next automatic verification is due.
+    attempt_count: int = 0
+    verification_attempt_count: int = 0
+    next_verification_at: Optional[str] = None
+    verification_deadline_at: Optional[str] = None
+    # Why the last attempt to send was held, and who has seen a row that needs
+    # attention.
+    hold: Optional[Dict[str, Any]] = None
+    acknowledgement: Optional[Dict[str, Any]] = None
+    # Sends, verifications and operator actions, oldest first.
+    history: List[Dict[str, Any]] = []
+    # The operator controls that fit the row as it is.
+    available_actions: List[str] = []
     created_at: str
     updated_at: str
+
+
+class PatchRebootBatch(BaseModel):
+    """Whether an execution's pending reboots are ``active``, ``paused`` or
+    ``canceled``, and why."""
+
+    state: str
+    source: Optional[str] = None
+    reason: Optional[str] = None
+    actor_username: Optional[str] = None
+    changed_at: Optional[str] = None
+    threshold: Optional[Dict[str, Any]] = None
 
 
 class PatchUpdateExecutionRebootSummary(BaseModel):
@@ -119,6 +146,7 @@ class PatchUpdateExecutionRebootQueue(BaseModel):
     plan_id: int
     summary: PatchUpdateExecutionRebootSummary
     rows: List[PatchUpdateExecutionRebootRowRead] = []
+    batch: Optional[PatchRebootBatch] = None
 
 
 class PatchUpdateExecutionRebootReconcileResponse(BaseModel):
@@ -129,6 +157,7 @@ class PatchUpdateExecutionRebootReconcileResponse(BaseModel):
     plan_id: int
     summary: PatchUpdateExecutionRebootSummary
     rows: List[PatchUpdateExecutionRebootRowRead] = []
+    batch: Optional[PatchRebootBatch] = None
 
 
 class PatchUpdatePlanRebootExecutionRef(BaseModel):
@@ -146,6 +175,7 @@ class PatchUpdatePlanRebootExecutionRef(BaseModel):
     started_at: str
     completed_at: Optional[str] = None
     summary: PatchUpdateExecutionRebootSummary
+    batch: Optional[PatchRebootBatch] = None
 
 
 class PatchUpdatePlanRebootQueue(BaseModel):
@@ -267,3 +297,106 @@ class PatchUpdateExecutionRebootVerifyResult(BaseModel):
     # Full queue post-verify so the UI doesn't need a separate
     # ``GET /reboots`` round-trip.
     queue: PatchUpdateExecutionRebootQueue
+
+
+# ---------------------------------------------------------------------------
+# Operator controls and worker health.
+# ---------------------------------------------------------------------------
+
+REASON_MAX_CHARS = 500
+
+
+def _trimmed(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+class PatchRebootReasonRequest(BaseModel):
+    """A control that overrides the schedule or a verdict records why."""
+
+    reason: str = Field(..., max_length=REASON_MAX_CHARS)
+
+    @validator("reason")
+    def _reason_given(cls, value):  # pylint: disable=no-self-argument
+        value = _trimmed(value)
+        if value is None:
+            raise ValueError("a reason is required")
+        return value
+
+
+class PatchRebootOptionalReasonRequest(BaseModel):
+    """A control that only asks the host again."""
+
+    reason: Optional[str] = Field(None, max_length=REASON_MAX_CHARS)
+
+    @validator("reason")
+    def _blank_is_none(cls, value):  # pylint: disable=no-self-argument
+        return _trimmed(value)
+
+
+class PatchRebootRescheduleRequest(PatchRebootReasonRequest):
+    """A new send time inside the reboot window. Without an offset it is UTC."""
+
+    scheduled_for_at: datetime
+
+
+class PatchRebootActionResult(BaseModel):
+    """What a per-host control did. ``hold`` says why a requested send did not
+    happen."""
+
+    action: str
+    reboot_id: int
+    state: str
+    hold: Optional[Dict[str, Any]] = None
+    queue: PatchUpdateExecutionRebootQueue
+
+
+class PatchRebootBatchResult(BaseModel):
+    """What a batch pause, resume or cancellation left."""
+
+    batch: PatchRebootBatch
+    queue: PatchUpdateExecutionRebootQueue
+
+
+class PatchRebootWorkerStatusView(BaseModel):
+    """The recent history of one part of the reboot worker."""
+
+    last_started_at: Optional[str] = None
+    last_succeeded_at: Optional[str] = None
+    last_failed_at: Optional[str] = None
+    last_error: Optional[str] = None
+    consecutive_failures: int = 0
+    last_report: Dict[str, Any] = {}
+
+
+class PatchRebootBacklog(BaseModel):
+    """Counts of reboot rows, limited to the hosts the caller can see."""
+
+    due: int = 0
+    overdue: int = 0
+    held: int = 0
+    oldest_due_at: Optional[str] = None
+    rebooting: int = 0
+    verification_due: int = 0
+    failed: int = 0
+    awaiting_evidence: int = 0
+    paused_batches: int = 0
+
+
+class PatchRebootWorkerHealth(BaseModel):
+    """Response body for ``GET /patch/update-executions/reboots/automation``.
+
+    ``healthy`` means a sweep succeeded recently. ``sweep`` describes the
+    selection of due work, ``row_failures`` errors while handling single rows.
+    """
+
+    healthy: bool
+    checked_at: str
+    sweep_interval_seconds: int
+    verify_grace_seconds: int
+    verify_timeout_seconds: int
+    sweep: PatchRebootWorkerStatusView
+    row_failures: PatchRebootWorkerStatusView
+    backlog: PatchRebootBacklog

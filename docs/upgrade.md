@@ -76,6 +76,35 @@ events, and widens the update history version columns. Its downgrade discards
 those tables, leaves patch plans and executions in place, and narrows the columns
 again, which the database refuses while a longer version is stored.
 
+### Reboots become automatic
+
+From the release that adds the reboot worker, Praxis sends due reboots and
+verifies sent ones on its own. Before upgrading:
+
+- finish or note the reboots still waiting. Patch plans approved before the
+  upgrade have no record of the reboot window their approval covered, so Praxis
+  sends none of their unsent reboots, automatically or on request: they are held
+  with `reboot_window_unapproved`. Plan and approve the work again, or reboot the
+  host through your own change process and then **Skip** the row. A new plan can
+  only be run for hosts that still have package work to do. Direct updates
+  confirmed before the upgrade keep the window recorded at confirmation, and
+  their reboots become automatic;
+- act on patch plans still waiting for approval votes. They have no record of
+  the reboot window either, and later votes add none, so a final vote would
+  approve the package work and leave its reboots held. Before that vote, reject
+  the approval, refresh the plan and request approval again;
+- review automation that calls the reboot endpoints. **Send due reboots** now
+  also requires the approval to stand and to cover the window, the policy and
+  window to be unchanged and open, and the sender to have scope over the host; it respects the run's
+  parallelism and a paused or canceled reboot batch;
+- if your hosts need more than 15 minutes to restart, set
+  `PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS`.
+
+The database change adds the approved reboot window to patch plans, attempt and
+history columns to the reboot queue, and tables for paused or canceled reboot
+batches and worker status. Its downgrade discards them, including approved
+windows, pauses and cancellations, so stop the backend before downgrading. See [reboot scheduling](patch-workflows.md#reboot-scheduling).
+
 ## Confirm the upgrade
 
 - Every service reports healthy.

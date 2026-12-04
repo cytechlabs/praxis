@@ -52,8 +52,6 @@ from app.api.schemas.patch_reboots import (
     PatchUpdateExecutionRebootDispatchResult,
     PatchUpdateExecutionRebootQueue,
     PatchUpdateExecutionRebootReconcileResponse,
-    PatchUpdateExecutionRebootRowRead,
-    PatchUpdateExecutionRebootSummary,
     PatchUpdateExecutionRebootVerifyHostOutcome,
     PatchUpdateExecutionRebootVerifyResult,
 )
@@ -88,7 +86,6 @@ from app.db.models import (
     PatchUpdateExecution,
     PatchUpdateExecutionHost,
     PatchUpdateExecutionHostPackage,
-    PatchUpdateExecutionReboot,
     PatchUpdateExecutionRollback,
     PatchUpdateExecutionRollbackHost,
     PatchUpdateExecutionRollbackPackage,
@@ -99,6 +96,7 @@ from app.services import (
     patch_execution_dispatch_service,
     patch_execution_service,
     patch_reboot_dispatch_service,
+    patch_reboot_operator_service,
     patch_reboot_service,
     patch_reboot_verify_service,
     patch_reboots_export_service,
@@ -242,38 +240,6 @@ def _reboot_error_to_http(exc: PatchUpdateRebootError) -> HTTPException:
     if "not found" in msg:
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=msg)
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
-
-
-def _reboot_row_to_read(row: PatchUpdateExecutionReboot) -> dict:
-    # PRA-172 review lock #2: timestamp payloads are absolute UTC.
-    # Naive datetimes from the DB are normalized to ``...Z`` so API
-    # consumers cannot mistake them for local time.
-    return {
-        "id": row.id,
-        "execution_id": row.execution_id,
-        "execution_host_id": row.execution_host_id,
-        "plan_id_snapshot": row.plan_id_snapshot,
-        "system_id_snapshot": row.system_id_snapshot,
-        "system_hostname_snapshot": row.system_hostname_snapshot,
-        "wave_index": row.wave_index,
-        "state": row.state,
-        "reboot_policy_snapshot": row.reboot_policy_snapshot,
-        "reboot_window_id_snapshot": row.reboot_window_id_snapshot,
-        "reboot_required_fact": row.reboot_required_fact,
-        "decision_code": row.decision_code,
-        "decision_details": dict(row.decision_details or {}),
-        "scheduled_for_at": utc_iso(row.scheduled_for_at),
-        "started_at": utc_iso(row.started_at),
-        "completed_at": utc_iso(row.completed_at),
-        "transport_kind": row.transport_kind,
-        "command_snapshot": row.command_snapshot,
-        "exit_signal_kind": row.exit_signal_kind,
-        "dispatch_details": dict(row.dispatch_details or {}),
-        "verified_at": utc_iso(row.verified_at),
-        "verification_details": dict(row.verification_details or {}),
-        "created_at": utc_iso(row.created_at),
-        "updated_at": utc_iso(row.updated_at),
-    }
 
 
 def _rollback_error_to_http(exc: PatchUpdateRollbackError) -> HTTPException:
@@ -1014,20 +980,9 @@ def list_patch_update_execution_reboots(
     yet; the operator UI uses this to decide whether to surface the
     "Initialize reboot queue" affordance."""
     try:
-        execution, rows, summary = patch_reboot_service.get_reboot_queue(
-            db, execution_id
-        )
+        return patch_reboot_operator_service.queue_view(db, execution_id)
     except PatchUpdateRebootError as exc:
         raise _reboot_error_to_http(exc) from exc
-    return {
-        "execution_id": execution.id,
-        "execution_state": execution.state,
-        "plan_id": execution.plan_id,
-        "summary": PatchUpdateExecutionRebootSummary(**summary),
-        "rows": [
-            PatchUpdateExecutionRebootRowRead(**_reboot_row_to_read(r)) for r in rows
-        ],
-    }
 
 
 @router.post(
@@ -1042,8 +997,8 @@ def reconcile_patch_update_execution_reboots(
 ) -> Any:
     """Initialize or refresh the reboot queue.
 
-    Slice 1: explicit, idempotent reconcile (no background daemon).
-    A running or paused execution is reconciled for its completed
+    Explicit and idempotent. A queue is also built when an execution
+    reaches its final state. A running or paused execution is reconciled for its completed
     rollout waves. Refuses with 422 when it has none."""
     try:
         patch_reboot_service.reconcile_reboot_queue(
@@ -1055,20 +1010,9 @@ def reconcile_patch_update_execution_reboots(
                 "actor_ip": None,
             },
         )
-        execution, rows, summary = patch_reboot_service.get_reboot_queue(
-            db, execution_id
-        )
+        return patch_reboot_operator_service.queue_view(db, execution_id)
     except PatchUpdateRebootError as exc:
         raise _reboot_error_to_http(exc) from exc
-    return {
-        "execution_id": execution.id,
-        "execution_state": execution.state,
-        "plan_id": execution.plan_id,
-        "summary": PatchUpdateExecutionRebootSummary(**summary),
-        "rows": [
-            PatchUpdateExecutionRebootRowRead(**_reboot_row_to_read(r)) for r in rows
-        ],
-    }
 
 
 @router.post(
@@ -1081,12 +1025,13 @@ def dispatch_due_patch_update_execution_reboots(
     db: Session = Depends(get_db),
     current_user=Depends(require_role("admin", "maintainer")),
 ) -> Any:
-    """Dispatch one bounded batch of due ``scheduled`` reboot rows.
+    """Dispatch one bounded batch of due ``scheduled`` reboot rows now.
 
-    Slice 3: trigger-based, one batch per call. Walks rows whose
+    The background worker sends due rows on its own; this does the same for
+    one batch at once, on the caller's authority. Walks rows whose
     ``scheduled_for_at <= now`` and dispatches the reboot command
     over SSH. Successful rows transition to ``rebooting`` and wait
-    for a future verification slice; failed rows transition to
+    for verification; failed rows transition to
     ``failed`` directly with structured ``dispatch_details``. The
     response carries the per-row outcomes plus the refreshed queue
     so the operator UI can render the new state without a follow-up
@@ -1103,21 +1048,9 @@ def dispatch_due_patch_update_execution_reboots(
             actor_user_id=current_user.id,
             actor_username=getattr(current_user, "username", None),
         )
-        execution, rows, queue_summary = patch_reboot_service.get_reboot_queue(
-            db, execution_id
-        )
+        queue_payload = patch_reboot_operator_service.queue_view(db, execution_id)
     except PatchUpdateRebootError as exc:
         raise _reboot_error_to_http(exc) from exc
-
-    queue_payload = PatchUpdateExecutionRebootQueue(
-        execution_id=execution.id,
-        execution_state=execution.state,
-        plan_id=execution.plan_id,
-        summary=PatchUpdateExecutionRebootSummary(**queue_summary),
-        rows=[
-            PatchUpdateExecutionRebootRowRead(**_reboot_row_to_read(r)) for r in rows
-        ],
-    )
 
     return {
         "execution_id": summary.execution_id,
@@ -1155,9 +1088,11 @@ def verify_due_patch_update_execution_reboots(
     db: Session = Depends(get_db),
     current_user=Depends(require_role("admin", "maintainer")),
 ) -> Any:
-    """Verify one bounded batch of due ``rebooting`` reboot rows.
+    """Verify one bounded batch of due ``rebooting`` reboot rows now, judging
+    each once.
 
-    Slice 4: trigger-based, one batch per call. Walks rows whose
+    The background worker verifies on its own and retries until a row's
+    deadline; this ends each row it takes up. Walks rows whose
     dispatch ``started_at`` is at least the configured grace
     period in the past, atomically claims each
     ``rebooting`` → ``verifying``, runs the SSH health probe, and
@@ -1175,21 +1110,9 @@ def verify_due_patch_update_execution_reboots(
             actor_user_id=current_user.id,
             actor_username=getattr(current_user, "username", None),
         )
-        execution, rows, queue_summary = patch_reboot_service.get_reboot_queue(
-            db, execution_id
-        )
+        queue_payload = patch_reboot_operator_service.queue_view(db, execution_id)
     except PatchUpdateRebootError as exc:
         raise _reboot_error_to_http(exc) from exc
-
-    queue_payload = PatchUpdateExecutionRebootQueue(
-        execution_id=execution.id,
-        execution_state=execution.state,
-        plan_id=execution.plan_id,
-        summary=PatchUpdateExecutionRebootSummary(**queue_summary),
-        rows=[
-            PatchUpdateExecutionRebootRowRead(**_reboot_row_to_read(r)) for r in rows
-        ],
-    )
 
     return {
         "execution_id": summary.execution_id,

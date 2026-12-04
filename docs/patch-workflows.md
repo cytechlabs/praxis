@@ -49,9 +49,9 @@ Approval queues for patch and command actions are reachable from **Operate > App
 
 ## Reboot scheduling
 
-Reboot behavior is a **patch policy** setting, not a separate screen. When a patch needs a reboot, the policy decides whether Praxis reboots the host and whether that reboot is deferred into the bound maintenance window. After a reboot, Praxis re-checks the host so you can confirm it came back and the update actually took effect.
+Reboot behavior is a **patch policy** setting. When a patch needs a reboot, the policy decides whether the host is rebooted, and its **reboot window** decides when. Praxis then sends due reboots and verifies them on its own; the plan page shows each host's reboot and offers the [operator controls](#reboot-controls).
 
-> **A reboot can reach a host.** Enabling automatic reboots without a maintenance window means a security patch can bounce a production box immediately. Bind a window unless you intend that.
+> **Scheduled reboots happen without further action.** A policy with a reboot behavior of `if_required` or `always` and a reboot window means Praxis restarts hosts inside that window. A policy with no reboot window schedules and sends nothing.
 
 ### Reboot evidence
 
@@ -64,11 +64,13 @@ The probe is read-only. It rides the same transport and sudo method as the packa
 
 Each observation is recorded on the reboot row under `decision_details.reboot_evidence`: the value, the indicator it came from (`source`), the probe `outcome`, the UTC `collected_at`, the package `family`, the `exit_code`, and a bounded `detail`. The reboot CSV export carries `reboot_evidence_source`, `reboot_evidence_outcome`, and `reboot_evidence_collected_at`.
 
-An observation is reused for up to an hour, and only when it was collected at or after the host finished its package work, so a pre-update reading can never decide a row. Hosts on `never` or `always` are not probed at all, because the answer cannot change their decision; their rows record the outcome `not_collected` with the reason.
+An observation is reused for up to an hour, and only when it was collected at or after the host finished its package work, so a pre-update reading can never decide a row. It is also reused only as a successful yes or no from the indicator of the host's package family, with the exit status recorded for that answer (`0` for the Debian probe; for `needs-restarting -r`, `0` with no and `1` with yes); a stored record that does not hang together is collected again. Hosts on `never` or `always` are not probed at all, because the answer cannot change their decision; their rows record the outcome `not_collected` with the reason.
 
 **Unknown evidence fails closed.** A row reads `not_required` only on a fresh, successful, negative observation. Everything else - missing, stale, unsupported, timed out, transport failure, malformed output, or a failed probe - produces a **pending** row with the decision code `reboot_evidence_unknown`. On such a row `reboot_required_fact` is `null`, and null does not mean "no reboot needed": read it together with the decision code. Pending rows keep dependent waves blocked with the gate reason `prior_wave_reboots_in_progress`.
 
-An unknown row is never scheduled, and no reboot is sent for it. To clear it, fix why the host could not answer (install `dnf-utils` on an RPM host, restore connectivity), then re-run the reboot reconcile for that execution. The reconcile removes the reboot when the host reports that none is needed, and schedules it when one is. A scheduled reboot that is still needed keeps its time. A reboot that has been sent is never scheduled or sent again, including one that then failed verification. A reboot refused before anything was sent because of the credential's sudo method can be reconciled back into the queue.
+An unknown row is never scheduled, and no reboot is sent for it. To clear it, fix why the host could not answer (install `dnf-utils` on an RPM host, restore connectivity), then use **Re-check evidence** on the row or reconcile the queue of that execution. Either one removes the reboot when the host reports that none is needed, and schedules it when one is. A scheduled reboot that is still needed keeps its time. A reconcile keeps the decisions operators made, and never schedules a reboot that has been sent. A reboot refused before anything was sent because of the credential's sudo method can be reconciled back into the queue.
+
+Just before an `if_required` reboot is sent, an observation older than an hour, or one that could not be reused for the reasons above, is collected again. If the host no longer reports that it needs a reboot, none is sent; if it cannot answer, the row returns to pending with `reboot_evidence_unknown`. The stored answer is judged once more with the connection to the host open, immediately before the command. If it has passed the hour by then, or no longer holds together, nothing is sent and the host is asked again on a later attempt.
 
 ### When the reboot queue is incomplete
 
@@ -80,13 +82,92 @@ A failed pass also records a marker on the execution, emits the audit action `pa
 
 Re-run the reboot reconcile for the execution to rebuild the queue. A successful pass clears the marker.
 
-**A staged rollout waits on its reboots.** The reboots of a wave are scheduled as soon as the wave completes, and can be sent and verified while the execution is still running. A later wave starts only when every reboot of the earlier waves is healthy or not needed. A failed reboot keeps the later waves waiting; check the host, then cancel the execution and create a new plan for the remaining hosts.
+### Scheduling, sending and verification
 
-**Sending and verifying.** Sending due reboots acts on completed waves of a running execution, or on a finished one. Praxis collects the host's facts immediately before sending, stores them with the record that the reboot is being sent, and does not send a reboot without that baseline. A pause or cancel that arrives while a batch is being sent stops the reboots not yet sent. For a direct update, the confirmed window and policy and the access of the requester and the sender are checked again for each host after its facts are read, the window is judged against the clock once more immediately before the command is sent, and a host with a package command that has no result yet is not rebooted. Praxis waits up to 60 seconds for the reboot command; a direct update's reboot with no answer is left for verification to decide and is not sent again. Verification collects the facts again and compares uptime and kernel. A verification interrupted by a restart is taken up again by the next **Verify reboots**.
+A reboot passes through these states: `pending` (needed or unknown, not scheduled), `scheduled`, `rebooting` (sent, not yet proven), `verifying` (being checked), and finally `healthy` or `failed`. `not_required` and `skipped` rows are never sent.
 
-**Pending reboots retry once you fix the window.** If a reboot can't be scheduled because the maintenance window is missing, disabled, or unusable (for example, bound but with no valid time range), the reboot stays **pending** with a structured reason (`window_missing`, `window_disabled`, or `window_unusable`) instead of failing. Correct the window and re-run scheduling/promotion - the pending reboots dispatch on the next pass, with no need to rebuild the plan.
+**Scheduling.** The queue of a wave is built as soon as the wave completes, and the queue of the whole run when it ends. A needed reboot is scheduled for the next opening of the reboot window after that, even if the window is open at the time. All times are stored and shown in UTC.
 
-**Credentials must declare how to escalate.** Patch, rollback, and reboot dispatch honor the host credential's sudo method (`none`, `nopasswd`, or `password`). If a credential has no sudo method set, or an unrecognized one, dispatch is **refused with a structured condition on the row** (`missing_sudo_method` / `unknown_sudo_method`) instead of silently running unprivileged and failing opaquely as non-root. Set a valid sudo method on the credential, then re-dispatch.
+**A staged rollout waits on its reboots.** A later wave starts only when every reboot of the earlier waves is healthy, not needed, or skipped by an operator. A failed, unverified, unknown or canceled reboot keeps the later waves waiting. While a run is under way, a host is rebooted only once every host of its wave has finished its package work, whoever asks; one host that succeeded does not go ahead of the others.
+
+**Sending.** Praxis sends a scheduled reboot on its own once its time arrives. It collects the host's facts immediately before, stores them with the record that the reboot is being sent, and does not send a reboot without that baseline. The window is judged against the clock once more immediately before the command leaves. The command is given 60 seconds. If no answer arrives, a reboot that Praxis sent on its own, or one of a direct update, is left for verification to decide. Except with **Send now**, the scheduled time is read again as the reboot is claimed, so a reschedule saved before that point holds.
+
+**Verification.** A sent reboot is checked first after a grace period (60 seconds by default) and then again every 30 to 60 seconds, on the first worker sweep at least 30 seconds after the previous check, until its deadline (900 seconds after the send by default). Praxis takes no automatic check before the grace period or the recorded time of the next one; **Verify now** does not wait for them. A host passes only on proof that it restarted: a different running kernel, an uptime lower than before the send, or a current boot that began after the send. Reachability alone is not proof. At the deadline an unproven reboot is recorded as `failed` with the reason of the last check: `reachability_failed`, `no_reboot_evidence`, `probe_timeout` or `transport_error`. A reboot with no baseline (`no_baseline`) or whose host was removed (`system_deleted`) fails at once.
+
+The grace period and deadline are set with `PRAXIS_REBOOT_VERIFY_GRACE_SECONDS` (10 to 3600) and `PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS` (60 to 86400, never less than the grace period plus 30) in the backend environment. Raise the deadline for hardware with long firmware or file system checks.
+
+### What a scheduled reboot rests on
+
+The approved plan authorizes the reboots it covers: those hosts, that reboot behavior, inside that reboot window. There is no second approval for a reboot, and **no force or emergency option** that sends one outside these bounds. A reboot that the plan does not cover needs a new plan, approved where the policy requires it, or your own change process.
+
+Approval covers the reboot window by identity and definition: its enabled state, schedule and target. They are recorded when approval is requested, or when a plan that needs no approval is approved; a direct update records them when it is confirmed. Votes record nothing of their own: a request made without a record stays without one however many votes follow. A window edited after that, another window chosen when the plan is scheduled, or a plan with no such record holds every reboot, whether Praxis or an operator asks for it. Restoring the approved definition releases the hold; otherwise the reboot needs a new approved plan.
+
+Every send, whether automatic or requested by an operator, is checked against current state. Nothing is sent when any of these fails, and the row records why:
+
+| Hold | Meaning |
+|---|---|
+| `reboot_batch_paused`, `reboot_batch_canceled`, `reboot_failure_threshold_exceeded` | The reboots of the execution are paused or canceled. |
+| `plan_missing`, `plan_withdrawn`, `plan_approval_missing` | The plan was removed, canceled or superseded, or its approval no longer stands. |
+| `reboot_phase_not_ready`, `reboot_wave_incomplete` | The run is still under way and the wave of the host has not finished, the run is paused, or its last queue reconcile failed. |
+| `host_not_succeeded`, `reboot_policy_invalid`, `reboot_decision_invalid` | The host did not complete its package work, or the row does not record a known need to reboot. |
+| `actor_authority` | The person the send acts for is inactive, lost the role, or lost fleet scope over the host. An automatic send acts for the operator who started the run. |
+| `reboot_policy_changed` | The policy that applies to the host changed, no longer applies, or its reboot behavior or window changed. |
+| `reboot_window_unset`, `reboot_window_missing`, `reboot_window_disabled`, `reboot_window_unusable`, `reboot_window_closed` | There is no usable open window. |
+| `reboot_window_unapproved`, `reboot_window_changed` | The approval has no record of this window, covers another one, or the window differs from what was approved. |
+| `package_work_unresolved`, `package_work_running`, `host_reboot_in_progress` | Package work, or an unverified reboot, is under way on the same host. |
+| `reboot_concurrency_limit`, `waiting_capacity` | The run already has as many unverified reboots as its parallelism allows. |
+| `reboot_baseline_unavailable`, `reboot_evidence_unknown`, `reboot_not_required` | The host could not be read just before the send, or no longer reports that it needs the reboot. |
+
+Automatic sending is stricter. It also holds a reboot when the execution is canceled or paused (`execution_canceled`, `execution_paused`), when the last queue reconcile failed (`reboot_reconcile_failed`), and when a remediation rule behind the run was disabled or removed (`remediation_rule_withdrawn`). An operator can still send the reboots of a canceled run through the same checks.
+
+A held reboot stays `scheduled` and is tried again after 60 to 90 seconds. One whose window has closed is moved to the next opening.
+
+### Concurrency and failure threshold
+
+The unverified reboots of one execution never exceed its parallelism (`max_parallel_per_wave`); those of a direct update never exceed the operation's `max_parallel`. A host is never sent a second reboot while another is unverified.
+
+When the execution has a failure threshold and the share of failed reboots among those sent exceeds it, the reboots of that execution **pause automatically**, whether the failure was in sending or in verification. The pause is recorded together with the failure that causes it, so no further reboot of the execution is claimed in between. Reboots already sent are still verified. After finding the cause, **Resume reboots**. The results reached before the resume no longer count; a later send or verification of any row does, including one whose earlier failure was accepted.
+
+### Reboot worker
+
+Every backend process runs the scheduler, and the processes sharing one database share the work. Every 30 seconds one of them wins the sweep, picks the rows with work due, and handles up to four hosts at a time. Correctness does not depend on which one: each row is sent or verified only under an exclusive database claim and a conditional state change, which the API uses too, so a second process, a repeated request or a restart cannot send or verify a row twice.
+
+A restart is recovered without assuming success:
+
+- **During a send.** The row was recorded as sent before the command left, so it stays `rebooting` and is never sent again on its own. Verification decides from the host. If it cannot prove a restart by the deadline, the row fails and records that the result of the send was never recorded.
+- **During a verification.** The next sweep returns the row to `rebooting` and it is checked again.
+- **Before a send was claimed.** The row is still `scheduled` and is picked up again.
+
+`GET /patch/update-executions/reboots/automation`, shown above the reboot table on the plan page, reports whether a sweep succeeded in the last 90 seconds (`healthy`), when it last did, the last error of the sweep and of single rows, and the backlog among the hosts you can see: `due`, `overdue` (more than five minutes past due), `held`, `oldest_due_at`, `rebooting`, `verification_due`, `failed`, `awaiting_evidence` and `paused_batches`. See [troubleshooting reboots](troubleshooting.md#reboots-are-not-moving).
+
+### Reboot controls
+
+The plan page shows, for the latest execution and for earlier ones that queued reboots, each host's decision, evidence, scheduled time, state, attempts, result and history. Reading follows the same fleet scope as the execution. Every control requires the `admin` or `maintainer` role and fleet scope over every host of the execution; direct updates use the same controls. Paths below are under `/patch/update-executions/{id}/reboots`.
+
+| Control (API path) | Applies to | Result | Reason |
+|---|---|---|---|
+| Initialize or reconcile queue (`reconcile`) | completed waves or a finished run | rows created or refreshed | no |
+| Send due reboots (`dispatch-due`) | due `scheduled` rows | sent, subject to every check | no |
+| Verify reboots (`verify-due`) | `rebooting` rows past the grace period | one check each: `healthy`, or `failed` if not proven now | no |
+| Send now (`{row}/dispatch`) | unsent `scheduled` or `pending` row with a known need | sent now, only while the window is open; otherwise the response carries `hold` | required |
+| Skip (`{row}/skip`) | unsent row | `skipped`; later waves no longer wait for it | required |
+| Reschedule (`{row}/reschedule`, with `scheduled_for_at`) | unsent row with a known need | `scheduled` at a future time at which the window is open | required |
+| Verify now (`{row}/verify`) | `rebooting` row | one check; an unproven answer before the deadline keeps it `rebooting` | optional |
+| Retry verification (`{row}/retry-verification`) | `failed` row that was sent | `rebooting` with a new deadline; nothing is sent. Refused after a later reboot of the host | required |
+| Reset (`{row}/reset`) | `failed` row | queued again, due at once if the window is open (the worker then sends it) and otherwise at its next opening. A sent reboot is reset only when the host's current facts show the boot from before the send, and, unless the command was refused or no session opened, at least ten minutes after the send | required |
+| Re-check evidence (`{row}/recheck-evidence`) | `pending` row with unknown evidence | scheduled or `not_required` on a clear answer; otherwise unchanged | optional |
+| Acknowledge (`{row}/acknowledge`) | `failed` row, or unknown evidence | records who is handling it; state and later waves are unchanged | required |
+| Pause reboots (`pause`) | the execution's reboots | nothing more is sent; verification continues | required |
+| Resume reboots (`resume`) | paused reboots | sending allowed again; results reached so far stop counting toward the threshold | required |
+| Cancel reboots (`cancel`) | the execution's reboots | every unsent reboot becomes `skipped` for good, and later waves do not run | required |
+
+`Verify reboots` (`verify-due`) is a single, final check of each row it takes: use it only once hosts should be back. Verify now and the automatic checks wait until the deadline.
+
+A control that does not apply to the row's current state is refused with HTTP 422 and changes nothing. Every control is written to the [audit log](audit-schema.md#patch-reboot-actions) with the person, reason, old and new state, host and time, and each row keeps the same in its history.
+
+**Pending reboots retry once you fix the window.** A reboot that cannot be scheduled because the window is missing, disabled or unusable stays **pending** with a structured reason (`window_missing`, `window_disabled` or `window_unusable`). Correct the window and reconcile the queue. A window whose definition differs from what the plan was approved with is not used for its reboots, so a correction that changes the approved definition needs a new approved plan.
+
+**Credentials must declare how to escalate.** Patch, rollback, and reboot dispatch honor the host credential's sudo method (`none`, `nopasswd`, or `password`). If a credential has no sudo method set, or an unrecognized one, dispatch is **refused with a structured condition on the row** (`missing_sudo_method` / `unknown_sudo_method`) instead of silently running unprivileged and failing opaquely as non-root. Set a valid sudo method on the credential, then reset the failed row.
 
 ## Rollback
 
