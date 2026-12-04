@@ -484,13 +484,21 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
     import app.services.patch_reboot_dispatch_service as _mod
 
     orig = _mod.default_reboot_dispatch
+    orig_facts = _mod.collect_fresh_facts
     _mod.default_reboot_dispatch = _fake_default
+    # The baseline the route reads from the host just before sending.
+    _mod.collect_fresh_facts = lambda _db, system: {
+        "system_id": system.id,
+        "uptime_seconds": 5000,
+        "kernel_version": "6.1.0",
+    }
     try:
         res = authed_client.post(
             f"/patch/update-executions/{execution['id']}/reboots/dispatch-due",
         )
     finally:
         _mod.default_reboot_dispatch = orig
+        _mod.collect_fresh_facts = orig_facts
 
     assert res.status_code == 200, res.text
     body = res.json()
@@ -526,6 +534,7 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
     dispatched_at = rb["dispatch_details"].get("dispatched_at")
     assert isinstance(dispatched_at, str)
     assert dispatched_at.endswith("Z")
+    assert rb["dispatch_details"]["pre_reboot_facts"]["uptime_seconds"] == 5000
 
 
 def test_dispatch_due_route_422_on_running_execution(

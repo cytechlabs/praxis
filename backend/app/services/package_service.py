@@ -567,11 +567,11 @@ class PackageService:
     def _collect_reboot_evidence(self, system: System) -> Dict[str, Any]:
         """Observe whether ``system`` needs a reboot after a mutation.
 
-        Direct package updates are not governed by the patch-plan reboot
-        queue, so this response is the only place their operator learns
-        that an update left the host one reboot behind. The observation
-        rides the SSH connection the update itself used, so it inherits
-        the same credential and ``sudo_method``.
+        Nothing here queues a reboot. Direct updates reboot through the patch
+        reboot queue; for scheduled jobs and other callers this observation is
+        what tells the operator an update left the host one reboot behind. It
+        rides the SSH connection the update itself used, so it inherits the
+        same credential and ``sudo_method``.
 
         Never raises. A probe that cannot answer reports an unknown
         outcome and a null value; it must not turn a package update that
@@ -2980,13 +2980,32 @@ class PackageService:
         )
 
     def _observe_installed_versions(
-        self, system_id: int, pkg_manager: str, commands: Dict[str, str]
+        self,
+        system_id: int,
+        pkg_manager: str,
+        commands: Dict[str, str],
     ) -> Optional[Dict[str, str]]:
         """Installed version by package name as the host reports it right now.
 
-        Returns None when the listing is unusable (transport failure, error
-        output, clipped capture or an empty list), so callers treat the
+        Returns None when the listing is unusable, so callers treat the
         evidence as missing instead of reading it as "nothing installed".
+        """
+        packages = self._observe_installed_packages(system_id, pkg_manager, commands)
+        if packages is None:
+            return None
+        return {pkg["name"]: pkg["version"] for pkg in packages} or None
+
+    def _observe_installed_packages(
+        self,
+        system_id: int,
+        pkg_manager: str,
+        commands: Dict[str, str],
+    ) -> Optional[List[Dict[str, str]]]:
+        """Every installed package entry the host reports right now, one per
+        installed revision of each architecture.
+
+        Returns None when the listing is unusable (transport failure, error
+        output, clipped capture or an empty list).
         """
         try:
             result = self.ssh_service.execute_command(
@@ -3002,13 +3021,10 @@ class PackageService:
             return None
         if pkg_manager == "apt" and self._apt_listing_noise(result.get("stdout", "")):
             return None
-        versions = {
-            pkg["name"]: pkg["version"]
-            for pkg in self._parse_installed_packages(
-                result.get("stdout", ""), pkg_manager
-            )
-        }
-        return versions or None
+        return (
+            self._parse_installed_packages(result.get("stdout", ""), pkg_manager)
+            or None
+        )
 
     def _create_pending_history(
         self,
@@ -3059,7 +3075,11 @@ class PackageService:
 
         for upd in query.all():
             pkg = upd.package
-            if pkg.installed_version == upd.available_version:
+            # An RPM candidate of another epoch is a different revision, even at
+            # the same version and release.
+            if pkg.installed_version == upd.available_version and (
+                upd.available_epoch is None or upd.available_epoch == pkg.epoch
+            ):
                 self.db.delete(upd)
 
     def get_history(
@@ -3198,62 +3218,6 @@ class PackageService:
                 }
                 for p in results
             ],
-        }
-
-    def bulk_update_packages(
-        self,
-        system_ids: List[int],
-        package_names: Optional[List[str]] = None,
-        user_id: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Apply package updates across multiple systems."""
-        results = []
-        total_updated = 0
-        total_skipped = 0
-        total_errors = 0
-
-        for system_id in system_ids:
-            try:
-                result = self.apply_updates(
-                    system_id,
-                    package_names=package_names,
-                    user_id=user_id,
-                )
-                results.append(result)
-                if result["status"] == "success":
-                    total_updated += result.get("packages_updated", 0)
-                    total_skipped += result.get("packages_skipped", 0)
-                else:
-                    total_errors += 1
-            except Exception as e:
-                self.db.rollback()
-                system = self.db.query(System).filter(System.id == system_id).first()
-                # Expected refusals carry an operator-meaningful message; any
-                # other exception is reported by class only, because its text
-                # can hold host or credential detail.
-                reason = (
-                    str(e)
-                    if isinstance(e, (SSHConnectionError, ValueError))
-                    else f"Update failed: {type(e).__name__}"
-                )
-                results.append(
-                    {
-                        "system_id": system_id,
-                        "hostname": system.hostname if system else str(system_id),
-                        "status": "error",
-                        "message": reason,
-                        "packages_updated": 0,
-                        "packages_skipped": 0,
-                    }
-                )
-                total_errors += 1
-
-        return {
-            "total_systems": len(system_ids),
-            "total_updated": total_updated,
-            "total_skipped": total_skipped,
-            "total_errors": total_errors,
-            "results": results,
         }
 
     def bulk_hold_packages(

@@ -194,6 +194,8 @@ async def schema(
                 "session.max_duration",
                 "command.exec",
                 "package.update",
+                "package.direct_update.submitted",
+                "package.direct_update.canceled",
                 "file.upload",
                 "file.download",
                 "file.mkdir",

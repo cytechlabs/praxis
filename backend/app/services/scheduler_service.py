@@ -409,6 +409,13 @@ class SchedulerService:
                 replace_existing=True,
             )
             self.scheduler.add_job(
+                self._run_direct_update_reconcile,
+                trigger=IntervalTrigger(minutes=1),
+                id="direct_update_reconcile",
+                name="Direct update reconcile",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
                 self._run_patch_remediation_evaluate,
                 trigger=IntervalTrigger(minutes=15),
                 id="patch_remediation_evaluate",
@@ -889,6 +896,26 @@ class SchedulerService:
         except Exception as e:  # pylint: disable=broad-except
             db.rollback()
             logger.error("Patch remediation reconcile failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("direct_update_reconcile")
+    def _run_direct_update_reconcile(self):
+        """Start, continue and settle open direct package updates. The package
+        work itself runs on the background runner, so one slow host does not
+        hold this job."""
+        from . import direct_update_runner, direct_update_service
+
+        db = SessionLocal()
+        try:
+            report = direct_update_service.reconcile(
+                db, schedule=direct_update_runner.schedule
+            )
+            if any(report.values()):
+                logger.info("Direct update reconcile: %s", report)
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Direct update reconcile failed: %s", e)
         finally:
             db.close()
 

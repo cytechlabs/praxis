@@ -7,7 +7,13 @@ import {
   bulkUnholdPackages,
   bulkUpdatePackages,
   FleetSearchResult,
+  UpdateRequestSpec,
+  UpdateSubmitOptions,
 } from '@/services/packageService';
+import { notifyBulkUpdateResult } from '@/utils/updateResult';
+import PendingSubmissionNotice from '@/components/packages/PendingSubmissionNotice';
+import UpdatePreviewDialog from '@/components/packages/UpdatePreviewDialog';
+import { useRouter } from 'next/router';
 import Head from 'next/head';
 import { PageHeader, Button, Card, CardBody, StatCard, ConfirmModal, nativeSelectClass } from '@/components/ui';
 import HelpLink from '@/components/help/HelpLink';
@@ -25,6 +31,8 @@ interface ConfirmState {
 }
 
 const FleetSearch = () => {
+  const router = useRouter();
+  const [pendingUpdate, setPendingUpdate] = useState<{ title: string; spec: UpdateRequestSpec } | null>(null);
   const [query, setQuery] = useState('');
   const [versionFilter, setVersionFilter] = useState('');
   const [heldFilter, setHeldFilter] = useState<'' | 'true' | 'false'>('');
@@ -196,35 +204,26 @@ const FleetSearch = () => {
     const systemIds = [...new Set(items.map((i) => i.system_id))];
     const packageNames = [...new Set(items.map((i) => i.name))];
 
-    setConfirm({
-      open: true,
-      title: 'Update Packages',
-      message: `Update ${packageNames.length} package(s) on ${systemIds.length} system(s)?${skippedUpToDate > 0 ? ` (${skippedUpToDate} already up to date will be skipped)` : ''} This will run update commands on remote systems.`,
-      confirmLabel: 'Update',
-      variant: 'danger',
-      onConfirm: async () => {
-        closeConfirm();
-        setBulkAction(true);
-        try {
-          const result = await bulkUpdatePackages(systemIds, packageNames);
-          const errors = result.results.filter((r) => r.status === 'error');
-          if (errors.length > 0) {
-            toast.error(
-              `${result.total_updated} updated, ${result.total_skipped} skipped, ${errors.length} system(s) had errors`
-            );
-          } else {
-            toast.success(
-              `${result.total_updated} package(s) updated across ${result.total_systems} system(s)${result.total_skipped > 0 ? `, ${result.total_skipped} skipped (held)` : ''}`
-            );
-          }
-          doSearch(offset);
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : 'Bulk update failed');
-        } finally {
-          setBulkAction(false);
-        }
-      },
+    setPendingUpdate({
+      title:
+        `Update ${packageNames.length} package(s) on ${systemIds.length} system(s)` +
+        (skippedUpToDate > 0 ? ` (${skippedUpToDate} already up to date)` : ''),
+      spec: { systemIds, packageNames },
     });
+  };
+
+  const submitBulkUpdate = async (options: UpdateSubmitOptions) => {
+    if (!pendingUpdate) return;
+    const { spec } = pendingUpdate;
+    setBulkAction(true);
+    try {
+      const result = await bulkUpdatePackages(spec.systemIds, spec.packageNames, options);
+      setPendingUpdate(null);
+      notifyBulkUpdateResult(result, toast, (path) => router.push(path));
+      doSearch(offset);
+    } finally {
+      setBulkAction(false);
+    }
   };
 
   const handleInlineHold = async (pkg: FleetSearchResult) => {
@@ -283,6 +282,7 @@ const FleetSearch = () => {
           <title>Fleet Search | Praxis</title>
         </Head>
       <PageHeader title="Fleet Package Search" actions={<HelpLink slug="packages" />} />
+      <PendingSubmissionNotice />
       <Card>
         <CardBody>
           {/* Search Form */}
@@ -565,6 +565,12 @@ const FleetSearch = () => {
         message={confirm.message}
         confirmLabel={confirm.confirmLabel}
         variant={confirm.variant}
+      />
+      <UpdatePreviewDialog
+        spec={pendingUpdate?.spec ?? null}
+        title={pendingUpdate?.title ?? 'Update packages'}
+        onClose={() => setPendingUpdate(null)}
+        onConfirm={submitBulkUpdate}
       />
     </MainLayout>
   );

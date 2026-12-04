@@ -104,6 +104,157 @@ export interface ApplyUpdatesResult {
   reboot_required?: boolean | null;
   /** Absent when no package was actually changed, so no probe ran. */
   reboot_evidence?: RebootEvidence;
+  packages_skipped?: number;
+  /** The durable record of this update. */
+  operation_id?: number;
+  plan_id?: number | null;
+  execution_id?: number | null;
+  pending_action?: UpdatePendingAction | null;
+  operation?: UpdateOperation;
+}
+
+export interface UpdatePendingAction {
+  code: string;
+  message: string;
+}
+
+export interface UpdatePackageRow {
+  name: string;
+  installed_version: string | null;
+  target_version: string | null;
+  update_type: string | null;
+  state: 'selected' | 'held' | 'unavailable' | 'blocked' | 'in_progress';
+  message: string | null;
+  outcome?: string | null;
+  installed_after?: string | null;
+}
+
+export interface UpdateWindowView {
+  name?: string | null;
+  state?: string;
+  message?: string;
+  next_open_at?: string | null;
+}
+
+export interface UpdateRebootBehavior {
+  policy: string;
+  positive: string;
+  negative: string;
+  unknown: string;
+  note: string | null;
+}
+
+export interface UpdatePolicyView {
+  id: number;
+  name: string;
+  requires_approval: boolean;
+  required_approvals: number;
+  failure_policy: string;
+  rollout_cadence: string;
+  reboot_policy: string;
+}
+
+export interface UpdatePreviewHost {
+  system_id: number;
+  hostname: string;
+  disposition: string;
+  code: string | null;
+  message: string | null;
+  policy: UpdatePolicyView | null;
+  approval_required: boolean;
+  maintenance_window: UpdateWindowView | null;
+  reboot_window: UpdateWindowView | null;
+  reboot: UpdateRebootBehavior | null;
+  /** Only security updates are selected, by request or by policy. */
+  security_only?: boolean;
+  packages: UpdatePackageRow[];
+}
+
+export interface UpdatePreview {
+  request: { max_parallel: number };
+  hosts: UpdatePreviewHost[];
+  preview_digest: string;
+}
+
+export interface UpdateOperationHost {
+  system_id: number;
+  hostname: string;
+  status: string;
+  message: string | null;
+  policy: UpdatePolicyView | null;
+  approval_required: boolean;
+  approval: { id: number; status: string; required_approvals: number } | null;
+  maintenance_window: UpdateWindowView | null;
+  reboot_window: UpdateWindowView | null;
+  reboot_behavior: UpdateRebootBehavior | null;
+  plan_id: number | null;
+  execution_id: number | null;
+  packages: UpdatePackageRow[];
+  verification: { status: string; message?: string | null };
+  reboot: {
+    state: string;
+    decision_code: string;
+    reboot_required: boolean | null;
+    scheduled_for_at: string | null;
+  } | null;
+  reboot_evidence: RebootEvidence | null;
+  pending_action: UpdatePendingAction | null;
+  /** How the command of a running host was sent, when that was recorded. */
+  delivery?: string | null;
+  /** The command may still be queued for delivery, so reading the host cannot
+   * settle it and resolving it takes a separate confirmation. */
+  delivery_confirmation_required?: boolean;
+  /** The last look at a host whose command result has not arrived. */
+  host_check?: {
+    state: 'busy' | 'unknown' | 'versions_unreadable' | 'delivery_unconfirmed';
+    processes: string[];
+    at: string;
+  } | null;
+}
+
+export interface UpdateOperation {
+  id: number;
+  requested_username: string | null;
+  created_at: string;
+  status: string;
+  request: {
+    system_ids: number[];
+    package_names: string[] | null;
+    security_only: boolean;
+    max_parallel: number;
+  };
+  hosts: UpdateOperationHost[];
+}
+
+export interface UpdateRequestSpec {
+  systemIds: number[];
+  /** Omit to select every pending update. */
+  packageNames?: string[];
+  securityOnly?: boolean;
+}
+
+export interface UpdateSubmitOptions {
+  previewDigest?: string;
+  /** Must match the previewed intent, or the confirmation is refused as stale. */
+  securityOnly?: boolean;
+  /** Repeating a key returns the same operation instead of starting another. */
+  requestKey?: string;
+  maxParallel?: number;
+}
+
+/** A refusal from the direct update API, with its stable reason code. */
+export class UpdateRequestError extends Error {
+  code?: string;
+  operationId?: number;
+  preview?: UpdatePreview;
+
+  constructor(message: string, detail: { code?: string; operation_id?: number; preview?: UpdatePreview } = {}) {
+    super(message);
+    this.name = 'UpdateRequestError';
+    this.code = detail.code;
+    this.operationId = detail.operation_id;
+    this.preview = detail.preview;
+  }
 }
 
 export interface PackageHistoryItem {
@@ -153,6 +304,9 @@ export interface BulkPackageResult {
   hostname: string;
   status: string;
   message?: string;
+  operation_id?: number;
+  plan_id?: number | null;
+  pending_action?: UpdatePendingAction | null;
   packages_updated?: number;
   packages_skipped?: number;
   packages_held?: number;
@@ -164,6 +318,8 @@ export interface BulkUpdateResponse {
   total_updated: number;
   total_skipped: number;
   total_errors: number;
+  total_pending: number;
+  operation_id: number;
   results: BulkPackageResult[];
 }
 
@@ -285,21 +441,68 @@ export const fetchSystemUpdates = async (systemId: number): Promise<PackageUpdat
   return response.json();
 };
 
-export const applyUpdates = async (
-  systemId: number,
-  packageNames?: string[]
-): Promise<ApplyUpdatesResult> => {
-  const response = await apiFetch(`/api/backend/packages/${systemId}/update`, {
+/** The server answered and turned the request down, so nothing was accepted. */
+export function wasRefused(error: unknown): boolean {
+  if (error instanceof UpdateRequestError) return true;
+  const status = (error as { status?: number } | null)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+}
+
+async function updateError(response: Response, fallback: string): Promise<Error> {
+  const body = await response.json().catch(() => null);
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const typed = detail as { message?: string; code?: string; operation_id?: number; preview?: UpdatePreview };
+    return new UpdateRequestError(typed.message || fallback, typed);
+  }
+  return Object.assign(new Error(formatApiError(body, fallback)), { status: response.status });
+}
+
+async function postUpdate<T>(path: string, body: Record<string, unknown>, fallback: string): Promise<T> {
+  const response = await apiFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(packageNames ? { package_names: packageNames } : {}),
+    body: JSON.stringify(body),
   });
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(formatApiError(error, 'Failed to apply updates'));
-  }
+  if (!response.ok) throw await updateError(response, fallback);
   return response.json();
-};
+}
+
+function submitFields(options: UpdateSubmitOptions): Record<string, unknown> {
+  return {
+    ...(options.previewDigest ? { preview_digest: options.previewDigest } : {}),
+    ...(options.requestKey ? { request_key: options.requestKey } : {}),
+    ...(options.securityOnly ? { security_only: true } : {}),
+  };
+}
+
+/** What an update would do: hosts, packages, approval, windows and reboot handling. */
+export const previewUpdates = (spec: UpdateRequestSpec): Promise<UpdatePreview> =>
+  postUpdate(
+    '/api/backend/packages/updates/preview',
+    {
+      system_ids: spec.systemIds,
+      package_names: spec.packageNames ?? null,
+      security_only: Boolean(spec.securityOnly),
+    },
+    'Failed to preview the update'
+  );
+
+/**
+ * Submit a single-host update. The answer comes as soon as the operation is
+ * recorded; unless `status` is already `success` or `error`, the outcome is read
+ * from the operation record.
+ */
+export const applyUpdates = (
+  systemId: number,
+  packageNames?: string[],
+  options: UpdateSubmitOptions = {}
+): Promise<ApplyUpdatesResult> =>
+  postUpdate(
+    `/api/backend/packages/${systemId}/update`,
+    { ...(packageNames ? { package_names: packageNames } : {}), ...submitFields(options) },
+    'Failed to apply updates'
+  );
 
 export const fetchAllSecurityUpdates = async (
   scope?: PackageScope
@@ -338,18 +541,63 @@ export const scanSecurityUpdates = async (systemId: number): Promise<ScanResult>
   return response.json();
 };
 
-export const applySecurityUpdates = async (
-  systemId: number
-): Promise<ApplyUpdatesResult> => {
-  const response = await apiFetch(`/api/backend/packages/${systemId}/update-security`, {
-    method: 'POST',
-  });
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(formatApiError(error, 'Failed to apply security updates'));
-  }
+export const applySecurityUpdates = (
+  systemId: number,
+  options: UpdateSubmitOptions = {}
+): Promise<ApplyUpdatesResult> =>
+  postUpdate(
+    `/api/backend/packages/${systemId}/update-security`,
+    submitFields(options),
+    'Failed to apply security updates'
+  );
+
+export const fetchUpdateOperations = async (): Promise<UpdateOperation[]> => {
+  const response = await apiFetch('/api/backend/packages/operations');
+  if (!response.ok) throw await updateError(response, 'Failed to list update operations');
   return response.json();
 };
+
+/** The caller's own operation submitted with `requestKey`, without submitting. */
+export const findUpdateOperation = async (requestKey: string): Promise<UpdateOperation | null> => {
+  const params = new URLSearchParams({ request_key: requestKey });
+  const response = await apiFetch(`/api/backend/packages/operations?${params}`);
+  if (!response.ok) throw await updateError(response, 'Failed to look up the update operation');
+  const found: UpdateOperation[] = await response.json();
+  return found[0] ?? null;
+};
+
+export const fetchUpdateOperation = async (operationId: number): Promise<UpdateOperation> => {
+  const response = await apiFetch(`/api/backend/packages/operations/${operationId}`);
+  if (!response.ok) throw await updateError(response, 'Failed to load the update operation');
+  return response.json();
+};
+
+export const cancelUpdateOperation = (operationId: number): Promise<UpdateOperation> =>
+  postUpdate(
+    `/api/backend/packages/operations/${operationId}/cancel`,
+    {},
+    'Failed to cancel the update operation'
+  );
+
+/**
+ * An administrator's decision about a host whose command result never arrived.
+ * The backend checks the host first and refuses while package work runs on it.
+ */
+export const resolveUnresolvedHost = (
+  operationId: number,
+  systemId: number,
+  reason: string,
+  noQueuedDeliveryConfirmed = false
+): Promise<UpdateOperation> =>
+  postUpdate(
+    `/api/backend/packages/operations/${operationId}/hosts/${systemId}/resolve`,
+    {
+      reason,
+      no_package_work_confirmed: true,
+      no_queued_delivery_confirmed: noQueuedDeliveryConfirmed,
+    },
+    'Failed to resolve the host'
+  );
 
 export const holdPackages = async (
   systemId: number,
@@ -461,21 +709,53 @@ export const searchFleetPackages = async (
   return response.json();
 };
 
-export const bulkUpdatePackages = async (
+export const bulkUpdatePackages = (
   systemIds: number[],
-  packageNames?: string[]
-): Promise<BulkUpdateResponse> => {
-  const response = await apiFetch('/api/backend/packages/bulk/update', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ system_ids: systemIds, package_names: packageNames || null }),
-  });
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(formatApiError(error, 'Failed to bulk update packages'));
-  }
-  return response.json();
-};
+  packageNames?: string[],
+  options: UpdateSubmitOptions = {}
+): Promise<BulkUpdateResponse> =>
+  postUpdate(
+    '/api/backend/packages/bulk/update',
+    {
+      system_ids: systemIds,
+      package_names: packageNames || null,
+      ...submitFields(options),
+      ...(options.maxParallel ? { max_parallel: options.maxParallel } : {}),
+    },
+    'Failed to bulk update packages'
+  );
+
+export interface RebootBatchResult {
+  pause_reason?: string | null;
+  dispatched_count?: number;
+  verified_count?: number;
+  succeeded_count: number;
+  failed_count: number;
+  not_due_count: number;
+  no_due: boolean;
+}
+
+/**
+ * Act on the reboot queue of an operation's execution. Each call handles one
+ * bounded batch of the reboots that are due.
+ */
+/** Ask the hosts again and refresh the reboot queue of an execution. */
+export const reconcileRebootQueue = (executionId: number): Promise<unknown> =>
+  postUpdate(
+    `/api/backend/patch/update-executions/${executionId}/reboots/reconcile`,
+    {},
+    'Failed to reconcile the reboot queue'
+  );
+
+export const runDueReboots = (
+  executionId: number,
+  step: 'dispatch-due' | 'verify-due'
+): Promise<RebootBatchResult> =>
+  postUpdate(
+    `/api/backend/patch/update-executions/${executionId}/reboots/${step}`,
+    {},
+    step === 'dispatch-due' ? 'Failed to send reboots' : 'Failed to verify reboots'
+  );
 
 export const bulkHoldPackages = async (
   systemIds: number[],

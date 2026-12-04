@@ -14,8 +14,15 @@ import pytest
 
 from app.db.models import Credential, Group, Package, PackageUpdate, System
 from app.services.package_service import PackageService
+from tests.helpers.direct_updates import advise, make_policy, route_dispatch_to
 
 UPDATE_OK = {"status": "success", "exit_code": 0, "stdout": "done", "stderr": ""}
+
+
+@pytest.fixture(autouse=True)
+def governed(db, admin_user):
+    """An effective patch policy that lets an update run on confirmation."""
+    return make_policy(db, admin_user)
 
 
 @pytest.fixture
@@ -70,6 +77,7 @@ def host(db, seed_distro, static_group, credentials) -> System:
         )
     )
     db.commit()
+    advise(db, s.id)
     return s
 
 
@@ -129,6 +137,7 @@ def _stub_transport(
         "SSHService",
         lambda db: _FakeSSH(db, probe_result),
     )
+    route_dispatch_to(monkeypatch, lambda db: _FakeSSH(db, probe_result))
 
     def _rescan(self, system_id, refresh=True):
         if versions_change:
@@ -252,7 +261,8 @@ def test_routes_omit_reboot_state_when_nothing_was_verified_changed(
     authed_client, host, monkeypatch, endpoint, body
 ):
     """The package-manager command exited zero but no installed version
-    moved, so nothing was mutated and there is no reboot answer to give."""
+    moved: the host failed to reach the confirmed version, and with nothing
+    mutated there is no reboot answer to give."""
     _stub_transport(monkeypatch, PROBE_POSITIVE, versions_change=False)
 
     res = authed_client.post(
@@ -261,7 +271,8 @@ def test_routes_omit_reboot_state_when_nothing_was_verified_changed(
 
     assert res.status_code == 200, res.text
     payload = res.json()
-    assert payload["status"] == "success"
+    assert payload["status"] == "error"
+    assert "not at the confirmed version" in payload["message"]
     assert payload["packages_updated"] == 0
     assert "reboot_required" not in payload
     assert "reboot_evidence" not in payload

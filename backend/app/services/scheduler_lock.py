@@ -174,6 +174,7 @@ SCHEDULER_JOB_KEYS: Dict[str, SchedulerJobSpec] = {
     "advisory_feed_watchdog": SchedulerJobSpec(key=22, period_seconds=10 * 60),
     "patch_remediation_reconcile": SchedulerJobSpec(key=23, period_seconds=100),
     "patch_remediation_evaluate": SchedulerJobSpec(key=24, period_seconds=14 * 60),
+    "direct_update_reconcile": SchedulerJobSpec(key=25, period_seconds=50),
 }
 
 
