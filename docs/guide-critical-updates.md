@@ -57,8 +57,9 @@ earlier ones are healthy.
 
 For a genuine emergency where waiting for a window is worse than the risk of
 patching now, dispatch without a window binding. Make that an explicit choice
-rather than a policy you forgot to configure, and note that a policy allowing
-automatic reboots without a window can bounce a production host immediately.
+rather than a policy you forgot to configure. Note that Praxis sends a reboot
+only inside a reboot window and has no force option: a policy with no reboot
+window leaves the restart to your own change process.
 
 ## 6. Confirm the fix landed
 
@@ -68,7 +69,8 @@ Do not stop at "the job succeeded".
 - The advisory's per-host applicability moves to `fixed` after the next facts
   refresh.
 - **Update > Update History** records the version transition per host.
-- If the update needed a reboot, confirm the host came back and re-check it.
+- If the update needed a reboot, check that its row in the plan's reboot table
+  is `healthy`.
 
 ## 7. Keep the evidence
 

@@ -84,13 +84,17 @@ require per-window approval. That is a policy decision, not a technical one.</p>
 cleanly:</p>
 <ul>
 <li><strong>Update > Update Plans</strong>, open the execution and filter to failures.</li>
+<li>Praxis sends scheduled reboots inside the reboot window and verifies them on
+its own. Look for failed and held rows in the reboot table of the plan, and use
+its <a href="/help/patch-workflows#reboot-controls">reboot controls</a>.</li>
 <li>Pending reboots that could not be scheduled stay <strong>pending</strong> with a reason
 (<code>window_missing</code>, <code>window_disabled</code>, or <code>window_unusable</code>) rather than
-failing. Fix the window and re-run scheduling; the pending reboots dispatch on
-the next pass with no need to rebuild the plan.</li>
+failing. Fix the window and reconcile the reboot queue.</li>
+<li>Editing a reboot window holds the queued reboots of plans approved with its
+earlier definition. Restore it, or plan and approve the work again.</li>
 <li>A host refused with <code>missing_sudo_method</code> or <code>unknown_sudo_method</code> has a
 credential that does not declare how to escalate. Set a valid escalation
-method on the credential and re-dispatch.</li>
+method on the credential, then re-dispatch or reset the failed reboot.</li>
 </ul>
 <h2 id="6-make-failures-reach-you">6. Make failures reach you</h2>
 <p>Subscribe an alert configuration to <code>job_failed</code> so a failed window does not
@@ -103,8 +107,8 @@ lives on the patch policy.</li>
 <li><strong>A single ring.</strong> One ring is not staging; it is the whole fleet at once.</li>
 <li><strong>A window too short for the fleet.</strong> If waves do not finish, the remainder
 waits for the next opening. Either widen the window or raise the parallelism.</li>
-<li><strong>Automatic reboots with no window.</strong> This will restart a production host as
-soon as a patch needs it.</li>
+<li><strong>A reboot behaviour with no reboot window.</strong> Nothing is scheduled or sent, so
+hosts keep running the old kernel until someone reboots them.</li>
 </ul>
 <h2 id="related">Related</h2>
 <ul>

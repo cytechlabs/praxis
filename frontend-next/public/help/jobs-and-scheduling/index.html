@@ -62,6 +62,7 @@
 <li><strong>Execution</strong> - max parallel, timeout, dependencies on other jobs</li>
 </ol>
 <p>Toggle <code>is_recurring</code> off and the job becomes a one-shot queued for immediate run when you click <strong>Save</strong>.</p>
+<p>Reboots queued by patch update plans are not jobs. A background worker sends and verifies them inside the policy’s reboot window; see <a href="/help/patch-workflows#reboot-scheduling">reboot scheduling</a>.</p>
 <blockquote>
 <p><strong>For OS patching, prefer the patch lifecycle over raw update jobs.</strong> Ad-hoc update jobs run immediately against their target. Staged rings/waves, approvals, reboot control, and rollback come from <strong>Patch Policies</strong> and <strong>Update Plans</strong> - which bind the <strong>Maintenance Windows</strong> you define here. See the <strong>Patch Workflows</strong> help entry.</p>
 </blockquote>

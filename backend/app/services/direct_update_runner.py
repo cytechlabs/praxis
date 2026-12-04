@@ -34,8 +34,10 @@ class BoundedRunner:
         *,
         workers: int = WORKERS,
         limit: int = QUEUE_LIMIT,
+        name: str = "direct-update",
     ) -> None:
         self._job = job
+        self._name = name
         self._workers = workers
         self._limit = limit
         self._queue: Deque[int] = deque()
@@ -60,7 +62,7 @@ class BoundedRunner:
             if self._threads < self._workers:
                 self._threads += 1
                 threading.Thread(
-                    target=self._work, name="direct-update", daemon=True
+                    target=self._work, name=self._name, daemon=True
                 ).start()
             self._changed.notify()
             return True
@@ -83,7 +85,7 @@ class BoundedRunner:
                 self._job(key)
             except Exception as exc:  # pylint: disable=broad-except
                 logger.warning(
-                    "direct update work for plan %s failed: %s", key, type(exc).__name__
+                    "%s work for key %s failed: %s", self._name, key, type(exc).__name__
                 )
             finally:
                 with self._changed:

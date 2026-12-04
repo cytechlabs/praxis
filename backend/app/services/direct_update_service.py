@@ -71,7 +71,12 @@ from . import direct_update_builds as builds
 from . import notification_events
 from . import patch_execution_dispatch_service as dispatch
 from . import patch_execution_service as executions
-from . import patch_policy_service, patch_reboot_dispatch_service, patch_reboot_service
+from . import (
+    patch_policy_service,
+    patch_reboot_batch,
+    patch_reboot_dispatch_service,
+    patch_reboot_service,
+)
 from . import patch_remediation_rules_service as authority
 from . import patch_remediation_service as remediation
 from . import patch_update_plan_service as plans
@@ -3366,11 +3371,18 @@ def _reboot_view(
     queue = f"the reboot queue of execution {row.execution_id}"
     rings = " Later rollout rings wait for this host." if holds_later_rings else ""
     action = None
-    if row.state == "pending" and unknown:
+    if row.decision_code == patch_reboot_service.REBOOT_DECISION_OPERATOR_CANCELED:
+        if holds_later_rings:
+            action = _action(
+                "reboot_canceled",
+                "The reboot batch was canceled, so this host is not rebooted. Later "
+                "rollout rings do not run; cancel the operation to close it.",
+            )
+    elif row.state == "pending" and unknown:
         action = _action(
             "resolve_reboot_evidence",
             "Whether the host needs a reboot is unknown, so none is scheduled. Fix "
-            f"why it cannot answer, then reconcile {queue}.{rings}",
+            f"why it cannot answer, then re-check its evidence in {queue}.{rings}",
         )
     elif row.state == "pending" and scheduling == "window_unset":
         action = _action(
@@ -3398,26 +3410,27 @@ def _reboot_view(
     elif row.state == "scheduled":
         action = _action(
             "dispatch_reboot",
-            f"Send due reboots from {queue} once the scheduled time is reached, "
-            f"while the reboot window is open.{rings}",
+            "Praxis sends this reboot once the scheduled time is reached, while the "
+            f"reboot window is open. It can be changed in {queue}.{rings}",
         )
     elif row.state in ("rebooting", "verifying"):
         action = _action(
             "verify_reboot",
-            f"After the host returns, verify the reboot from {queue}. Verification "
-            f"collects the host's facts as it runs.{rings}",
+            "Praxis verifies this reboot once the grace period has passed, from "
+            f"facts collected from the host. It can be asked now from {queue}.{rings}",
         )
     elif row.state == "failed" and row.started_at is None:
         action = _action(
             "reboot_not_sent",
             "The reboot was refused before anything was sent. Set a valid sudo "
-            f"method on the host's credential, then reconcile {queue}.{rings}",
+            f"method on the host's credential, then reset it in {queue}.{rings}",
         )
     elif row.state == "failed":
         action = _action(
             "reboot_failed",
             "A reboot was sent and it or its verification failed. It is not sent "
-            "again. Check the host."
+            f"again on its own. Check the host, then retry verification in {queue}, "
+            "or reset the reboot once the host shows it never rebooted."
             + (
                 " Later rollout rings do not run; cancel the operation to close it."
                 if holds_later_rings
@@ -3436,6 +3449,9 @@ def _current_hold(
     scheduled time while that is ahead, and now once it has passed."""
     if row is None or row.state != "scheduled" or row.scheduled_for_at is None:
         return None
+    batch = patch_reboot_batch.send_hold(db, execution.id)
+    if batch is not None:
+        return batch
     now = datetime.utcnow()
     due = row.scheduled_for_at <= now
     at = now if due else row.scheduled_for_at + timedelta(seconds=1)

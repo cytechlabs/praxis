@@ -94,6 +94,7 @@ from app.api.routes import (
     patch_executions_router,
     patch_findings_router,
     patch_policies_router,
+    patch_reboot_controls_router,
     patch_remediation_router,
     patch_rings_router,
     patch_update_plans_router,
@@ -737,6 +738,11 @@ def create_app() -> FastAPI:
     # airgap behavior. Real execution lands in later PRA-171 slices.
     app_instance.include_router(
         patch_executions_router,
+        prefix="/patch/update-executions",
+        tags=["patch-update-executions"],
+    )
+    app_instance.include_router(
+        patch_reboot_controls_router,
         prefix="/patch/update-executions",
         tags=["patch-update-executions"],
     )

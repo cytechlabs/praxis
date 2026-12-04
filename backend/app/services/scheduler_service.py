@@ -14,6 +14,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..db.models import Job, JobHistory
 from ..db.session import SessionLocal
+from . import patch_reboot_settings
 from .scheduler_lock import (
     SCHEDULER_JOB_KEYS,
     claim_recurring_tick,
@@ -413,6 +414,13 @@ class SchedulerService:
                 trigger=IntervalTrigger(minutes=1),
                 id="direct_update_reconcile",
                 name="Direct update reconcile",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                self._run_reboot_queue_sweep,
+                trigger=IntervalTrigger(seconds=patch_reboot_settings.SWEEP_SECONDS),
+                id="reboot_queue_sweep",
+                name="Reboot queue sweep",
                 replace_existing=True,
             )
             self.scheduler.add_job(
@@ -918,6 +926,17 @@ class SchedulerService:
             logger.error("Direct update reconcile failed: %s", e)
         finally:
             db.close()
+
+    @_guarded("reboot_queue_sweep")
+    def _run_reboot_queue_sweep(self):
+        """Send due reboots and verify sent ones. The host work runs on the
+        reboot worker's own pool, so a slow host does not hold this job."""
+        from . import patch_reboot_automation
+
+        try:
+            patch_reboot_automation.run_sweep()
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Reboot queue sweep failed: %s", type(e).__name__)
 
     @_guarded("patch_remediation_evaluate")
     def _run_patch_remediation_evaluate(self):

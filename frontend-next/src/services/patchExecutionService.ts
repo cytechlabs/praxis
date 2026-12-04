@@ -173,11 +173,125 @@ export interface RebootQueueSummary {
   reconciliation: RebootReconciliation | null;
 }
 
+export interface RebootHold {
+  code: string;
+  message: string;
+  at?: string;
+}
+
+export interface RebootHistoryEntry {
+  event: string;
+  at: string;
+  old_state: string | null;
+  new_state: string | null;
+  actor_user_id?: number | null;
+  actor_username?: string | null;
+  reason?: string | null;
+  details?: Record<string, unknown> | null;
+}
+
+export interface RebootAcknowledgement {
+  reason: string;
+  actor_username?: string | null;
+  at: string;
+}
+
+/** The controls the backend reports as fitting a reboot row. */
+export type RebootRowAction =
+  | 'dispatch'
+  | 'skip'
+  | 'reschedule'
+  | 'verify'
+  | 'retry_verification'
+  | 'reset'
+  | 'recheck_evidence'
+  | 'acknowledge';
+
+export interface RebootRow {
+  id: number;
+  execution_id: number;
+  system_id_snapshot: number | null;
+  system_hostname_snapshot: string | null;
+  wave_index: number;
+  state: string;
+  reboot_policy_snapshot: string;
+  reboot_required_fact: boolean | null;
+  decision_code: string;
+  decision_details: Record<string, unknown>;
+  scheduled_for_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  transport_kind: string | null;
+  command_snapshot: string | null;
+  exit_signal_kind: string | null;
+  dispatch_details: Record<string, unknown>;
+  verified_at: string | null;
+  verification_details: Record<string, unknown>;
+  attempt_count: number;
+  verification_attempt_count: number;
+  next_verification_at: string | null;
+  verification_deadline_at: string | null;
+  hold: RebootHold | null;
+  acknowledgement: RebootAcknowledgement | null;
+  history: RebootHistoryEntry[];
+  available_actions: RebootRowAction[];
+}
+
+export type RebootBatchState = 'active' | 'paused' | 'canceled';
+
+export interface RebootBatch {
+  state: RebootBatchState;
+  source: 'operator' | 'threshold' | null;
+  reason: string | null;
+  actor_username: string | null;
+  changed_at: string | null;
+  threshold: Record<string, unknown> | null;
+}
+
 export interface RebootQueueRead {
   execution_id: number;
   execution_state: string;
   plan_id: number;
   summary: RebootQueueSummary;
+  rows?: RebootRow[];
+  batch?: RebootBatch | null;
+}
+
+export interface RebootWorkerStatus {
+  last_started_at: string | null;
+  last_succeeded_at: string | null;
+  last_failed_at: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+}
+
+export interface RebootWorkerHealth {
+  healthy: boolean;
+  checked_at: string;
+  sweep_interval_seconds: number;
+  verify_grace_seconds: number;
+  verify_timeout_seconds: number;
+  sweep: RebootWorkerStatus;
+  row_failures: RebootWorkerStatus;
+  backlog: {
+    due: number;
+    overdue: number;
+    held: number;
+    oldest_due_at: string | null;
+    rebooting: number;
+    verification_due: number;
+    failed: number;
+    awaiting_evidence: number;
+    paused_batches: number;
+  };
+}
+
+export interface RebootRowActionResult {
+  action: string;
+  reboot_id: number;
+  state: string;
+  hold: RebootHold | null;
+  queue: RebootQueueRead;
 }
 
 // ---------------------------------------------------------------------------
@@ -356,9 +470,7 @@ export async function getLatestExecutionForPlan(
   return res.json();
 }
 
-/** Reads the reboot queue for one execution. The plan detail surface uses
- * this only for the reconciliation health block, so that an incomplete or
- * failed queue is visible to an operator rather than only in the API. */
+/** Reads the reboot queue for one execution. */
 export async function getExecutionRebootQueue(
   id: number,
 ): Promise<RebootQueueRead> {
@@ -367,6 +479,79 @@ export async function getExecutionRebootQueue(
   );
   await _expect(res, `get reboot queue for execution ${id} failed`);
   return res.json();
+}
+
+export interface PlanRebootExecution {
+  execution_id: number;
+  execution_state: string;
+  started_at: string;
+  summary: RebootQueueSummary;
+  batch: RebootBatch | null;
+}
+
+/** The reboot queue rollup of every execution started for a plan. */
+export async function getPlanRebootExecutions(
+  planId: number,
+): Promise<PlanRebootExecution[]> {
+  const res = await apiFetch(`/api/backend/patch/update-plans/${planId}/reboots`);
+  await _expect(res, `get reboots of plan ${planId} failed`);
+  return (await res.json()).executions ?? [];
+}
+
+/** Whether the background reboot worker is sweeping, and the work waiting. */
+export async function getRebootWorkerHealth(): Promise<RebootWorkerHealth> {
+  const res = await apiFetch(
+    '/api/backend/patch/update-executions/reboots/automation',
+  );
+  await _expect(res, 'get reboot worker health failed');
+  return res.json();
+}
+
+async function _rebootPost<T>(path: string, body: unknown, label: string): Promise<T> {
+  const res = await apiFetch(`/api/backend/patch/update-executions/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  await _expect(res, label);
+  return res.json();
+}
+
+/** Runs one operator control on one reboot. A requested send that did not
+ * happen is reported in `hold`, not as an error. */
+export function runRebootRowAction(
+  executionId: number,
+  rebootId: number,
+  action: RebootRowAction,
+  body: { reason?: string; scheduled_for_at?: string },
+): Promise<RebootRowActionResult> {
+  return _rebootPost(
+    `${executionId}/reboots/${rebootId}/${action.replace(/_/g, '-')}`,
+    body,
+    `reboot ${action.replace(/_/g, ' ')} failed`,
+  );
+}
+
+/** Pauses, resumes or cancels the pending reboots of one execution. */
+export function setRebootBatch(
+  executionId: number,
+  change: 'pause' | 'resume' | 'cancel',
+  reason: string,
+): Promise<{ batch: RebootBatch; queue: RebootQueueRead }> {
+  return _rebootPost(
+    `${executionId}/reboots/${change}`,
+    { reason },
+    `${change} reboots failed`,
+  );
+}
+
+/** Asks the hosts again and refreshes the reboot queue of an execution. */
+export function reconcileExecutionReboots(executionId: number): Promise<RebootQueueRead> {
+  return _rebootPost(
+    `${executionId}/reboots/reconcile`,
+    {},
+    'reboot queue reconcile failed',
+  );
 }
 
 export async function pausePatchUpdateExecution(

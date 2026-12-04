@@ -42,7 +42,6 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.schemas.patch_reboots import (
-    PatchUpdateExecutionRebootRowRead,
     PatchUpdateExecutionRebootSummary,
     PatchUpdatePlanRebootExecutionRef,
     PatchUpdatePlanRebootQueue,
@@ -69,7 +68,6 @@ from app.api.schemas.patch_update_plans import (
 )
 from app.core.auth import get_current_user, require_role
 from app.db.models import (
-    PatchUpdateExecutionReboot,
     PatchUpdatePlan,
     PatchUpdatePlanHost,
     PatchUpdatePlanPreflightSnapshot,
@@ -79,6 +77,8 @@ from app.db.session import get_db
 from app.services import (
     _export_helpers,
     patch_plans_export_service,
+    patch_reboot_batch,
+    patch_reboot_operator_service,
     patch_reboot_service,
     patch_rollback_service,
     patch_update_plan_service,
@@ -1013,35 +1013,6 @@ def export_patch_update_plan(
 # ---------------------------------------------------------------------------
 
 
-def _reboot_row_to_read(row: PatchUpdateExecutionReboot) -> dict:
-    return {
-        "id": row.id,
-        "execution_id": row.execution_id,
-        "execution_host_id": row.execution_host_id,
-        "plan_id_snapshot": row.plan_id_snapshot,
-        "system_id_snapshot": row.system_id_snapshot,
-        "system_hostname_snapshot": row.system_hostname_snapshot,
-        "wave_index": row.wave_index,
-        "state": row.state,
-        "reboot_policy_snapshot": row.reboot_policy_snapshot,
-        "reboot_window_id_snapshot": row.reboot_window_id_snapshot,
-        "reboot_required_fact": row.reboot_required_fact,
-        "decision_code": row.decision_code,
-        "decision_details": dict(row.decision_details or {}),
-        "scheduled_for_at": utc_iso(row.scheduled_for_at),
-        "started_at": utc_iso(row.started_at),
-        "completed_at": utc_iso(row.completed_at),
-        "transport_kind": row.transport_kind,
-        "command_snapshot": row.command_snapshot,
-        "exit_signal_kind": row.exit_signal_kind,
-        "dispatch_details": dict(row.dispatch_details or {}),
-        "verified_at": utc_iso(row.verified_at),
-        "verification_details": dict(row.verification_details or {}),
-        "created_at": utc_iso(row.created_at),
-        "updated_at": utc_iso(row.updated_at),
-    }
-
-
 @router.get(
     "/{plan_id}/reboots",
     response_model=PatchUpdatePlanRebootQueue,
@@ -1087,6 +1058,7 @@ def get_patch_update_plan_reboot_queue(
             execution_state=e.state,
             started_at=utc_iso(e.started_at),
             completed_at=utc_iso(e.completed_at),
+            batch=patch_reboot_batch.view(patch_reboot_batch.control_for(db, e.id)),
             summary=PatchUpdateExecutionRebootSummary(
                 **patch_reboot_service.build_reboot_summary(
                     execution_summaries.get(e.id, []),
@@ -1104,9 +1076,9 @@ def get_patch_update_plan_reboot_queue(
         "plan_state": plan.state,
         "summary": PatchUpdateExecutionRebootSummary(**summary),
         "executions": execution_refs,
-        "rows": [
-            PatchUpdateExecutionRebootRowRead(**_reboot_row_to_read(r)) for r in rows
-        ],
+        "rows": patch_reboot_operator_service.row_views(
+            db, rows, {e.id: e.state for e in executions}
+        ),
     }
 
 

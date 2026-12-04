@@ -3007,6 +3007,10 @@ class PatchUpdatePlan(Base):  # pylint: disable=too-few-public-methods
     request_snapshot = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # The reboot window, by id and definition, that approval of the plan covers.
+    # Null where the plan has none or its approval did not record it; no reboot
+    # is sent on the strength of such a plan.
+    approval_reboot_window = Column(JSONB(none_as_null=True), nullable=True)
     block_reasons = Column(
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
@@ -3742,6 +3746,22 @@ class PatchUpdateExecutionReboot(Base):  # pylint: disable=too-few-public-method
     verification_details = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # Reboot commands claimed for sending and verification probes run over the
+    # row's whole life, including those before an operator reset.
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    verification_attempt_count = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Until the deadline an unanswered or unproven verification is tried again.
+    verification_deadline_at = Column(DateTime, nullable=True)
+    next_verification_at = Column(DateTime, nullable=True)
+    # When the background worker last considered the row, so held rows take
+    # turns and never starve the rows behind them.
+    last_automation_at = Column(DateTime, nullable=True)
+    # Bounded, ordered record of sends, verifications and operator actions.
+    history = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -3792,6 +3812,85 @@ class PatchUpdateExecutionReboot(Base):  # pylint: disable=too-few-public-method
             "ix_patch_update_execution_reboots_plan",
             "plan_id_snapshot",
         ),
+        Index(
+            "ix_patch_update_execution_reboots_state_due",
+            "state",
+            "scheduled_for_at",
+        ),
+    )
+
+
+class PatchRebootBatchControl(Base):  # pylint: disable=too-few-public-methods
+    """Pause or cancellation of one execution's pending reboots. An execution
+    with no row is active."""
+
+    __tablename__ = "patch_reboot_batch_controls"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    execution_id = Column(
+        Integer,
+        ForeignKey("patch_update_executions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    state = Column(String(16), nullable=False)
+    source = Column(String(16), nullable=False)
+    reason = Column(Text, nullable=False)
+    actor_user_id = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_username = Column(String(255), nullable=True)
+    # The attempts, by row id, whose verdicts an operator accepted when
+    # resuming, so the same ones do not pause the batch again.
+    acknowledged_attempts = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    details = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    changed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("execution_id", name="uq_patch_reboot_batch_controls_exec"),
+        CheckConstraint(
+            "state IN ('active', 'paused', 'canceled')",
+            name="patch_reboot_batch_controls_state_vocab",
+        ),
+        CheckConstraint(
+            "source IN ('operator', 'threshold')",
+            name="patch_reboot_batch_controls_source_vocab",
+        ),
+    )
+
+
+class PatchRebootWorkerStatus(Base):  # pylint: disable=too-few-public-methods
+    """Health of one part of the background reboot worker, shared by every
+    backend process."""
+
+    __tablename__ = "patch_reboot_worker_status"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    name = Column(String(32), nullable=False)
+    last_started_at = Column(DateTime, nullable=True)
+    last_succeeded_at = Column(DateTime, nullable=True)
+    last_failed_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    consecutive_failures = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_report = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uq_patch_reboot_worker_status_name"),
     )
 
 

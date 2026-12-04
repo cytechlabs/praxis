@@ -1,75 +1,63 @@
-"""Patch reboot verification service (PRA-172 slice 4).
+"""Patch reboot verification service.
 
-Post-reboot health verification on top of the Slice 1-3 reboot
-queue substrate. Walks ``rebooting`` rows whose dispatch
-``started_at`` is at least a configured grace period in the past
-and runs a bounded SSH health probe to prove the host actually
-came back. Successful verification flips the row from
-``rebooting`` to ``healthy``; terminal verification failures flip
-to ``failed`` with structured reason codes.
+Proves from the host itself whether a sent reboot happened. A ``rebooting`` row
+is claimed as ``verifying``, probed over SSH, and ends ``healthy`` or
+``failed`` with a structured reason. :func:`verify_reboot` is the only path by
+which a row is judged.
 
-Slice 4 deliberately stops before dependent-wave continuation,
-rollback / power-cycle fallback, agent-transport verification,
-and background scheduling daemons.
+Health probe (SSH only; replaced by a fake in tests):
 
-Health probe (SSH-only by spec lock; mocked in tests):
+1. **Reachability** - a benign ``true`` command confirms the host accepts SSH
+   sessions again.
+2. **Reboot evidence** - the host's facts are collected afresh and compared
+   with the facts recorded just before the send. A different running kernel,
+   an uptime counter that restarted, or a boot that began after the send are
+   proof. Reachability alone never is, and a missing baseline can prove
+   nothing.
 
-1. **Reachability** — issues a benign ``true`` command via
-   :class:`SSHTransport` to confirm the host accepts SSH sessions
-   again. Failures here are mapped to ``reachability_failed``
-   (transport unavailable / connection refused) or
-   ``probe_timeout`` (asyncio.TimeoutError) or
-   ``transport_error`` (other ``TransportError`` from the SSH
-   layer).
-2. **Reboot evidence** - collects host facts afresh where the SSH
-   reachability probe was successful, and compares
-   ``uptime_seconds`` / ``kernel_version`` against the pre-reboot
-   snapshot the Slice 3 dispatcher recorded in
-   ``dispatch_details.pre_reboot_facts``. Successful evidence
-   means either ``post_reboot_uptime < pre_reboot_uptime`` (the
-   uptime counter reset) or ``kernel_version`` differs (a
-   kernel-update reboot). Absent reboot evidence is
-   ``no_reboot_evidence`` — failure, not silent.
+The background worker and the per-host control verify patiently: until the
+row's deadline, an unreachable host or one that does not yet show a new boot
+returns the row to ``rebooting`` and is asked again. The batch endpoint judges
+each due row once, as it always has.
 
-PRA-172 Slice 4a: reachability alone is NOT proof of
-reboot. The verifier requires explicit reboot evidence
-(``uptime_seconds`` reset OR ``kernel_version`` change) to mark
-a row ``healthy``. Missing pre-reboot facts baseline → structured
-``no_baseline`` failure; reachable + matching post-reboot facts
-→ structured ``no_reboot_evidence`` failure. An approved policy
-override that allows reachability-only verification is reserved
-for a later slice.
+The background worker takes its claim only once the grace period and the stored
+retry time have passed. An operator may ask sooner.
 
-Audit events: reuses the Slice 3 reserved codes
-``patch_update_execution_reboot.verification_passed`` and
-``.verification_failed``. Both emit via ``safe_emit`` no ``db=``
-per ``feedback_safe_emit_session_boundary``.
+Verifying only reads the host. A row left ``verifying`` by a process that
+stopped is returned to ``rebooting`` and verified again; nothing is resent.
 
-Reboot-wave failure threshold: applies to verification failures
-within a single batch using the execution's
-``failure_threshold_percent`` — matches Slice 3 dispatch-pause
-semantics.
+Audit events: ``patch_update_execution_reboot.verification_passed`` and
+``.verification_failed``, via ``safe_emit`` after the row is committed.
+
+Terminal failures count against the execution's failure threshold; exceeding it
+pauses the reboot batch, in the transaction that records the failure.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..db.models import PatchUpdateExecution, PatchUpdateExecutionReboot, System
-from . import patch_reboot_service, transport_control
+from . import (
+    patch_reboot_batch,
+    patch_reboot_service,
+    patch_reboot_settings,
+    transport_control,
+)
 from .audit_event_service import safe_emit
 from .patch_reboot_dispatch_service import (
     AUDIT_REBOOT_VERIFICATION_FAILED,
     AUDIT_REBOOT_VERIFICATION_PASSED,
-    _resolve_failure_threshold,
-    _threshold_breach_context,
+    AUTOMATIC_ACTOR,
+    TRIGGER_AUTOMATIC,
+    TRIGGER_OPERATOR,
     collect_fresh_facts,
 )
 from .patch_reboot_service import (
@@ -78,9 +66,9 @@ from .patch_reboot_service import (
     REBOOT_STATE_REBOOTING,
     REBOOT_STATE_VERIFYING,
     PatchUpdateRebootError,
+    append_history,
     utc_iso,
 )
-from .scheduler_lock import claim_scheduler_job
 
 logger = logging.getLogger(__name__)
 
@@ -97,24 +85,24 @@ VERIFY_REASON_TRANSPORT_ERROR = "transport_error"
 VERIFY_REASON_SYSTEM_DELETED = "system_deleted"
 VERIFY_REASON_UPTIME_RESET = "uptime_reset"
 VERIFY_REASON_KERNEL_CHANGED = "kernel_changed"
-# PRA-172 Slice 4a: missing pre-reboot facts baseline
-# is a structured FAILURE, not a success. Reachability alone is
-# not proof the host actually rebooted — if the dispatcher
-# couldn't snapshot pre-reboot facts (no HostFacts row at
-# dispatch time), the verifier has no way to prove evidence and
-# must record the gap as a terminal failure so operators can
-# investigate / re-establish the facts baseline.
+VERIFY_REASON_BOOT_TIME_CHANGED = "boot_time_changed"
+# Without facts from before the send there is nothing to compare against, so the
+# row cannot be proven healthy.
 VERIFY_REASON_NO_BASELINE = "no_baseline"
 
+# Failures that a host still on its way back can produce.
+RETRYABLE_REASONS = frozenset(
+    {
+        VERIFY_REASON_REACHABILITY_FAILED,
+        VERIFY_REASON_NO_REBOOT_EVIDENCE,
+        VERIFY_REASON_PROBE_TIMEOUT,
+        VERIFY_REASON_TRANSPORT_ERROR,
+    }
+)
 
-# Default grace period between dispatch start and verification
-# probe. A reboot needs at least a few seconds for sshd to die,
-# the kernel to come back up, and the host's sshd to listen again.
-# 60 seconds is a conservative default that operator policy can
-# override in a later slice; the verifier currently sources this
-# from the Slice 4 default rather than a per-policy column to keep
-# the slice scoped.
-DEFAULT_GRACE_SECONDS = 60
+# Two estimates of when one boot began agree to within this, allowing for the
+# time a facts collection takes.
+BOOT_ESTIMATE_TOLERANCE_SECONDS = 60
 
 
 PAUSE_REASON_REBOOT_VERIFY_THRESHOLD_EXCEEDED = (
@@ -135,7 +123,7 @@ class RebootHealthProbeResult:
     returned a benign command (i.e. ``transport.run_command(["true"])``
     succeeded). ``post_reboot_facts`` carries the fresh facts the
     verifier compares against the pre-reboot snapshot; the dict
-    keys match :func:`patch_reboot_dispatch_service._capture_pre_reboot_facts`.
+    keys match :func:`patch_reboot_dispatch_service.collect_fresh_facts`.
     A probe that hit the host but couldn't refresh facts returns
     ``reachable=True`` with ``post_reboot_facts={}``.
 
@@ -262,8 +250,46 @@ class RebootVerifyBatchSummary:
 # ---------------------------------------------------------------------------
 
 
+def _boot_instant(facts: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    """When the boot a facts reading describes began, in naive UTC."""
+    if not facts:
+        return None
+    uptime, collected = facts.get("uptime_seconds"), facts.get("collected_at")
+    if not isinstance(uptime, int) or not isinstance(collected, str):
+        return None
+    try:
+        at = datetime.fromisoformat(collected.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is not None:
+        at = at.astimezone(timezone.utc).replace(tzinfo=None)
+    return at - timedelta(seconds=uptime)
+
+
+def proves_not_rebooted(
+    pre: Optional[Dict[str, Any]],
+    post: Optional[Dict[str, Any]],
+    *,
+    sent_at: datetime,
+) -> bool:
+    """Whether ``post`` shows that the host is still on the boot ``pre`` was read
+    from: the same kernel, and a boot that began before the send."""
+    before, after = _boot_instant(pre), _boot_instant(post)
+    if before is None or after is None:
+        return False
+    if (pre or {}).get("kernel_version") != (post or {}).get("kernel_version"):
+        return False
+    return (
+        after < sent_at
+        and post["uptime_seconds"] >= pre["uptime_seconds"]
+        and abs((after - before).total_seconds()) <= BOOT_ESTIMATE_TOLERANCE_SECONDS
+    )
+
+
 def _evaluate_reboot_evidence(
-    pre: Dict[str, Any], post: Dict[str, Any]
+    pre: Dict[str, Any],
+    post: Dict[str, Any],
+    sent_at: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Compare pre- and post-reboot fact snapshots.
 
@@ -342,6 +368,25 @@ def _evaluate_reboot_evidence(
         return {
             "rebooted": True,
             "reason": VERIFY_REASON_UPTIME_RESET,
+            "pre_uptime_seconds": pre_uptime,
+            "post_uptime_seconds": post_uptime,
+            "pre_kernel_version": pre_kernel,
+            "post_kernel_version": post_kernel,
+        }
+
+    # A host that had been up only briefly can pass its old uptime before it is
+    # asked. Its boot still began later than the one before the send.
+    before, after = _boot_instant(pre), _boot_instant(post)
+    if (
+        sent_at is not None
+        and before is not None
+        and after is not None
+        and (after - before).total_seconds() > BOOT_ESTIMATE_TOLERANCE_SECONDS
+        and after >= sent_at
+    ):
+        return {
+            "rebooted": True,
+            "reason": VERIFY_REASON_BOOT_TIME_CHANGED,
             "pre_uptime_seconds": pre_uptime,
             "post_uptime_seconds": post_uptime,
             "pre_kernel_version": pre_kernel,
@@ -446,13 +491,16 @@ def _not_due_rebooting_count(
     )
 
 
-# Held for as long as one process is verifying one reboot row. The database
-# releases it if that process dies.
-_VERIFY_CLAIM_NAMESPACE = 0x5056
-
-
-def _verify_claim(row_id: int) -> contextlib.AbstractContextManager:
-    return claim_scheduler_job(row_id, namespace=_VERIFY_CLAIM_NAMESPACE)
+def automatic_due(now: datetime) -> tuple:
+    """When the background worker may ask the host of a ``rebooting`` row: once
+    the grace period since the send has passed and no sooner than the stored
+    time of its next attempt."""
+    row = PatchUpdateExecutionReboot
+    sent_before = now - timedelta(seconds=patch_reboot_settings.grace_seconds())
+    return (
+        row.started_at <= sent_before,
+        or_(row.next_verification_at.is_(None), row.next_verification_at <= now),
+    )
 
 
 def release_abandoned_claims(db: Session, execution_id: Optional[int] = None) -> int:
@@ -466,20 +514,28 @@ def release_abandoned_claims(db: Session, execution_id: Optional[int] = None) ->
         query = query.filter(PatchUpdateExecutionReboot.execution_id == execution_id)
     released = 0
     for row_id in [found[0] for found in query.all()]:
-        with _verify_claim(row_id) as abandoned:
+        with patch_reboot_service.claim_reboot_row(row_id) as abandoned:
             if not abandoned:
                 continue
-            released += (
+            row = (
                 db.query(PatchUpdateExecutionReboot)
                 .filter(
                     PatchUpdateExecutionReboot.id == row_id,
                     PatchUpdateExecutionReboot.state == REBOOT_STATE_VERIFYING,
                 )
-                .update(
-                    {PatchUpdateExecutionReboot.state: REBOOT_STATE_REBOOTING},
-                    synchronize_session="fetch",
-                )
+                .with_for_update()
+                .populate_existing()
+                .first()
             )
+            if row is not None:
+                row.state = REBOOT_STATE_REBOOTING
+                append_history(
+                    row,
+                    "verification_interrupted",
+                    at=datetime.utcnow(),
+                    old_state=REBOOT_STATE_VERIFYING,
+                )
+                released += 1
             db.commit()
     return released
 
@@ -497,6 +553,267 @@ def _resolve_probe(
     return _impl
 
 
+@dataclass
+class RebootVerifyRequest:
+    """Who is asking for verification, and how a failed attempt is taken."""
+
+    probe: RebootHealthProbeCallable
+    clock: Callable[[], datetime]
+    # Whether an attempt before the deadline may be tried again.
+    patient: bool
+    automatic: bool = False
+    actor_user_id: Optional[int] = None
+    actor_username: Optional[str] = None
+    actor_ip: Optional[str] = None
+
+
+def build_verify_request(
+    db: Session,
+    *,
+    clock: Callable[[], datetime],
+    patient: bool,
+    health_check_callable: Optional[RebootHealthProbeCallable] = None,
+    automatic: bool = False,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+) -> RebootVerifyRequest:
+    return RebootVerifyRequest(
+        probe=_resolve_probe(db, health_check_callable),
+        clock=clock,
+        patient=patient,
+        automatic=automatic,
+        actor_user_id=actor_user_id,
+        actor_username=AUTOMATIC_ACTOR if automatic else actor_username,
+        actor_ip=actor_ip,
+    )
+
+
+def _probe_row(
+    db: Session, row: PatchUpdateExecutionReboot, request: RebootVerifyRequest
+) -> tuple:
+    pre_facts = (row.dispatch_details or {}).get("pre_reboot_facts") or {}
+    sent_at = row.started_at
+    system: Optional[System] = None
+    if row.system_id_snapshot is not None:
+        system = db.query(System).filter(System.id == row.system_id_snapshot).first()
+    if system is None:
+        result = RebootHealthProbeResult(
+            reachable=False,
+            reason=VERIFY_REASON_SYSTEM_DELETED,
+            error=f"system id={row.system_id_snapshot} no longer exists",
+        )
+    else:
+        try:
+            result = request.probe(system, pre_facts)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(
+                "reboot health_check_callable raised for row=%d: %s",
+                row.id,
+                type(exc).__name__,
+            )
+            db.rollback()
+            result = RebootHealthProbeResult(
+                reachable=False,
+                reason=VERIFY_REASON_TRANSPORT_ERROR,
+                error=str(exc),
+            )
+    if result.reachable:
+        evidence = _evaluate_reboot_evidence(
+            pre_facts, result.post_reboot_facts, sent_at
+        )
+    else:
+        evidence = {
+            "rebooted": False,
+            "reason": result.reason or VERIFY_REASON_REACHABILITY_FAILED,
+            "error": result.error,
+        }
+    return result, evidence
+
+
+@dataclass
+class RebootVerifyOutcome:
+    host: RebootVerifyHostOutcome
+    threshold_pause: Optional[Dict[str, Any]] = None
+
+
+def verify_reboot(
+    db: Session, row_id: int, request: RebootVerifyRequest
+) -> Optional[RebootVerifyOutcome]:
+    """Verify one ``rebooting`` row. Returns ``None`` when another process has it,
+    it is no longer waiting for verification or, for the background worker, it is
+    not yet due."""
+    with patch_reboot_service.claim_reboot_row(row_id) as held:
+        if not held:
+            return None
+        # ``rebooting`` -> ``verifying``. The conditional UPDATE keeps two
+        # verifications of one row from both probing it.
+        due = automatic_due(request.clock()) if request.automatic else ()
+        claimed = (
+            db.query(PatchUpdateExecutionReboot)
+            .filter(
+                PatchUpdateExecutionReboot.id == row_id,
+                PatchUpdateExecutionReboot.state == REBOOT_STATE_REBOOTING,
+                *due,
+            )
+            .update(
+                {
+                    PatchUpdateExecutionReboot.state: REBOOT_STATE_VERIFYING,
+                    PatchUpdateExecutionReboot.verification_attempt_count: (
+                        PatchUpdateExecutionReboot.verification_attempt_count + 1
+                    ),
+                },
+                synchronize_session=False,
+            )
+        )
+        db.commit()
+        if claimed == 0:
+            return None
+        db.expire_all()
+        row = db.get(PatchUpdateExecutionReboot, row_id)
+        probe_result, evidence = _probe_row(db, row, request)
+        return _record_verification(db, row, probe_result, evidence, request)
+
+
+def _record_verification(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    probe_result: RebootHealthProbeResult,
+    evidence: Dict[str, Any],
+    request: RebootVerifyRequest,
+) -> RebootVerifyOutcome:
+    now = request.clock()
+    success = bool(evidence.get("rebooted"))
+    reason = evidence.get("reason")
+    deadline = row.verification_deadline_at or (
+        (row.started_at or now)
+        + timedelta(seconds=patch_reboot_settings.timeout_seconds())
+    )
+    again = (
+        not success
+        and request.patient
+        and reason in RETRYABLE_REASONS
+        and now < deadline
+    )
+    details = {
+        "reachable": probe_result.reachable,
+        "attempts": probe_result.attempts,
+        "verified_at": utc_iso(now),
+        "reason": reason,
+        "evidence": evidence,
+        "error": probe_result.error,
+        "trigger": TRIGGER_AUTOMATIC if request.automatic else TRIGGER_OPERATOR,
+    }
+    if row.exit_signal_kind is None:
+        # The send was claimed and no result was ever recorded for it.
+        details["dispatch_result"] = "not_recorded"
+    if again:
+        row.verification_deadline_at = deadline
+        row.state = REBOOT_STATE_REBOOTING
+        row.next_verification_at = min(
+            now + timedelta(seconds=patch_reboot_settings.VERIFY_RETRY_SECONDS),
+            deadline,
+        )
+        row.verification_details = {**details, "pending": True}
+        db.commit()
+        return RebootVerifyOutcome(_host_outcome(row, reason))
+
+    # The verdict is stored with the execution held, as every claim is, so a
+    # failure and the pause it calls for reach senders together.
+    db.commit()
+    execution = patch_reboot_batch.lock_execution(db, row.execution_id)
+    db.refresh(row, with_for_update=True)
+    row.verification_deadline_at = deadline
+    row.state = REBOOT_STATE_HEALTHY if success else REBOOT_STATE_FAILED
+    row.verified_at = now
+    row.completed_at = now
+    row.next_verification_at = None
+    row.verification_details = details
+    append_history(
+        row,
+        "verification_passed" if success else "verification_failed",
+        at=now,
+        old_state=REBOOT_STATE_VERIFYING,
+        actor_user_id=request.actor_user_id,
+        actor_username=request.actor_username,
+        details={"reason": reason},
+    )
+    breach = None
+    if success:
+        db.commit()
+    else:
+        breach = patch_reboot_batch.commit_failure(db, execution, now=now)
+
+    extra = {"reason": reason, "trigger": details["trigger"]}
+    if "dispatch_result" in details:
+        # No send event was written, so this one says who the send was for.
+        sent = row.dispatch_details or {}
+        extra["dispatch_result"] = details["dispatch_result"]
+        extra["send"] = {
+            key: sent[key]
+            for key in ("trigger", "authorized_by", "reason")
+            if key in sent
+        }
+    _emit_audit(
+        action=(
+            AUDIT_REBOOT_VERIFICATION_PASSED
+            if success
+            else AUDIT_REBOOT_VERIFICATION_FAILED
+        ),
+        row=row,
+        actor_user_id=request.actor_user_id,
+        actor_username=request.actor_username,
+        actor_ip=request.actor_ip,
+        extra=extra,
+    )
+    # One notification per row that reaches a verdict.
+    from . import notification_events
+
+    notification_events.emit_patch_reboot_completed(
+        db,
+        execution_id=row.execution_id,
+        system_id=row.system_id_snapshot,
+        system_hostname=row.system_hostname_snapshot,
+        state=row.state,
+    )
+    if success:
+        from . import direct_update_service
+
+        direct_update_service.reboots_verified(db, row.execution)
+    return RebootVerifyOutcome(_host_outcome(row, reason), threshold_pause=breach)
+
+
+def _host_outcome(
+    row: PatchUpdateExecutionReboot, reason: Optional[str]
+) -> RebootVerifyHostOutcome:
+    return RebootVerifyHostOutcome(
+        execution_reboot_id=row.id,
+        execution_host_id=row.execution_host_id,
+        system_id=row.system_id_snapshot,
+        state=row.state,
+        reason=reason,
+    )
+
+
+def _batch_breach(
+    execution: PatchUpdateExecution, failed: int, attempted: int
+) -> Optional[Dict[str, Any]]:
+    """Whether this batch's own failures exceed the execution's threshold."""
+    threshold = execution.failure_threshold_percent
+    if threshold is None or not 0 <= threshold <= 100 or not attempted:
+        return None
+    percent = (failed * 100) // attempted
+    if percent <= threshold:
+        return None
+    return {
+        "code": PAUSE_REASON_REBOOT_VERIFY_THRESHOLD_EXCEEDED,
+        "failure_threshold_percent": threshold,
+        "failed_count": failed,
+        "attempted_count": attempted,
+        "observed_failure_percent": percent,
+    }
+
+
 def verify_due_reboots(
     db: Session,
     execution_id: int,
@@ -505,23 +822,21 @@ def verify_due_reboots(
     actor_username: Optional[str] = None,
     actor_ip: Optional[str] = None,
     now: Optional[datetime] = None,
-    grace_seconds: int = DEFAULT_GRACE_SECONDS,
+    grace_seconds: Optional[int] = None,
     health_check_callable: Optional[RebootHealthProbeCallable] = None,
     max_verify: Optional[int] = None,
 ) -> RebootVerifyBatchSummary:
-    """Verify one bounded batch of due ``rebooting`` reboot rows.
+    """Verify one bounded batch of due ``rebooting`` reboot rows for an operator,
+    judging each of them once.
 
-    Walks rows in state ``rebooting`` whose ``started_at`` is at
-    least ``grace_seconds`` in the past, atomically claims each
-    via ``rebooting`` → ``verifying``, runs the SSH health probe,
-    and transitions to ``healthy`` (success) or ``failed`` (terminal
-    verification failure). Failures count against the reboot-wave
-    failure threshold; on breach the batch stops mid-verify and
-    the summary carries the structured ``threshold_pause`` context.
+    Walks rows in state ``rebooting`` whose ``started_at`` is at least
+    ``grace_seconds`` (the configured grace period when omitted) in the past.
+    On breach of the execution's failure threshold within the batch it stops
+    and the summary carries the ``threshold_pause`` context.
 
-    The parent execution is terminal, or running or paused with
-    completed waves. A row left ``verifying`` by a verifier that stopped is
-    taken up again.
+    The parent execution is terminal, or running or paused with completed
+    waves. A row left ``verifying`` by a verifier that stopped is taken up
+    again.
     """
     execution = (
         db.query(PatchUpdateExecution)
@@ -532,11 +847,11 @@ def verify_due_reboots(
         raise PatchUpdateRebootError(
             f"patch update execution id={execution_id} not found"
         )
-    patch_reboot_service.require_reboot_phase(
-        db, execution, open_states=("running", "paused"), action="verify reboots"
-    )
+    require_verify_phase(db, execution)
 
     current_now = now or datetime.utcnow()
+    if grace_seconds is None:
+        grace_seconds = patch_reboot_settings.grace_seconds()
     summary = RebootVerifyBatchSummary(execution_id=execution_id)
     release_abandoned_claims(db, execution_id)
 
@@ -555,158 +870,36 @@ def verify_due_reboots(
         if max_verify is not None
         else (execution.max_parallel_per_wave or len(due_rows))
     )
-    batch = due_rows[:bound]
-    threshold_pct = _resolve_failure_threshold(execution)
-    probe = _resolve_probe(db, health_check_callable)
+    request = build_verify_request(
+        db,
+        clock=lambda: current_now,
+        patient=False,
+        health_check_callable=health_check_callable,
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        actor_ip=actor_ip,
+    )
 
-    attempted = 0
-    failed = 0
-
-    for row in batch:
-        with _verify_claim(row.id) as held:
-            if not held:
-                continue
-            # Atomic claim: ``rebooting`` -> ``verifying``. Conditional
-            # UPDATE ensures concurrent verify-due calls cannot
-            # double-probe the same row. The first UPDATE that affects
-            # 1 row wins; losing callers see 0 affected rows and skip.
-            claimed = (
-                db.query(PatchUpdateExecutionReboot)
-                .filter(
-                    PatchUpdateExecutionReboot.id == row.id,
-                    PatchUpdateExecutionReboot.state == REBOOT_STATE_REBOOTING,
-                )
-                .update(
-                    {PatchUpdateExecutionReboot.state: REBOOT_STATE_VERIFYING},
-                    synchronize_session=False,
-                )
-            )
-            db.commit()
-            if claimed == 0:
-                continue
-            db.refresh(row)
-
-            attempted += 1
-            pre_facts = (row.dispatch_details or {}).get("pre_reboot_facts") or {}
-
-            # Fetch the System ORM row from the snapshot id. None means
-            # the host was deleted after the reboot dispatch, which is
-            # a structured failure, not a crash.
-            system: Optional[System] = None
-            if row.system_id_snapshot is not None:
-                system = (
-                    db.query(System).filter(System.id == row.system_id_snapshot).first()
-                )
-
-            if system is None:
-                probe_result = RebootHealthProbeResult(
-                    reachable=False,
-                    reason=VERIFY_REASON_SYSTEM_DELETED,
-                    error=f"system id={row.system_id_snapshot} no longer exists",
-                )
-            else:
-                try:
-                    probe_result = probe(system, pre_facts)
-                except Exception as exc:  # pylint: disable=broad-except
-                    logger.warning(
-                        "reboot health_check_callable raised for row=%d: %s",
-                        row.id,
-                        exc,
-                    )
-                    probe_result = RebootHealthProbeResult(
-                        reachable=False,
-                        reason=VERIFY_REASON_TRANSPORT_ERROR,
-                        error=str(exc),
-                    )
-
-            # Build the structured verification result.
-            if probe_result.reachable:
-                evidence = _evaluate_reboot_evidence(
-                    pre_facts, probe_result.post_reboot_facts
-                )
-                rebooted = bool(evidence.get("rebooted"))
-            else:
-                rebooted = False
-                evidence = {
-                    "rebooted": False,
-                    "reason": probe_result.reason or VERIFY_REASON_REACHABILITY_FAILED,
-                    "error": probe_result.error,
-                }
-
-            success = rebooted
-            new_state = REBOOT_STATE_HEALTHY if success else REBOOT_STATE_FAILED
-            row.state = new_state
-            row.verified_at = current_now
-            row.completed_at = current_now
-            row.verification_details = {
-                "reachable": probe_result.reachable,
-                "attempts": probe_result.attempts,
-                "verified_at": utc_iso(current_now),
-                "reason": evidence.get("reason"),
-                "evidence": evidence,
-                "error": probe_result.error,
-            }
-            db.commit()
-
-            if success:
-                _emit_audit(
-                    action=AUDIT_REBOOT_VERIFICATION_PASSED,
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    actor_username=actor_username,
-                    actor_ip=actor_ip,
-                    extra={"reason": evidence.get("reason")},
-                )
-                summary.succeeded_count += 1
-            else:
-                _emit_audit(
-                    action=AUDIT_REBOOT_VERIFICATION_FAILED,
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    actor_username=actor_username,
-                    actor_ip=actor_ip,
-                    extra={"reason": evidence.get("reason")},
-                )
-                summary.failed_count += 1
-                failed += 1
-            # PRA-178 Slice 3: emit patch.reboot_completed beside the
-            # verification audit. Fires once per row's terminal verify
-            # transition (healthy or failed).
-            from . import notification_events
-
-            notification_events.emit_patch_reboot_completed(
-                db,
-                execution_id=row.execution_id,
-                system_id=row.system_id_snapshot,
-                system_hostname=row.system_hostname_snapshot,
-                state=new_state,
-            )
-
-            summary.verified_count += 1
-            summary.host_outcomes.append(
-                RebootVerifyHostOutcome(
-                    execution_reboot_id=row.id,
-                    execution_host_id=row.execution_host_id,
-                    system_id=row.system_id_snapshot,
-                    state=new_state,
-                    reason=evidence.get("reason"),
-                )
-            )
-
-            breach = _threshold_breach_context(threshold_pct, failed, attempted)
-            if breach is not None:
-                # Override the dispatch breach code with a verify-
-                # specific marker so the operator UI can render the
-                # right phase.
-                breach = dict(breach)
-                breach["code"] = PAUSE_REASON_REBOOT_VERIFY_THRESHOLD_EXCEEDED
-                summary.pause_reason = PAUSE_REASON_REBOOT_VERIFY_THRESHOLD_EXCEEDED
-                summary.threshold_pause = breach
-                break
-
-    if summary.succeeded_count:
-        from . import direct_update_service
-
-        direct_update_service.reboots_verified(db, execution)
+    for row_id in [row.id for row in due_rows[:bound]]:
+        outcome = verify_reboot(db, row_id, request)
+        if outcome is None:
+            continue
+        summary.verified_count += 1
+        if outcome.host.state == REBOOT_STATE_HEALTHY:
+            summary.succeeded_count += 1
+        else:
+            summary.failed_count += 1
+        summary.host_outcomes.append(outcome.host)
+        breach = _batch_breach(execution, summary.failed_count, summary.verified_count)
+        if breach is not None:
+            summary.pause_reason = PAUSE_REASON_REBOOT_VERIFY_THRESHOLD_EXCEEDED
+            summary.threshold_pause = breach
+            break
 
     return summary
+
+
+def require_verify_phase(db: Session, execution: PatchUpdateExecution) -> None:
+    patch_reboot_service.require_reboot_phase(
+        db, execution, open_states=("running", "paused"), action="verify reboots"
+    )

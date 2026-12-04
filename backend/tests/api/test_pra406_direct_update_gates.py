@@ -38,6 +38,7 @@ from app.services import patch_execution_dispatch_service as dispatch
 from app.services import (
     patch_execution_service,
     patch_reboot_dispatch_service,
+    patch_reboot_service,
     patch_reboot_verify_service,
     ssh_service,
     transport_control,
@@ -630,7 +631,7 @@ def test_a_verification_that_stopped_part_way_is_taken_up_again(
 
     # A verifier that is still at work keeps its row.
     # pylint: disable-next=protected-access
-    with patch_reboot_verify_service._verify_claim(row.id) as held:
+    with patch_reboot_service.claim_reboot_row(row.id) as held:
         assert held
         assert patch_reboot_verify_service.release_abandoned_claims(db) == 0
 
