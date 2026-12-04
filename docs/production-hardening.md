@@ -46,7 +46,7 @@ overlay.
 ### 1. Bundled (default)
 
 `COMPOSE_PROFILES=bundled` (the default in `.env.example`) brings up
-PostgreSQL 15, OpenBao 2.6.1 (the bundled secrets runtime; a drop-in for
+PostgreSQL 15.20, OpenBao 2.6.6 (the bundled secrets runtime; a drop-in for
 HashiCorp Vault, driven via the `bao` CLI), the `db_backup` cron sidecar,
 the backend, frontend, broker, and Prometheus inside a two-tier docker
 network (`frontend_net`, `backend_net`).
@@ -72,7 +72,7 @@ Reference: `docker-compose.yml` (profile gating on `db`, `vault`,
 
 ### 3. Bundled (or external) + Caddy reverse proxy
 
-Adding `--profile proxy` to compose brings up Caddy on ports 80/443
+Adding `--profile proxy` to compose brings up Caddy 2.11.9 on ports 80/443
 with three TLS modes (`internal`, `acme`, `byo`) selected by
 `PRAXIS_TLS_MODE`.
 
@@ -206,7 +206,9 @@ What is documented but not verified end-to-end:
   `--profile bundled up --build` (local build) rather than `pull`,
   so the pull path itself is not regressed against by CI today.
 - The Caddy `--profile proxy` path with `acme` and `byo` TLS modes
-  is documented in `README.md` but is not exercised by any CI job.
+  is documented in `README.md` but is not exercised by any CI job. The
+  locally run `scripts/test-service-upgrade-smoke.sh` serves `internal` and
+  `byo` TLS and validates the `acme` configuration without issuing.
 
 Gaps to close in later releases:
 
@@ -214,8 +216,8 @@ Gaps to close in later releases:
   optional smoke variant when a published `PRAXIS_VERSION` GHCR
   tag is the actual ship target. The fresh-install smoke already
   exercises the harder local-build path.
-- Caddy `internal` / `byo` TLS modes could be added to a future
-  smoke variant; `acme` requires live DNS and stays out of scope.
+- The `internal` / `byo` TLS checks could move into a CI job; `acme`
+  issuance requires live DNS and stays out of scope.
 
 ## Upgrade And Migration Posture
 
@@ -281,6 +283,499 @@ Migration-rollback posture for Praxis 1.0:
   (see Backup/Restore Drill below), not "downgrade through Alembic".
 - This is the rollback contract that should be made explicit in the
   install runbook in a later release.
+
+## Bundled Service Version Upgrades
+
+The Compose files pin the bundled services to these images:
+
+| Service | Image | Verified upgrade from |
+| --- | --- | --- |
+| `db` | `postgres:15.20-alpine` | `postgres:15.18-alpine` |
+| `vault` | `openbao/openbao:2.6.6` | `openbao/openbao:2.6.1`, and a `hashicorp/vault:1.15.4` volume |
+| `caddy` | `caddy:2.11.9-alpine` | `caddy:2.11.4-alpine` |
+
+All three upgrade in place on the existing named volumes. No dump and reload,
+unseal key change, token rotation, or certificate re-trust is needed. The
+PostgreSQL upgrade stays within major version 15; do not point an existing
+`postgres_data` volume at a different major version.
+
+External PostgreSQL and external OpenBao or Vault deployments are not affected
+by these pins.
+
+The commands below assume a bundled deployment. Run them in `bash`, from the
+directory that holds the Compose files, with `PRAXIS_VERSION` exported as for any
+release deploy.
+
+### Select the deployment
+
+Every command in the rest of this section acts on this selection:
+
+```bash
+# Set these to exactly what you deploy with. `docker compose ls --all` shows the
+# project name and Compose files of an existing deployment.
+project=''
+files=(-f docker-compose.yml -f docker-compose.prod.yml)
+profiles=(--profile bundled --profile proxy)
+
+compose() {
+    docker compose -p "${project:?set project first}" "${files[@]}" "${profiles[@]}" "$@"
+}
+snapshot() {
+    PRAXIS_COMPOSE_ARGS="-p ${project:?set project first} ${files[*]} ${profiles[*]}" \
+        bash praxis-volume-snapshot.sh "$@"
+}
+```
+
+- Fill in `project`. It is deliberately empty: Compose commands under another
+  name would act on a different deployment, or create a second one on empty
+  volumes.
+- List in `files` every Compose file you deploy with, overrides included, in the
+  order you pass them. Without the proxy profile, remove `--profile proxy` and
+  skip the Caddy commands. The project name and file paths must not contain
+  spaces.
+- If you deploy with `--env-file`, run `export COMPOSE_ENV_FILES=<that-file>`
+  instead of adding it to `files`, so the backup and restore scripts read it too.
+- Run the block again in every new shell, including before a rollback. Keep the
+  same selection from the first backup until the upgrade or rollback is finished.
+  Only the contents of the files change.
+
+### Volume snapshot script
+
+Rollback depends on a cold copy of the volumes these three services write. Save
+this as `praxis-volume-snapshot.sh` beside your Compose files. It needs `bash`
+and the Docker CLI.
+
+```bash
+#!/usr/bin/env bash
+# praxis-volume-snapshot.sh: cold snapshot and restore of the volumes that the
+# bundled db, vault, and caddy services write.
+#
+#   bash praxis-volume-snapshot.sh create
+#   bash praxis-volume-snapshot.sh verify  <snapshot>
+#   bash praxis-volume-snapshot.sh restore <snapshot>
+#
+# PRAXIS_COMPOSE_ARGS must hold the -p, -f, and --profile arguments you deploy
+# with. There is no default, so a run cannot act on an unselected project.
+set -euo pipefail
+
+read -r -a compose_args <<<"${PRAXIS_COMPOSE_ARGS:-}"
+compose() { docker compose "${compose_args[@]}" "$@"; }
+
+helper=alpine:3.19.9
+state=idle running='' incomplete='' preserved='' new_snapshot='' project=''
+keys=()
+live=()
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[[ " ${compose_args[*]-} " == *" -p "* && " ${compose_args[*]-} " == *" -f "* ]] ||
+    die "set PRAXIS_COMPOSE_ARGS to the -p, -f, and --profile arguments you deploy with"
+
+# `docker run -v` silently creates a missing volume, so check before every mount.
+need_volume() { docker volume inspect "$1" >/dev/null 2>&1 || die "volume $1 does not exist"; }
+
+# Read the project name and volume names from the containers that exist now.
+resolve_project() {
+    local configured spec key service path id owner volume
+    configured=$(compose config --services)
+    for spec in postgres_data:db:/var/lib/postgresql/data \
+        vault_data:vault:/vault/data vault_recovery:vault:/vault/recovery \
+        caddy_data:caddy:/data; do
+        IFS=: read -r key service path <<<"$spec"
+        if [[ $service == caddy ]] && ! grep -qx caddy <<<"$configured"; then continue; fi
+        id=$(compose ps -aq "$service")
+        [[ -n $id && $id != *$'\n'* ]] || die "expected one $service container in this project"
+        owner=$(docker inspect "$id" --format '{{index .Config.Labels "com.docker.compose.project"}}')
+        [[ -z $project || $owner == "$project" ]] || die "containers belong to different projects"
+        project=$owner
+        volume=$(docker inspect "$id" --format \
+            "{{range .Mounts}}{{if and (eq .Type \"volume\") (eq .Destination \"$path\")}}{{.Name}}{{end}}{{end}}")
+        [[ -n $volume ]] || die "$service has no volume mounted at $path"
+        need_volume "$volume"
+        keys+=("$key")
+        live+=("$volume")
+    done
+    if [[ " ${keys[*]} " != *" caddy_data "* ]]; then
+        id=$(docker ps -aq --filter "label=com.docker.compose.project=$project" \
+            --filter label=com.docker.compose.service=caddy)
+        [[ -z $id ]] || die "this project has a caddy container; include --profile proxy"
+    fi
+}
+
+# Refuse a volume or copy that lacks what its service needs in order to start.
+check_content() {
+    need_volume "$1"
+    docker run --rm -v "$1:/v:ro" "$helper" sh -euc '
+        cd "/v/$1"
+        case $2 in
+            postgres_data) [ "$(cat PG_VERSION)" = 15 ] && [ -s global/pg_control ] ;;
+            vault_data) [ -n "$(ls -A core)" ] && [ -s backend-token ] ;;
+            vault_recovery) [ -s init-keys.json ] ;;
+            caddy_data) [ -n "$(ls -A caddy)" ] ;;
+        esac' sh "$2" "$3" || die "$1 does not hold complete $3 content"
+}
+
+# Type, mode, owner, and name of every entry, file checksums, and link targets.
+list_tree() {
+    need_volume "$1"
+    docker run --rm -v "$1:/v:ro" "$helper" sh -euc '
+        set -o pipefail
+        cd "/v/$1"
+        find . -exec stat -c "%F|%a|%u:%g|%n" {} + | sort
+        find . -type f -exec sha256sum {} + | sort
+        find . -type l -exec stat -c "%N" {} + | sort' sh "$2"
+}
+
+snapshot_file() {
+    need_volume "$1"
+    docker run --rm -v "$1:/snap:ro" "$helper" cat "/snap/$2"
+}
+
+# Copy every live volume into one new volume. COMPLETE is written last, so an
+# interrupted copy is never accepted.
+take_snapshot() {
+    local i name original copy
+    name="${project}_snapshot_$1_$(date -u +%Y%m%dT%H%M%SZ)_$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    ! docker volume inspect "$name" >/dev/null 2>&1 || die "$name already exists"
+    docker volume create --label "praxis.snapshot.project=$project" "$name" >/dev/null
+    incomplete=$name
+    for i in "${!keys[@]}"; do
+        need_volume "${live[i]}"
+        docker run --rm -v "${live[i]}:/src:ro" -v "$name:/snap" "$helper" \
+            sh -euc 'mkdir -p "/snap/data/$1" /snap/list; cp -a /src/. "/snap/data/$1/"' sh "${keys[i]}"
+        original=$(list_tree "${live[i]}" .)
+        copy=$(list_tree "$name" "data/${keys[i]}")
+        [[ $original == "$copy" ]] || die "the copy of ${live[i]} differs from its source"
+        printf '%s\n' "$copy" | docker run --rm -i -v "$name:/snap" "$helper" \
+            sh -euc 'cat >"/snap/list/$1"' sh "${keys[i]}"
+    done
+    {
+        echo "kind $1"
+        echo "project $project"
+        for i in "${!keys[@]}"; do echo "volume ${keys[i]} ${live[i]}"; done
+    } | docker run --rm -i -v "$name:/snap" "$helper" \
+        sh -euc 'cat >/snap/part; mv /snap/part /snap/COMPLETE'
+    incomplete=''
+    new_snapshot=$name
+}
+
+# Everything a restore depends on, checked before anything is changed.
+verify_snapshot() {
+    local i marker expected recorded actual
+    need_volume "$1"
+    marker=$(snapshot_file "$1" COMPLETE) || die "$1 is not a complete snapshot"
+    expected=$(
+        echo "project $project"
+        for i in "${!keys[@]}"; do echo "volume ${keys[i]} ${live[i]}"; done
+    )
+    [[ $(grep -v '^kind ' <<<"$marker") == "$expected" ]] ||
+        die "$1 was taken from a different project or set of volumes"
+    for i in "${!keys[@]}"; do
+        recorded=$(snapshot_file "$1" "list/${keys[i]}")
+        actual=$(list_tree "$1" "data/${keys[i]}")
+        [[ $actual == "$recorded" ]] || die "$1 content for ${keys[i]} has changed"
+        if grep -qx 'kind upgrade' <<<"$marker"; then
+            check_content "$1" "data/${keys[i]}" "${keys[i]}"
+        fi
+    done
+}
+
+# Replace the contents of each live volume with those of a snapshot.
+write_live() {
+    local i recorded actual
+    for i in "${!keys[@]}"; do
+        need_volume "$1"
+        need_volume "${live[i]}"
+        docker run --rm -v "$1:/snap:ro" -v "${live[i]}:/live" "$helper" \
+            sh -euc 'find /live -mindepth 1 -delete; cp -a "/snap/data/$1/." /live/' sh "${keys[i]}"
+        recorded=$(snapshot_file "$1" "list/${keys[i]}")
+        actual=$(list_tree "${live[i]}" .)
+        [[ $actual == "$recorded" ]] || die "${live[i]} does not match the snapshot after copying"
+    done
+}
+
+# Wait until every container that mounts a live volume has exited. The daemon
+# can report one as running for a moment after `compose stop` returns.
+wait_until_unused() {
+    local attempt volume ids id busy
+    for attempt in $(seq 1 60); do
+        busy=''
+        for volume in "${live[@]}"; do
+            ids=$(docker ps -aq --filter "volume=$volume")
+            for id in $ids; do
+                [[ $(docker inspect "$id" --format '{{.State.Running}}') == false ]] || busy=$volume
+            done
+        done
+        if [[ -z $busy ]]; then return; fi
+        sleep 1
+    done
+    die "volume $busy is still in use by a running container"
+}
+
+stop_project() {
+    running=$(compose ps --services --status running)
+    state=stopped
+    compose stop
+    wait_until_unused
+}
+
+restart_project() {
+    # Word splitting is intended: one argument for each service.
+    if [[ -n $running ]]; then compose start $running; fi
+}
+
+on_exit() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if [[ $status -ne 0 && -n $incomplete ]]; then docker volume rm "$incomplete" >/dev/null; fi
+    if [[ $status -ne 0 && $state == overwriting ]]; then
+        echo "Restore failed. Putting the previous live content back from $preserved." >&2
+        (set -e; write_live "$preserved")
+        if [[ $? -eq 0 ]]; then
+            state=stopped
+            echo "The previous live content is back in place." >&2
+        else
+            echo "Could not put it back. Leave the services stopped. The content is intact in" >&2
+            echo "$preserved. Fix the cause, then run: restore $preserved" >&2
+        fi
+    fi
+    if [[ $status -ne 0 && $state == stopped ]]; then restart_project; fi
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+action=${1:-}
+case $action in
+    create)
+        resolve_project
+        for i in "${!keys[@]}"; do check_content "${live[i]}" . "${keys[i]}"; done
+        stop_project
+        take_snapshot upgrade
+        echo "Snapshot complete: $new_snapshot"
+        restart_project
+        state=idle
+        ;;
+    verify | restore)
+        [[ $# -eq 2 ]] || die "usage: $action <snapshot>"
+        resolve_project
+        verify_snapshot "$2"
+        if [[ $action == verify ]]; then
+            echo "Snapshot verified: $2"
+        else
+            stop_project
+            take_snapshot prerestore
+            preserved=$new_snapshot
+            echo "Previous live content preserved in: $preserved"
+            state=overwriting
+            write_live "$2"
+            state=idle
+            echo "Restore complete. Services are stopped."
+        fi
+        ;;
+    *) die "usage: create | verify <snapshot> | restore <snapshot>" ;;
+esac
+```
+
+The `snapshot` function from the selection above passes your arguments to the
+script. The script reads the volume names from that project's containers.
+
+### Before upgrading
+
+Take both of the following while the earlier versions are still running.
+
+1. An off-host encrypted bundle, taken from the selected project and files:
+
+   ```bash
+   PRAXIS_BACKUP_PASSPHRASE='<passphrase>' \
+       scripts/backup-bundle.sh -p "${project:?set project first}" "${files[@]}" \
+       --include-recovery -o /path/to/off-host-staging
+   ```
+
+2. A volume snapshot. This is the rollback point, and the bundle does not
+   contain `caddy_data`:
+
+   ```bash
+   snapshot create
+   ```
+
+`create` checks that every volume exists and holds the expected content, stops
+the project, copies the volumes into one new snapshot volume, compares each copy
+with its source, and restarts what was running. It prints the snapshot name.
+Record it. Each run makes a new snapshot, and any failure removes the incomplete
+one and exits non-zero.
+
+A snapshot contains the unseal keys and root token. Protect it like the original
+volumes. Allow free space for two copies of the four volumes, because a restore
+preserves the live content before replacing it.
+
+### Upgrade
+
+Note the release you are running and keep a copy of your Compose files. Then put
+the new pins into the files named in `files`, at the same paths, and pull and
+recreate:
+
+```bash
+compose pull
+compose run --rm --no-deps caddy \
+    caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+compose up -d
+```
+
+To move one service at a time and check each before continuing, replace the last
+command with these, in order. The backend keeps serving sign-ins and secret reads
+after each step without a restart. If connected agents do not return, run
+`compose restart agent-broker`. When a release also changes the Praxis images,
+finish with `compose up -d`.
+
+```bash
+compose up -d --no-deps db
+compose up -d --no-deps vault
+compose up -d --no-deps caddy
+```
+
+After upgrading, confirm that `compose ps` reports the services healthy, that
+`compose exec vault bao status` shows an unsealed server, that you can sign in
+through the proxy over HTTPS, and that an existing credential secret can be
+revealed.
+
+### PostgreSQL 15.18 to 15.20
+
+The data directory is used as is. The upstream 15.19 and 15.20 release notes ask
+operators to rebuild some indexes, including B-tree indexes on `char(n)` columns
+and indexes that may have been damaged by the fixed defects. The Praxis schema
+at the current migration head contains no `char(n)` index, no non-B-tree index,
+and no extension, so Praxis's own objects need no rebuild.
+
+If you or another tool added objects to the bundled database, list `char(n)`
+indexes:
+
+```bash
+compose exec -T db sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}"' <<'SQL'
+SELECT i.indexrelid::regclass
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_am a ON a.oid = c.relam
+JOIN pg_attribute t ON t.attrelid = c.oid
+WHERE a.amname = 'btree' AND t.atttypid = 'bpchar'::regtype;
+SQL
+```
+
+If it returns rows, or you added GIN, GiST, or extension indexes covered by the
+release notes, rebuild during a maintenance window:
+
+```bash
+compose stop backend agent-broker
+compose exec db sh -c 'reindexdb -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}"'
+compose start backend agent-broker
+```
+
+Operators who added logical replication or other C extensions should also read
+both releases' migration notes before upgrading.
+
+### OpenBao 2.6.1 to 2.6.6
+
+The upgraded server unseals with the existing keys. Existing tokens, KV secrets,
+the SSH CA, the agent and broker certificate authorities, and the broker server
+certificate are preserved.
+
+- Upstream now denies wildcards in SSH identity templating by default, and
+  creates aliases on new auth mounts case-sensitively. The roles Praxis
+  provisions use neither. Review the upstream 2.6 release notes if you added
+  mounts, roles, or templated policies of your own.
+- Upstream has deprecated the file storage backend, which the bundled service
+  uses, for removal in OpenBao 2.7.0. Do not move this service to 2.7 or later
+  without a supported storage migration.
+
+### Caddy 2.11.4 to 2.11.9
+
+The internal certificate authority in `caddy_data` is kept, so clients that
+trust it continue to. The shipped Caddyfile produces the same configuration on
+both versions in the `internal`, `byo`, and `acme` modes. Upstream behavior
+changes in this range that can matter to clients or a customized Caddyfile:
+
+- Request headers are limited to 16 KiB by default.
+- A request body upload or response write that stalls for one minute is closed.
+  Idle WebSocket sessions and quiet response streams are not affected.
+- Request header names containing `.` are dropped, and requests with an invalid
+  host are rejected.
+- `encode` compresses responses even when the request sends
+  `Cache-Control: no-transform`.
+- Configuration validation is stricter. Run the `caddy validate` command above
+  against a customized Caddyfile before recreating the service.
+
+### Rollback
+
+Everything written since the snapshot is lost from the running deployment,
+including secrets, database rows, and certificates. Run the restore while the
+project's containers still exist, which means before any `compose down`:
+
+```bash
+snapshot restore <snapshot-name>
+# Return the files named in `files` to their earlier contents, export the earlier
+# PRAXIS_VERSION, then:
+compose up -d
+```
+
+Before changing anything, `restore` checks that the snapshot exists, is complete,
+belongs to this project and these volumes, and still matches its recorded
+content. It then stops the project and copies the current live content into a
+second, `prerestore` snapshot. Only after that copy is verified does it replace
+the contents of the live volumes. If replacing them fails, it puts the previous
+content back and exits non-zero. If that also fails, it leaves the services
+stopped and prints the name of the snapshot that holds the content.
+
+The volumes keep their names, so later deploys and `scripts/backup-bundle.sh`
+continue to find them. Keep both snapshots until you accept the rollback.
+Restoring the `prerestore` snapshot, under the newer Compose files, returns the
+upgraded state. When you no longer need them, list and remove snapshots by name:
+
+```bash
+docker volume ls --filter "label=praxis.snapshot.project=${project:?set project first}"
+docker volume rm <snapshot-name>
+```
+
+Do not roll back by only re-pinning the earlier images over upgraded volumes.
+The earlier images did start on upgraded test volumes, but the upstream projects
+do not promise that older servers can read state written by newer ones.
+
+If no snapshot is usable, restore the pre-upgrade bundle as described in
+[backup and restore](backup-restore.md), into a new project name with the same
+Compose files. Do not point the restore at the live project: restoring a bundle
+removes the target project's volumes. Choose the new name and check it:
+
+```bash
+new_project=''
+docker ps -a --filter "label=com.docker.compose.project=${new_project:?choose a new name}"
+docker volume ls --filter "label=com.docker.compose.project=${new_project:?choose a new name}"
+```
+
+Continue only if both lists are empty. Stop the live project, restore, and move
+the selection to the restored project:
+
+```bash
+compose stop &&
+    PRAXIS_BACKUP_PASSPHRASE='<passphrase>' \
+    scripts/restore-bundle.sh --bundle /path/to/praxis-backup.bundle.enc \
+    -p "${new_project:?choose a new name}" "${files[@]}" &&
+    project=$new_project &&
+    compose up -d
+```
+
+A new project starts a new Caddy internal certificate authority, which clients
+must trust again.
+
+### Verification of these upgrades
+
+`scripts/test-openbao-upgrade-smoke.sh` and
+`scripts/test-service-upgrade-smoke.sh` run these paths on disposable data. The
+second runs the snapshot script exactly as printed above, including refused and
+interrupted restores. They are heavy Docker smokes run by hand, not CI jobs.
+They do not cover `acme`
+certificate issuance, architectures other than `linux/amd64`, managed-host SSH
+sessions through the upgraded proxy, or production-sized data.
 
 ## Backup / Restore Drill
 
@@ -1015,7 +1510,7 @@ External Postgres (only as part of the fully-external shape):
   string is the only contract, no Praxis component bypasses
   SQLAlchemy to issue server-specific DDL.
 - Praxis 1.0 expects PostgreSQL 15.x (bundled image is
-  `postgres:15.17-alpine`). External operators on newer majors are
+  `postgres:15.20-alpine`). External operators on newer majors are
   on their own for compatibility until that is explicitly verified.
 
 ## Unsupported Deployment Shapes
@@ -1057,7 +1552,7 @@ contract.
 ### Data tier scale-out
 
 - **Multi-node Postgres replication or Patroni in bundled mode.**
-  The bundled `db` is a single `postgres:15.17-alpine` container.
+  The bundled `db` is a single `postgres:15.20-alpine` container.
   External-Postgres operators can run whatever their managed
   Postgres supports.
 - **Vault HA, integrated storage (Raft), KMS-backed auto-unseal.**
@@ -1168,11 +1663,18 @@ Verified by repo tests/scripts:
   `UserResponse` serializes reserved-TLD emails as `str` (input schemas keep
   `EmailStr`).
 
+Verified by locally run Docker smokes (not CI):
+
+- Secrets volume upgrades to the pinned OpenBao, snapshot restore, and clean
+  install via `scripts/test-openbao-upgrade-smoke.sh`.
+- Bundled PostgreSQL, OpenBao, and Caddy upgrades through the production Compose
+  files, restore rollback, backup-bundle restore, clean install, and `internal`
+  and `byo` TLS via `scripts/test-service-upgrade-smoke.sh`.
+
 Documented operator procedures (manual, not automated):
 
 - GHCR-pull form of the prod overlay (`--profile bundled pull`); the smoke
   covers `--build`.
-- Caddy `internal` and `byo` TLS modes (`caddy/Caddyfile`).
 - Bundled Vault init / auto-unseal and the unseal-key / root-token /
   backend-service-token rotation procedures above.
 - External Vault provisioning checklist above.
@@ -1196,7 +1698,7 @@ Unsupported for 1.0 (see **Unsupported Deployment Shapes**):
 - `TRUSTED_HOSTS` (and optionally `CORS_ORIGINS`) are not production-validated
   today; they carry permissive dev defaults. A startup-validation rule could
   require a non-default `TRUSTED_HOSTS` in production.
-- Automated coverage does not include a GHCR-pull install smoke, Caddy
+- CI coverage does not include a GHCR-pull install smoke, Caddy
   `internal` and `byo` TLS smokes, or in-container Vault rotation dry-runs
   against a throwaway smoke-Vault.
 
