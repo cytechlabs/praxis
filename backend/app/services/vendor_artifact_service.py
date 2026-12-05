@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import posixpath
 import re
 import shlex
@@ -38,13 +39,15 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+import zlib
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, FrozenSet, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 import httpx
 
@@ -71,6 +74,7 @@ _MAX_ARTIFACT = 1024 * 1024 * 1024
 _MAX_UNPACKED = 4 * 1024 * 1024 * 1024
 _MAX_ENTRIES = 100_000
 _MAX_HEADER = 64 * 1024 * 1024
+_XML_CHUNK = 64 * 1024
 _FETCH_SECONDS = 600.0
 _CACHE_SECONDS = 24 * 3600.0
 _CACHE_ENTRIES = 8
@@ -568,8 +572,67 @@ def read_deb(
 # -- RPM -----------------------------------------------------------------------
 
 
+def _refuse_declaration(*_declared: Any) -> None:
+    raise ArtifactError(
+        INVALID, "the repository metadata declares a document type or entity"
+    )
+
+
+def _xml_name(name: str) -> str:
+    """An expat namespaced name as ElementTree writes it."""
+    return "{" + name if "}" in name else name
+
+
+def _xml_elements(
+    source: BinaryIO, limit: int
+) -> Iterator[Tuple[ElementTree.Element, ElementTree.Element]]:
+    """``(root, element)`` for each element of a repository XML document as it
+    ends. The parser is given at most ``limit`` bytes, a chunk at a time, and
+    stops at a document type or entity declaration."""
+    builder = ElementTree.TreeBuilder()
+    opened: List[ElementTree.Element] = []
+    ended: List[ElementTree.Element] = []
+
+    def start(name: str, attributes: Dict[str, str]) -> None:
+        element = builder.start(
+            _xml_name(name), {_xml_name(k): v for k, v in attributes.items()}
+        )
+        if not opened:
+            opened.append(element)
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+    parser.StartDoctypeDeclHandler = _refuse_declaration
+    parser.EntityDeclHandler = _refuse_declaration
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda name: ended.append(builder.end(_xml_name(name)))
+    parser.CharacterDataHandler = builder.data
+    left = limit
+    final = False
+    while not final:
+        # One byte past what is left is enough to know the document is too long.
+        data = source.read(min(_XML_CHUNK, left + 1))
+        if len(data) > left:
+            raise ArtifactError(INVALID, "the package list is larger than allowed")
+        left -= len(data)
+        final = not data
+        try:
+            parser.Parse(data, final)
+        except expat.ExpatError as exc:
+            raise ElementTree.ParseError(str(exc)) from exc
+        except (LookupError, ValueError) as exc:
+            # How expat reports an encoding it has no decoder for.
+            raise ArtifactError(
+                INVALID, "the repository metadata uses an unsupported encoding"
+            ) from exc
+        for element in ended:
+            yield opened[0], element
+        ended.clear()
+
+
 def _repomd_primary(text: bytes) -> Tuple[str, str, int]:
-    root = ElementTree.fromstring(text)
+    # The last element to end is the root.
+    [(root, _)] = deque(_xml_elements(io.BytesIO(text), _MAX_SIGNED), maxlen=1)
     found = [d for d in root.findall(f"{_REPO_NS}data") if d.get("type") == "primary"]
     if len(found) != 1:
         raise ArtifactError(INVALID, "the signed index does not name one primary list")
@@ -594,7 +657,7 @@ def _rpm_entry(path: Path, identity: Identity) -> Tuple[str, str, int]:
     found = set()
     read = 0
     with _opened(path) as handle:
-        for _event, element in ElementTree.iterparse(handle, events=("end",)):
+        for root, element in _xml_elements(handle, _MAX_INDEX_OPEN):
             if element.tag != f"{_RPM_NS}package":
                 continue
             read += 1
@@ -619,8 +682,8 @@ def _rpm_entry(path: Path, identity: Identity) -> Tuple[str, str, int]:
                     )
                 )
             element.clear()
-            if handle.tell() > _MAX_INDEX_OPEN:
-                raise ArtifactError(INVALID, "the package list is larger than allowed")
+            # Emptying an element leaves it attached to the root.
+            root.clear()
     if not read or not found:
         raise ArtifactError(
             MISSING, f"the vendor repository publishes no {identity.text()}"
@@ -657,7 +720,7 @@ def _from_rpm(cfg: Dict[str, Any], identity: Identity, folder: Path) -> Manifest
             size=size,
         )
         href, digest, size = _rpm_entry(primary, identity)
-    except (ElementTree.ParseError, OSError, EOFError) as exc:
+    except (ElementTree.ParseError, OSError, EOFError, zlib.error) as exc:
         raise ArtifactError(
             INVALID, f"the package list cannot be read: {exc}"[:200]
         ) from exc
