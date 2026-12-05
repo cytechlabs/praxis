@@ -12,8 +12,8 @@
 # a fresh container and checks what was installed. No container mounts the
 # Docker socket or the working tree writable.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-backend=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+backend=$(CDPATH='' cd -- "$here/../.." && pwd)
 fx="$backend/tests/fixtures/third_party"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

@@ -162,7 +162,7 @@ remember_anonymous_volumes() {
 }
 
 cleanup() {
-    local rc=$? project item ids left=()
+    local rc=$? project item ids id_list left=()
     trap - EXIT
     set +e
     # Inventory before anything is torn down.
@@ -185,7 +185,7 @@ cleanup() {
         [[ -n "$project" ]] || continue
         compose_p "$project" down -v --remove-orphans >/dev/null 2>&1
         ids=$(docker ps -aq --filter "label=com.docker.compose.project=$project")
-        [[ -n "$ids" ]] && docker rm -f -v $ids >/dev/null 2>&1
+        [[ -n "$ids" ]] && mapfile -t id_list <<<"$ids" && docker rm -f -v "${id_list[@]}" >/dev/null 2>&1
         for item in $(docker volume ls -q --filter "label=com.docker.compose.project=$project") \
                     $(docker volume ls -q --filter "label=praxis.snapshot.project=$project"); do
             EXTRA_VOLUMES+=("$item")
@@ -565,7 +565,7 @@ check_ingress() {
 }
 
 check_services() {
-    local line svc state health
+    local svc state health
     while read -r svc state health; do
         [[ "$state" = "running" ]] || fail "service $svc is $state"
         [[ -z "$health" || "$health" = "healthy" ]] || fail "service $svc health is $health"
@@ -652,9 +652,11 @@ snapshot_name() {
 run_volumes() { docker volume ls --format '{{.Name}}' | { grep -E "^${BASE}[-_]" || true; } | sort; }
 
 container_states() {
-    local ids
+    local ids id_list
     ids=$(compose ps -aq)
-    [[ -z "$ids" ]] || docker inspect $ids --format '{{.Id}} {{.State.Status}} {{.State.StartedAt}}' | sort
+    [[ -n "$ids" ]] || return 0
+    mapfile -t id_list <<<"$ids"
+    docker inspect "${id_list[@]}" --format '{{.Id}} {{.State.Status}} {{.State.StartedAt}}' | sort
 }
 
 # expect_refusal REASON ARGS...: the script exits non-zero for that reason and

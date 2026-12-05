@@ -18,8 +18,8 @@
 # needed to read the service's environment. The container and image are removed
 # on exit.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-backend=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+backend=$(CDPATH='' cd -- "$here/../.." && pwd)
 : "${PYTEST_IMAGE:?set PYTEST_IMAGE}" "${OUT:?set OUT to an empty directory}"
 family=${GRAFANA_FAMILY:-apt}
 package=${GRAFANA_PACKAGE:-grafana}
