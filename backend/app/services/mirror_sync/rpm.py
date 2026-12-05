@@ -50,7 +50,12 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 from ..mirror_failures import MirrorFailure
-from . import SyncResult, _run_subprocess, decode_string_list, refuse_credential_url
+from ..mirror_sync_contracts import (
+    SyncResult,
+    _run_subprocess,
+    decode_string_list,
+    refuse_credential_url,
+)
 
 logger = logging.getLogger(__name__)
 

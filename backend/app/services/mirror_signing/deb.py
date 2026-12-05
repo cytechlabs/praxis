@@ -24,7 +24,7 @@ import logging
 from pathlib import Path
 
 from .. import mirror_gpg
-from . import SigningResult, containment_refusal
+from ..mirror_signing_contracts import SigningResult, containment_refusal
 
 logger = logging.getLogger(__name__)
 
