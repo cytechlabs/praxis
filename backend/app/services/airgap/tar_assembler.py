@@ -69,6 +69,7 @@ from ..mirror_paths import (
     snapshot_manifest_path,
     snapshot_manifest_signature_path,
 )
+from ..mirror_trace import tree_has_exposing_trace
 from .paths import (
     DESCRIPTOR_FILENAME,
     DESCRIPTOR_SIGNATURE_FILENAME,
@@ -186,6 +187,15 @@ def _iter_live_files(live_root: Path, *, mirror_slug: str) -> Iterator[Path]:
     tar member ordering, feeding the deterministic
     ``payload_sha256`` lock.
     """
+    # Omitting a file would break the signed manifest, so a tree that fails the
+    # trace policy refuses the whole export.
+    if tree_has_exposing_trace(live_root):
+        raise PayloadIndexError(
+            f"mirror '{mirror_slug}' publishes a debmirror trace entry that "
+            "names an upstream with credentials or cannot be checked; export "
+            "refused. Move aside the file it names or leads to before removing "
+            "any link, then publish a clean tree."
+        )
     # ``rglob('*')`` returns lexicographically-arbitrary order on
     # some filesystems. Stable sort by full POSIX path makes the
     # output deterministic.

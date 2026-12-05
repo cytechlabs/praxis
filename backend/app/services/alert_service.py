@@ -21,6 +21,11 @@ from sqlalchemy.orm import Session
 
 from ..db.models import AlertConfig, AlertHistory
 from . import outbound_http_guard
+from .mirror_failures import (
+    MIRROR_ALERT_EVENTS,
+    public_alert_text,
+    public_delivery_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -220,13 +225,27 @@ def _schedule_retry(row: AlertHistory) -> None:
     row.next_retry_at = datetime.utcnow() + timedelta(seconds=backoff)
 
 
+def _outbound_body(db: Session, row: AlertHistory, config: AlertConfig) -> bytes:
+    """The bytes to send for ``row``. A mirror alert is rebuilt from fixed
+    text, because its stored body may quote an upstream credential. The stored
+    record is left as written.
+    """
+    if row.event_type not in MIRROR_ALERT_EVENTS or not row.payload:
+        return (row.payload or "").encode("utf-8")
+    text = public_alert_text(db, row.event_type, row.message)
+    payload = _build_payload(
+        config, row.event_type, text.title, text.message, text.severity
+    )
+    return json.dumps(payload).encode("utf-8")
+
+
 def _attempt_delivery(db: Session, row: AlertHistory, config: AlertConfig) -> None:
     """Perform one delivery attempt and update *row* accordingly."""
     now = datetime.utcnow()
     row.last_attempted_at = now
 
     try:
-        body = (row.payload or "").encode("utf-8")
+        body = _outbound_body(db, row, config)
         if not body:
             row.status = "failed"
             row.error_message = "Empty payload"
@@ -408,7 +427,7 @@ def force_retry(db: Session, history_id: int) -> Dict[str, Any]:
     return {
         "status": row.status,
         "response_code": row.response_code,
-        "error_message": row.error_message,
+        "error_message": public_delivery_error(row.event_type, row.error_message),
     }
 
 

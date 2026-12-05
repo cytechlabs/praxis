@@ -271,6 +271,9 @@ resolution; an escaping symlink is refused with
 | `parent_bundle_missing` | (Delta only.) Parent bundle hasn't been imported here. Import it first. |
 | `slug_collision` | Imported-prefixed slug collides with an existing mirror/channel/profile. The collision context lists every conflict. |
 | `payload_integrity_failure` | A payload member's bytes don't match the signed sha256. Bundle was tampered or corrupted in transit. |
+| `mirror_trace_policy_refused` | A mirror tree in the bundle fails the trace check. See [mirror trees that are refused](#mirror-trees-that-are-refused). |
+| `delta_assembly_mismatch` | (Delta only.) The assembled tree does not match the signed manifest. Import a new full bundle. |
+| `import_destination_exists` | A mirror directory the import needs already exists. See [one import attempt at a time](#one-import-attempt-at-a-time). |
 | `manifest_signature_invalid` | Per-mirror manifest signature can't be verified against any key declared in the descriptor. |
 
 ## Delta export / import
@@ -278,11 +281,22 @@ resolution; an escaping symlink is refused with
 Delta bundles ship only files that differ from a parent bundle the
 connected side previously built (parent's `airgap_bundles.bundle_id`).
 Tar carries the diff + a fresh manifest sidecar; the importer
-walks the airgap side's `airgap_imports` parent chain, copies each
-parent layer's `live/`, then overlays the delta's files. After
-assembly the importer recomputes the assembled tree's manifest
-sha and verifies it matches the descriptor's declared sha
-(post-assembly cross-check).
+walks the airgap side's `airgap_imports` parent chain and builds a new
+tree with one regular file for each name in the signed manifest, taken
+from the delta or else from the newest parent that has it. The
+assembled tree's manifest sha must then match the one in the signed
+bundle descriptor.
+
+Nothing else from a parent is carried over:
+
+* Extra files, aliases and special files added to a parent are left
+  behind, including links that lead outside it.
+* A signed name that a parent holds as a link ending inside its own tree
+  is installed as a regular file with those bytes, so the new mirror
+  needs room for each copy.
+* A signed name that no layer supplies with the signed bytes fails the
+  delta with `delta_assembly_mismatch`. Import a new full bundle.
+* Parents are only read.
 
 ```bash
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
@@ -322,6 +336,86 @@ curl -sS -X POST ... -d '{"path": "/.../delta.tar"}' \
   the parent had, but adding a profile or a new mirror to an
   existing profile refuses with `delta_parent_scope_mismatch` or
   `all_mirrors_dropped`.
+
+## Mirror trees that are refused
+
+Export and import both apply the `project/trace/` check described in
+[cleaning a mirror tree](mirrors-and-airgap.md#clean-a-mirror-tree): nothing
+that directory leads to may name an upstream with a user before the host, lead
+outside the tree, lead nowhere, be something other than a file or directory, or
+be unreadable. Large trace directories are checked completely and are not refused
+for their size. The check does not recognise a token in a query string or path.
+
+### On export
+
+The export row ends `failed`, with the reason in `error_text`:
+
+* The mirror's `live/` tree fails the check: `publishes a debmirror trace entry
+  that names an upstream with credentials or cannot be checked; export refused`.
+* The tree holds any symbolic link: `live tree contains a symlink`.
+
+Clean the source mirror, publish it with a sync or sign-current, and create a new
+**full** export. A delta cannot express files that the cleanup removed.
+
+### On import
+
+Every mirror in a bundle is checked, as the final tree that would be installed,
+before any of them is installed. For a delta that is the assembled tree, so a
+delta on an affected parent is refused unless it replaces every failing file its
+manifest still lists.
+
+A refusal found after the request was accepted leaves the import row `failed`
+with the reason in `error_text`; the code is recorded in the
+`airgap_import.failed` audit event. For this check the code is
+`mirror_trace_policy_refused` and the reason reads:
+
+> import refused: a mirror tree in this bundle fails the project/trace policy:
+> it names an upstream with credentials or cannot be checked. Nothing was
+> installed. Clean the source mirror, export a new full bundle from it and
+> import that.
+
+No mirror, run, channel or profile is created or changed, installed mirrors are
+only read, and the attempt removes its own scratch space. Retrying the same
+bundle gives the same result. On the connected side,
+[clean the source mirror](mirrors-and-airgap.md#clean-a-mirror-tree), export a
+new full bundle and import that. Treat the refused bundle file, and any copy of
+it, as still containing whatever caused the refusal, and rotate the credential.
+
+### Mirrors imported by earlier releases
+
+They stay installed and are not rechecked, edited or removed. Downloads of a
+failing file under the trace check return 404 while other files are served, and
+export and sign-current are refused. A bundle carries regular files only, so a
+separate copy of such bytes outside `project/trace/` is not recognised: run the
+[listing](mirrors-and-airgap.md#3-list-what-must-be-handled) on older imported
+mirrors and review every `match-other` line before assigning them to hosts. To
+clean one, follow the same procedure and publish with sign-current. A later delta
+that relies on a removed file fails; import a clean full bundle instead.
+
+## One import attempt at a time
+
+An import installs completely or not at all.
+
+* While an attempt for a bundle is running, another is refused with
+  `bundle_already_imported` and `context.reason=import_in_progress`, with or
+  without `force`.
+* A row left `verifying` or `extracting` by a backend that stopped can be
+  retried with `force: true`. A row still `verifying` cannot be taken over
+  within 60 seconds of the request that created it.
+* If a mirror directory the import needs already exists, the import fails with
+  `import_destination_exists` and leaves that directory alone. If no mirror uses
+  it, move it aside and retry with `force: true`.
+* On a failure before the import is recorded, the attempt removes the rows it
+  made and exactly the directories it created. If the database cannot be asked
+  whether the import was recorded, the directories are kept and named in the
+  backend log.
+
+If the backend is killed during an import, scratch space remains and nothing
+removes it automatically. With no import running, remove the directories named
+`<bundle_id>.<suffix>` under `PRAXIS_AIRGAP_IMPORT_STAGING` (not the bundle's
+`.tar` file) and under `.airgap-import-assembly/` in the mirror root. A mirror
+directory the attempt created may also remain; remove it only after confirming
+that no mirror, including a removed one, uses it.
 
 ## Standalone CLI inspection
 

@@ -10,37 +10,39 @@ and the run-row finalization.
 Flow per mirror::
 
     1. free-space gate (mirror_disk.check_free_space_gate)
-       │   refuse → finalize 'failed' + return
-       └── pass → proceed
+       |   refuse -> finalize 'failed' + return
+       +-- pass -> proceed
     2. engine.sync(mirror, work_dir)
-       │   ok=False → finalize 'failed' with error_text + return
-       └── ok=True  → proceed
-    3. rsync --delete work/ → live/  (promotion)
-       │   rc != 0  → finalize 'failed' with error_text + return
-       └── rc == 0 → proceed
-    4. build manifest from live/, write manifest JSON
+       |   ok=False -> finalize 'failed' with error_text + return
+       +-- ok=True  -> proceed
+    3. sign work/ and stage the signed manifest
+       |   fail -> finalize 'failed' + return
+       +-- ok   -> proceed
+    4. publish: build the next generation beside live/ and switch to it
+       |   fail -> finalize 'failed' + return, previous generation published
+       +-- ok   -> proceed
     5. finalize run row as 'ok' with manifest fields + update
        mirror_repos state (last_sync_finished_at, current_disk_bytes,
-       last_sync_status='ok')
+       last_sync_status='ok') and commit
 
-All DB writes happen inside short Sessions provided by the caller.
-The orchestrator does not commit — caller orchestrates transaction
-boundaries.
+All DB writes happen inside short Sessions provided by the caller. The
+caller owns transaction boundaries, except that a successful publication
+commits its own success, so that it can still be withdrawn if that fails.
 """
 
 from __future__ import annotations
 
 import logging
-import shutil
-import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .. import mirror_gpg
 from ..mirror_disk import check_free_space_gate
+from ..mirror_failures import MirrorFailure, log_failure
 from ..mirror_manifest import build_manifest, manifest_sha256
 from ..mirror_paths import last_error_path, live_dir, mirror_repo_root, work_dir
+from ..mirror_publication import Publication, recover
 from ..mirror_signing import engine_for as signing_engine_for
 from ..mirror_signing.manifest import (
     cleanup_staged,
@@ -48,17 +50,12 @@ from ..mirror_signing.manifest import (
     stage_signed_manifest,
 )
 from ..mirror_signing_key_service import MirrorSigningKeyService
+from ..mirror_trace import tree_has_exposing_trace
+from ..mirror_upstream_key_service import MirrorUpstreamKeyService
+from ..mirror_url_credentials import url_is_sensitive
 from . import engine_for
 
 logger = logging.getLogger(__name__)
-
-# Promotion subprocess timeout. rsync over a multi-GB tree can take
-# minutes; cap at 1h to bound runaway promotion without breaking
-# legitimate large mirrors. Tunable later if needed.
-RSYNC_TIMEOUT_SECONDS = 60 * 60
-
-# Bytes of rsync stderr/stdout captured into error_text on failure.
-ERROR_TAIL_BYTES = 8 * 1024
 
 
 def perform_sync_for_mirror(
@@ -68,6 +65,7 @@ def perform_sync_for_mirror(
     *,
     prior_status: Optional[str] = None,
     now: Optional[datetime] = None,
+    owed: "Optional[List[mirror_alerts.MirrorAlertEvent]]" = None,
 ) -> "Tuple[bool, List[mirror_alerts.MirrorAlertEvent]]":
     """Run the full sync flow for one mirror.
 
@@ -100,9 +98,37 @@ def perform_sync_for_mirror(
 
     events: "List[mirror_alerts.MirrorAlertEvent]" = []
 
+    def fail(failure: MirrorFailure, detail: Optional[str] = None):
+        _finalize_failed(db, mirror, run, now, failure, detail=detail)
+        if failure is MirrorFailure.UPSTREAM_SIGNATURE:
+            event = mirror_alerts.build_upstream_invalid_event(mirror, failure.value)
+        elif failure is MirrorFailure.DISK_SPACE:
+            event = mirror_alerts.build_disk_pressure_event(mirror, failure.value)
+        else:
+            event = mirror_alerts.build_sync_failed_event(mirror, failure.value)
+        events.append(event)
+        return False, events
+
+    # Refused before any tool runs. live/, run history and the stored
+    # configuration stay as they are.
+    if url_is_sensitive(mirror.upstream_url):
+        return fail(MirrorFailure.CREDENTIAL_URL)
+
     mirror_repo_root(slug).mkdir(parents=True, exist_ok=True)
     work = work_dir(slug)
     live = live_dir(slug)
+
+    # An interrupted publication is settled first, whatever becomes of this
+    # sync.
+    try:
+        if recover(live):
+            # An earlier success is published at last. It is owed whatever
+            # happens next, so a caller that outlives a crash takes it apart.
+            (events if owed is None else owed).append(
+                mirror_alerts.build_sync_completed_event(mirror)
+            )
+    except OSError as exc:
+        return fail(MirrorFailure.PUBLISH, f"earlier publication unsettled: {exc}")
 
     engine = engine_for(mirror)
 
@@ -116,23 +142,23 @@ def perform_sync_for_mirror(
     run.estimate_unavailable = decision.estimate_unavailable
 
     if not decision.allowed:
-        _finalize_failed(
-            db,
-            mirror,
-            run,
-            now,
-            error_text=f"free-space gate refused: {decision.reason}",
-        )
-        events.append(mirror_alerts.build_disk_pressure_event(mirror, decision.reason))
-        return False, events
+        return fail(MirrorFailure.DISK_SPACE, decision.reason)
 
     # ---- (2) engine subprocess ---------------------------------------------
-    sync_result = engine.sync(mirror, work)
+    anchors = _upstream_trust_anchors(db, mirror)
+    # Only the RPM engine takes trust keys, and only when there are any.
+    engine_options = {"trust_anchors": anchors} if anchors else {}
+    sync_result = engine.sync(mirror, work, **engine_options)
     if not sync_result.ok:
-        err = sync_result.error_text or "engine sync failed"
-        _finalize_failed(db, mirror, run, now, error_text=err)
-        events.append(mirror_alerts.build_sync_failed_event(mirror, err))
-        return False, events
+        return fail(
+            sync_result.failure or MirrorFailure.UPSTREAM_SYNC, sync_result.error_text
+        )
+
+    # debmirror keeps trace files from earlier runs. One that still names a
+    # credential must not be published again; removing it is left to the
+    # operator.
+    if tree_has_exposing_trace(work):
+        return fail(MirrorFailure.STAGING_CREDENTIAL)
 
     # ---- (2.5) PRA-158 #4b: pre-sign upstream-verify gate ------------------
     # Verifies upstream Release.gpg/InRelease/repomd.xml.asc against a
@@ -147,119 +173,117 @@ def perform_sync_for_mirror(
 
         verify = mirror_upstream_verify.verify_upstream_signatures(db, mirror, work)
         if not verify.ok:
-            err = f"upstream signature invalid: {verify.error_text}"
-            _finalize_failed(db, mirror, run, now, error_text=err)
-            events.append(
-                mirror_alerts.build_upstream_invalid_event(
-                    mirror, verify.error_text or "verification failed"
-                )
-            )
-            return False, events
+            return fail(MirrorFailure.UPSTREAM_SIGNATURE, verify.error_text)
 
     # ---- (3) PRA-158 fence: native sign + manifest sign in work/ -----------
     # Fence ordering (project_pra158_design_locks.md): everything is
     # signed in work/ + staged in snapshots-staging/<run_id>/ BEFORE
-    # rsync work/ → live/. On any failure between here and the rsync,
-    # cleanup_staged drops the per-run staging dir and live/ is
-    # untouched (PRA-157 invariant preserved).
+    # publication. On any failure between here and the switch,
+    # cleanup_staged drops the per-run staging dir and the published tree
+    # is untouched.
     try:
         sign_outcome = _sign_run_in_work(db, mirror, run, work)
     except Exception as exc:  # pylint: disable=broad-except
         cleanup_staged(slug, run.id)
-        err = f"signing pipeline crashed: {exc}"
-        _finalize_failed(db, mirror, run, now, error_text=err)
-        events.append(mirror_alerts.build_sync_failed_event(mirror, err))
-        return False, events
+        return fail(MirrorFailure.SIGNING, f"signing pipeline crashed: {exc}")
 
     if not sign_outcome.ok:
         cleanup_staged(slug, run.id)
-        err = sign_outcome.error_text or "signing failed"
-        _finalize_failed(db, mirror, run, now, error_text=err)
-        events.append(mirror_alerts.build_sync_failed_event(mirror, err))
-        return False, events
+        return fail(MirrorFailure.SIGNING, sign_outcome.error_text)
 
-    # ---- (4) work/ → live/ promotion via rsync --delete --------------------
-    promote_result = _promote_work_to_live(work, live)
-    if not promote_result.ok:
+    # ---- (4) publish: next generation beside live/, then one switch ---------
+    # live/ is never written. Success is committed while the new generation can
+    # still be withdrawn, so a failure leaves the previous one published.
+    try:
+        with Publication(live) as publication:
+            publication.build(work)
+            manifest_path, sig_path = promote_staged_manifest(slug, run.id)
+            publication.switch(
+                run.id,
+                withdraw=(manifest_path, sig_path),
+                recovery=prior_status == "failed",
+            )
+
+            # ---- (5) finalize ok -------------------------------------------
+            run.status = "ok"
+            run.finished_at = now
+            run.byte_count = sign_outcome.manifest_byte_count
+            run.package_count = sign_outcome.manifest_package_count
+            run.manifest_sha256 = sign_outcome.manifest_sha256
+            run.manifest_path = str(manifest_path)
+            run.manifest_signature_path = str(sig_path)
+            run.signed_with_key_id = sign_outcome.signed_with_key_id
+            run.error_text = None
+
+            # Derived per-package index for the preflight availability
+            # resolver. Reads the manifest file once, writes one row per parsed
+            # package entry into mirror_sync_run_packages. Use the safe wrapper
+            # so an index failure never breaks the parent sync transaction; the
+            # backfill helper retries on first preflight.
+            from .. import mirror_package_index  # local import: avoid cycles
+
+            mirror_package_index.populate_from_run_safe(db, run)
+
+            mirror.last_sync_finished_at = now
+            mirror.last_sync_status = "ok"
+            mirror.last_sync_error = None
+            mirror.current_disk_bytes = run.byte_count
+
+            # Clear any prior on-disk error breadcrumb so an operator looking
+            # at .last-error in the volume sees a fresh state.
+            try:
+                last_error_path(slug).unlink(missing_ok=True)
+            except OSError as exc:  # pragma: no cover - belt
+                logger.warning("couldn't unlink .last-error for %s: %s", slug, exc)
+
+            # Recovery alert: gated on the failed-to-ok transition. The
+            # caller's prior_status capture happens before the claim path
+            # mutates last_sync_status to 'running', so this still reflects
+            # the *previous completed* status, not 'running'.
+            if prior_status == "failed":
+                events.append(mirror_alerts.build_sync_completed_event(mirror))
+
+            # Post-success retention. Drops ok run rows outside the retention
+            # window. Bytes in live/ and work/ are NOT touched. Runs in the same
+            # session so finalization and retention commit atomically. The
+            # dropped runs' manifest files are removed only after that commit:
+            # until then they may still describe what stays published.
+            #
+            # Retention uses a fresh ``utcnow()``: its "within the last N
+            # days" policy is best served by real-clock time rather than the
+            # orchestrator's start-time ``now`` (which can be hours stale
+            # after a long sync).
+            #
+            # No outer try/except: unlink errors are already swallowed
+            # inside retention (orphaned files surface via logs); a DB /
+            # session error here SHOULD bubble so the caller's belt-finalize
+            # rolls back rather than pretending the sync was clean.
+            from ..mirror_retention import apply_retention_for_mirror
+
+            retention = apply_retention_for_mirror(db, mirror, defer_files=True)
+
+            publication.commit(db, run)
+    except OSError as exc:
         cleanup_staged(slug, run.id)
-        err = promote_result.error_text or "promotion failed"
-        _finalize_failed(db, mirror, run, now, error_text=err)
-        events.append(mirror_alerts.build_sync_failed_event(mirror, err))
-        return False, events
+        return fail(MirrorFailure.PUBLISH, f"publication failed: {exc}")
 
-    # ---- (5) promote staged manifest+sig into snapshots/ -------------------
-    try:
-        manifest_path, sig_path = promote_staged_manifest(slug, run.id)
-    except (FileNotFoundError, OSError) as exc:
-        # rsync succeeded but the staged sidecar promote failed. live/
-        # has new content; the manifest is missing. Mark failed; an
-        # operator can re-sync to re-stage + re-promote (next run will
-        # also re-sign live/).
-        err = f"manifest promote failed post-rsync: {exc}"
-        _finalize_failed(db, mirror, run, now, error_text=err)
-        events.append(mirror_alerts.build_sync_failed_event(mirror, err))
-        return False, events
+    # The new generation is confirmed and the dropped rows are gone.
+    from ..mirror_retention import remove_dropped_files
 
-    # ---- (6) finalize ok ---------------------------------------------------
-    run.status = "ok"
-    run.finished_at = now
-    run.byte_count = sign_outcome.manifest_byte_count
-    run.package_count = sign_outcome.manifest_package_count
-    run.manifest_sha256 = sign_outcome.manifest_sha256
-    run.manifest_path = str(manifest_path)
-    run.manifest_signature_path = str(sig_path)
-    run.signed_with_key_id = sign_outcome.signed_with_key_id
-    run.error_text = None
-
-    # PRA-164 slice 3: derived per-package index for the preflight
-    # availability resolver. Reads the manifest file once, writes one
-    # row per parsed package entry into mirror_sync_run_packages. Use
-    # the safe wrapper so an index failure never breaks the parent
-    # sync transaction — the backfill helper retries on first preflight.
-    from .. import mirror_package_index  # local import: avoid cycles
-
-    mirror_package_index.populate_from_run_safe(db, run)
-
-    mirror.last_sync_finished_at = now
-    mirror.last_sync_status = "ok"
-    mirror.last_sync_error = None
-    mirror.current_disk_bytes = run.byte_count
-
-    # Clear any prior on-disk error breadcrumb so an operator looking
-    # at .last-error in the volume sees a fresh state.
-    try:
-        last_error_path(slug).unlink(missing_ok=True)
-    except OSError as exc:  # pragma: no cover - belt
-        logger.warning("couldn't unlink .last-error for %s: %s", slug, exc)
-
-    # Recovery alert: gated on the failed → ok transition. The
-    # caller's prior_status capture happens before the claim path
-    # mutates last_sync_status to 'running', so this still reflects
-    # the *previous completed* status, not 'running'.
-    if prior_status == "failed":
-        events.append(mirror_alerts.build_sync_completed_event(mirror))
-
-    # PRA-157 #4: post-success retention. Drops ok run rows + their
-    # manifest JSON files outside the retention window. Bytes in
-    # live/work/ are NOT touched — PRA-159 owns byte-level
-    # immutability when channels need it. Runs in the same session
-    # so finalization and retention commit atomically (caller
-    # commits after this function returns).
-    #
-    # Retention uses a fresh ``utcnow()`` — its "within the last N
-    # days" policy is best served by real-clock time rather than the
-    # orchestrator's start-time ``now`` (which can be hours stale
-    # after a long sync).
-    #
-    # No outer try/except: unlink errors are already swallowed
-    # inside retention (orphaned files surface via logs); a DB /
-    # session error here SHOULD bubble so the caller's belt-finalize
-    # rolls back rather than pretending the sync was clean.
-    from ..mirror_retention import apply_retention_for_mirror
-
-    apply_retention_for_mirror(db, mirror)
+    remove_dropped_files(slug, retention.deferred)
 
     return True, events
+
+
+def _upstream_trust_anchors(db, mirror) -> List[str]:  # noqa: ANN001
+    """Keys the engine needs to fetch and check an RPM repository signature."""
+    if not (
+        mirror.package_family == "rpm"
+        and mirror.verify_upstream_signature
+        and mirror.source_mode == "upstream_sync"
+    ):
+        return []
+    return [k.armored_public_key for k in MirrorUpstreamKeyService(db).list_keys()]
 
 
 class _SignOutcome:
@@ -309,9 +333,9 @@ def _sign_run_in_work(db, mirror, run, work: Path) -> _SignOutcome:  # noqa: ANN
       4. Build manifest from work/ (the already-signed tree).
       5. Sign manifest → snapshots-staging/<run_id>/manifest.json{,.sig}.
 
-    On success, the caller proceeds to rsync work/ → live/ then promotes
-    the staged sidecar. On failure, the caller calls ``cleanup_staged``
-    and finalizes the run as failed; live/ is never touched.
+    On success, the caller publishes work/ and promotes the staged
+    sidecar. On failure, the caller calls ``cleanup_staged`` and
+    finalizes the run as failed; live/ is never touched.
 
     Vault read failures (no public_armored, missing private_armored,
     fingerprint mismatch) raise rather than being squashed into a
@@ -391,9 +415,15 @@ def _finalize_failed(
     mirror,  # noqa: ANN001
     run,  # noqa: ANN001
     now: datetime,
+    failure: MirrorFailure,
     *,
-    error_text: str,
+    detail: Optional[str] = None,
 ) -> None:
+    """Record a failed run. Only the category's fixed message is stored; the
+    detail goes to the application log.
+    """
+    log_failure(logger, mirror.slug, failure, detail)
+    error_text = failure.value
     run.status = "failed"
     run.finished_at = now
     run.error_text = error_text
@@ -408,69 +438,3 @@ def _finalize_failed(
         path.write_text(error_text)
     except OSError as exc:  # pragma: no cover - belt
         logger.warning("couldn't write .last-error for %s: %s", mirror.slug, exc)
-
-
-class _PromoteResult:
-    __slots__ = ("ok", "error_text")
-
-    def __init__(self, ok: bool, error_text: Optional[str] = None):
-        self.ok = ok
-        self.error_text = error_text
-
-
-def _promote_work_to_live(work: Path, live: Path) -> _PromoteResult:
-    """``rsync --delete work/ live/`` promotion.
-
-    Trailing slashes matter: ``rsync work/ live/`` copies the
-    contents of work into live (not the work directory itself).
-    ``--delete`` ensures live mirrors work exactly — files removed
-    upstream are removed locally.
-
-    Falls back to a copy-then-replace if rsync is missing (shouldn't
-    happen in our containers, but a deploying operator who removes
-    rsync from the image deserves a clear error rather than a
-    crash).
-    """
-    if not work.exists():
-        return _PromoteResult(ok=False, error_text=f"work dir {work} missing post-sync")
-    live.mkdir(parents=True, exist_ok=True)
-
-    if shutil.which("rsync") is None:
-        return _PromoteResult(
-            ok=False,
-            error_text=(
-                "rsync not found on PATH — Dockerfile must install "
-                "the 'rsync' package"
-            ),
-        )
-
-    argv = [
-        "rsync",
-        "-a",  # archive: preserve perms, times, links, ownership
-        "--delete",  # remove from live what's no longer in work
-        f"{str(work).rstrip('/')}/",  # trailing slash = contents-of
-        f"{str(live).rstrip('/')}/",
-    ]
-    try:
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            timeout=RSYNC_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return _PromoteResult(
-            ok=False,
-            error_text=(f"rsync promotion exceeded {RSYNC_TIMEOUT_SECONDS}s timeout"),
-        )
-
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or b"")[-ERROR_TAIL_BYTES:]
-        return _PromoteResult(
-            ok=False,
-            error_text=(
-                f"rsync exited rc={proc.returncode}; "
-                f"tail: {tail.decode('utf-8', errors='replace')}"
-            ),
-        )
-    return _PromoteResult(ok=True)

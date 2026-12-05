@@ -11,6 +11,9 @@ Layout invariant::
         <mirror-slug>/
             work/                   # debmirror/reposync working dir
             live/                   # last coherent published tree
+            .live.next/             # a generation being built or retired
+            .live.lock              # held while live/ is being replaced
+            .live.journal           # a switch not yet settled
             snapshots/
                 <run_id>.manifest.json
             sync.lock               # filesystem belt; advisory lock is the belt

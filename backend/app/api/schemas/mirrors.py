@@ -19,6 +19,11 @@ from typing import List, Optional
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, validator
 
+from app.services.mirror_url_credentials import (
+    is_redaction_placeholder,
+    new_url_problem,
+)
+
 VALID_PACKAGE_FAMILIES = {"deb", "rpm"}
 VALID_SOURCE_MODES = {"upstream_sync", "imported_offline"}
 VALID_SYNC_STATUSES = {"idle", "running", "ok", "failed"}
@@ -63,6 +68,18 @@ def _validate_string_list(v) -> List[str]:
             raise ValueError("entries must be non-empty")
         out.append(item)
     return out
+
+
+def _validate_upstream_url(v: str) -> str:
+    if len(v) > URL_MAX_LEN:
+        raise ValueError(f"upstream_url exceeds {URL_MAX_LEN} characters")
+    if not v.lower().startswith(("http://", "https://", "rsync://", "ftp://")):
+        raise ValueError("upstream_url must be http://, https://, rsync://, or ftp://")
+    v = v.strip()
+    problem = new_url_problem(v)
+    if problem:
+        raise ValueError(problem)
+    return v
 
 
 def _validate_cron(v: str) -> str:
@@ -125,13 +142,7 @@ class MirrorRepoCreate(BaseModel):
     def _upstream_url(cls, v):  # pylint: disable=no-self-argument
         if not isinstance(v, str) or not v.strip():
             raise ValueError("upstream_url is required")
-        if len(v) > URL_MAX_LEN:
-            raise ValueError(f"upstream_url exceeds {URL_MAX_LEN} characters")
-        if not v.lower().startswith(("http://", "https://", "rsync://", "ftp://")):
-            raise ValueError(
-                "upstream_url must be http://, https://, rsync://, or ftp://"
-            )
-        return v.strip()
+        return _validate_upstream_url(v)
 
     @validator("distribution")
     def _distribution(cls, v):  # pylint: disable=no-self-argument
@@ -220,13 +231,11 @@ class MirrorRepoUpdate(BaseModel):
             return v
         if not isinstance(v, str) or not v.strip():
             raise ValueError("upstream_url cannot be blank")
-        if len(v) > URL_MAX_LEN:
-            raise ValueError(f"upstream_url exceeds {URL_MAX_LEN} characters")
-        if not v.lower().startswith(("http://", "https://", "rsync://", "ftp://")):
-            raise ValueError(
-                "upstream_url must be http://, https://, rsync://, or ftp://"
-            )
-        return v.strip()
+        # A client that saves a form unchanged sends back the redacted value
+        # it was shown. The route accepts that only as "keep the stored URL".
+        if is_redaction_placeholder(v.strip()):
+            return v.strip()
+        return _validate_upstream_url(v)
 
     @validator("distribution")
     def _distribution(cls, v):  # pylint: disable=no-self-argument
@@ -300,6 +309,9 @@ class MirrorRepoRead(BaseModel):
     display_name: str
     package_family: str
     upstream_url: str
+    # True when the stored URL carries credentials: ``upstream_url`` is then a
+    # redacted form and the mirror should be given a credential-free URL.
+    upstream_url_redacted: bool
     distribution: str
     components: List[str]
     architectures: List[str]

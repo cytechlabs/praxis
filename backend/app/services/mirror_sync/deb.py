@@ -34,7 +34,8 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
 
-from . import SyncResult, _run_subprocess, decode_string_list
+from ..mirror_failures import MirrorFailure
+from . import SyncResult, _run_subprocess, decode_string_list, refuse_credential_url
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +51,17 @@ _MISSING_DEBMIRROR_MSG = (
 
 class DebSyncEngine:
     def sync(self, mirror, work_dir: Path) -> SyncResult:  # noqa: ANN001
+        refused = refuse_credential_url(mirror)
+        if refused:
+            return refused
         try:
             argv = _build_debmirror_argv(mirror, work_dir)
         except ValueError as exc:
-            return SyncResult(ok=False, error_text=f"argv build failed: {exc}")
+            return SyncResult(
+                ok=False,
+                error_text=f"argv build failed: {exc}",
+                failure=MirrorFailure.INVALID_CONFIGURATION,
+            )
 
         work_dir.mkdir(parents=True, exist_ok=True)
         logger.info("debmirror starting for %s: %s", mirror.slug, " ".join(argv))

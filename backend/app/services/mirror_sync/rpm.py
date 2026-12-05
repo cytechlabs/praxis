@@ -8,6 +8,7 @@ mirror tool. Argument shape::
         --releasever=praxis \\
         --repofrompath=<slug>,<upstream_url> \\
         --repo=<slug> \\
+        --setopt=<slug>.skip_if_unavailable=False \\
         --download-metadata \\
         --norepopath \\
         --delete \\
@@ -20,6 +21,15 @@ without one when running outside a configured host. The upstream URL
 should be fully resolved to a concrete release before reaching us
 (the caller doesn't substitute ``$releasever``); this is just to
 satisfy dnf's preflight.
+
+``skip_if_unavailable`` is forced off because the distribution default
+makes dnf ignore an upstream it cannot reach and exit successfully, which
+would record a failed sync as healthy.
+
+With upstream signature verification on, dnf is also told to check the
+repository signature against the operator's trust keys. That is what makes it
+download ``repodata/repomd.xml.asc`` for the pre-sign gate, which still makes
+its own decision.
 
 ``--download-metadata`` keeps upstream's ``repodata/`` as
 authoritative — v1 doesn't run ``createrepo_c`` to regenerate. If
@@ -34,10 +44,13 @@ from __future__ import annotations
 
 import logging
 import re
+import tempfile
+from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
-from . import SyncResult, _run_subprocess, decode_string_list
+from ..mirror_failures import MirrorFailure
+from . import SyncResult, _run_subprocess, decode_string_list, refuse_credential_url
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +78,12 @@ _DNF_REPO_VAR_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 # absent noarch RPMs.
 _NOARCH = "noarch"
 
+# How dnf reports that its repository signature check refused an upstream.
+_SIGNATURE_REFUSALS = (
+    "repomd.xml GPG signature verification error",
+    "GPG verification is enabled, but GPG signature is not available",
+)
+
 _MISSING_DNF_MSG = (
     "dnf not found on PATH — Dockerfile must install the "
     "'dnf' and 'dnf-plugins-core' packages"
@@ -72,11 +91,26 @@ _MISSING_DNF_MSG = (
 
 
 class RpmSyncEngine:
-    def sync(self, mirror, work_dir: Path) -> SyncResult:  # noqa: ANN001
+    def sync(
+        self,
+        mirror,  # noqa: ANN001
+        work_dir: Path,
+        trust_anchors: Sequence[str] = (),
+    ) -> SyncResult:
+        """``trust_anchors`` are the armored public keys the operator trusts
+        for upstream repositories; used only when the mirror verifies them.
+        """
+        refused = refuse_credential_url(mirror)
+        if refused:
+            return refused
         try:
             argv = _build_dnf_reposync_argv(mirror, work_dir)
         except ValueError as exc:
-            return SyncResult(ok=False, error_text=f"argv build failed: {exc}")
+            return SyncResult(
+                ok=False,
+                error_text=f"argv build failed: {exc}",
+                failure=MirrorFailure.INVALID_CONFIGURATION,
+            )
 
         work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -103,18 +137,57 @@ class RpmSyncEngine:
 
         logger.info("dnf reposync starting for %s: %s", mirror.slug, " ".join(argv))
 
-        return _run_subprocess(
-            argv,
-            timeout_seconds=DNF_REPOSYNC_TIMEOUT_SECONDS,
-            missing_binary_msg=_MISSING_DNF_MSG,
-            label="dnf reposync",
-            cwd=str(state_dir),
-            env_overrides={"HOME": str(state_dir)},
-        )
+        if not (mirror.verify_upstream_signature and trust_anchors):
+            # Without keys the pre-sign gate refuses a verifying mirror.
+            return _reposync(argv, state_dir)
+
+        # A fresh cache and keyring per run: only the keys trusted now count.
+        with tempfile.TemporaryDirectory(prefix="praxis-dnf-") as private:
+            options = _signature_check_options(
+                mirror.slug, trust_anchors, Path(private)
+            )
+            result = _reposync(argv + options, state_dir)
+        if not result.ok and any(
+            marker in (result.error_text or "") for marker in _SIGNATURE_REFUSALS
+        ):
+            return replace(result, failure=MirrorFailure.UPSTREAM_SIGNATURE)
+        return result
 
     def estimate_sync_bytes(self, mirror) -> Optional[int]:  # noqa: ANN001
         # v1: no upfront estimate. Same as DebSyncEngine.
         return None
+
+
+def _reposync(argv: List[str], state_dir: Path) -> SyncResult:
+    return _run_subprocess(
+        argv,
+        timeout_seconds=DNF_REPOSYNC_TIMEOUT_SECONDS,
+        missing_binary_msg=_MISSING_DNF_MSG,
+        label="dnf reposync",
+        cwd=str(state_dir),
+        env_overrides={"HOME": str(state_dir)},
+    )
+
+
+def _signature_check_options(
+    repoid: str, trust_anchors: Sequence[str], private: Path
+) -> List[str]:
+    """Options that require a valid repository signature from one of
+    ``trust_anchors``. ``--assumeyes`` lets dnf import exactly those keys into
+    the private keyring without prompting.
+    """
+    key_urls = []
+    for number, armored in enumerate(trust_anchors):
+        path = private / f"anchor-{number}.asc"
+        path.write_text(armored)
+        key_urls.append(path.resolve().as_uri())
+    return [
+        "--assumeyes",
+        f"--setopt={repoid}.repo_gpgcheck=1",
+        f"--setopt={repoid}.gpgkey={','.join(key_urls)}",
+        f"--setopt=cachedir={private.resolve() / 'cache'}",
+        f"--setopt=logdir={private.resolve() / 'log'}",
+    ]
 
 
 def _build_dnf_reposync_argv(mirror, work_dir: Path) -> List[str]:  # noqa: ANN001
@@ -156,6 +229,7 @@ def _build_dnf_reposync_argv(mirror, work_dir: Path) -> List[str]:  # noqa: ANN0
         f"--releasever={RELEASEVER_SENTINEL}",
         f"--repofrompath={repoid},{upstream}",
         f"--repo={repoid}",
+        f"--setopt={repoid}.skip_if_unavailable=False",
         "--download-metadata",
         "--norepopath",
         "--delete",

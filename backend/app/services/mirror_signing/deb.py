@@ -24,7 +24,7 @@ import logging
 from pathlib import Path
 
 from .. import mirror_gpg
-from . import SigningResult
+from . import SigningResult, containment_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,12 @@ class DebSigningEngine:
             # decides whether that's a sync-level failure (it likely
             # is, but that's not the signing engine's call).
             return SigningResult(ok=True, signed_files=[])
+
+        refused = containment_refusal(work_dir, release_files)
+        if refused:
+            return SigningResult(
+                ok=False, signed_files=signed, error_text=f"deb signing: {refused}"
+            )
 
         for release_path in release_files:
             try:
@@ -127,11 +133,11 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` via a sibling ``.tmp`` + ``replace``.
 
     ``Path.replace`` is atomic on the same filesystem (single rename
-    syscall). Live readers either see the prior file or the new one,
-    never a half-written intermediate. Required because slice #2c's
-    sign-current primitive runs against ``live/`` directly — the
-    files we're rewriting may be served to clients concurrently.
+    syscall). Required because sign-current signs a copy whose files are
+    shared with the published tree: a file is only ever replaced, never
+    written into.
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.unlink(missing_ok=True)  # a leftover could be a shared file
     tmp.write_bytes(data)
     tmp.replace(path)

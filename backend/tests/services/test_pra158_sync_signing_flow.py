@@ -18,6 +18,7 @@ import pytest
 from app.db.models import MirrorRepo, MirrorSyncRun
 from app.services import mirror_disk
 from app.services import mirror_signing_key_service as svc_module
+from app.services.mirror_failures import MirrorFailure
 from app.services.mirror_gpg import gpg_available
 from app.services.mirror_sync import SyncResult
 from tests.helpers.armor import pgp_private_block
@@ -182,6 +183,8 @@ def test_sync_signs_native_metadata_and_manifest(
     # Per-run staging dir was cleaned up after promote.
     staging = isolate_mirror_root / mirror.slug / "snapshots-staging" / str(run.id)
     assert not staging.exists()
+    # Nothing of the publication is left beside live/.
+    assert not (isolate_mirror_root / mirror.slug / ".live.next").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +221,7 @@ def test_signing_failure_cleans_staging_and_preserves_live(
 
     assert ok is False
     assert run.status == "failed"
-    assert "forced signing failure" in (run.error_text or "")
+    assert run.error_text == MirrorFailure.SIGNING.value
     # No promote happened — live/ never created.
     live = isolate_mirror_root / mirror.slug / "live"
     assert not live.exists() or not any(live.iterdir())
@@ -281,6 +284,7 @@ def test_sign_current_signs_existing_live_tree(
 
     assert (dist / "InRelease").is_file()
     assert (dist / "Release.gpg").is_file()
+    assert not (live.parent / ".live.next").exists()
 
 
 def test_sign_current_refuses_when_live_empty(
@@ -307,7 +311,7 @@ def test_sign_current_refuses_when_live_empty(
 
     assert result.ok is False
     assert run.status == "failed"
-    assert "live/ for mirror" in (run.error_text or "")
+    assert run.error_text == MirrorFailure.NOTHING_TO_SIGN.value
 
 
 # ---------------------------------------------------------------------------

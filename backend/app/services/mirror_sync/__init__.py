@@ -21,9 +21,12 @@ import subprocess
 from dataclasses import dataclass
 from typing import List, Optional, Protocol, Sequence
 
+from ..mirror_failures import MirrorFailure
+from ..mirror_url_credentials import redact_urls_in_text, url_is_sensitive
+
 logger = logging.getLogger(__name__)
 
-# Tail bytes of stdout/stderr captured into ``error_text`` on
+# Tail characters of stdout/stderr captured into ``error_text`` on
 # subprocess failure. Both apt and dnf mirror tools are verbose; the
 # tail is the diagnostic that matters.
 ERROR_TAIL_BYTES = 8 * 1024
@@ -32,7 +35,8 @@ ERROR_TAIL_BYTES = 8 * 1024
 @dataclass(frozen=True)
 class SyncResult:
     ok: bool
-    error_text: Optional[str] = None  # populated when ok=False
+    error_text: Optional[str] = None  # diagnostic detail when ok=False
+    failure: Optional[MirrorFailure] = None  # category when ok=False
 
 
 class SyncEngine(Protocol):
@@ -80,6 +84,16 @@ def engine_for(mirror) -> SyncEngine:  # noqa: ANN001
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
+
+
+def refuse_credential_url(mirror) -> Optional[SyncResult]:  # noqa: ANN001
+    """The refusal for a mirror whose stored URL carries credentials, or
+    ``None``. Engines return it before building or running any command.
+    """
+    if not url_is_sensitive(mirror.upstream_url):
+        return None
+    failure = MirrorFailure.CREDENTIAL_URL
+    return SyncResult(ok=False, error_text=failure.value, failure=failure)
 
 
 def decode_string_list(raw: Optional[str], field_name: str) -> List[str]:
@@ -133,8 +147,8 @@ def _run_subprocess(
     creates ``.rpmdb/`` under ``$HOME`` (not cwd) on first run, and
     the praxis user's HOME is ``/app`` in production (PRA-157 #6-a).
 
-    Both engines pass ``capture_output=True`` so we can capture the
-    last ``ERROR_TAIL_BYTES`` of output on rc != 0.
+    Output is captured and its tail reported on rc != 0, with URL
+    credentials redacted from the whole output before it is truncated.
     """
     import os
 
@@ -156,18 +170,22 @@ def _run_subprocess(
         return SyncResult(
             ok=False,
             error_text=f"{label} exceeded {timeout_seconds}s timeout",
+            failure=MirrorFailure.TIMEOUT,
         )
     except FileNotFoundError:
-        return SyncResult(ok=False, error_text=missing_binary_msg)
-
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or b"")[-ERROR_TAIL_BYTES:]
         return SyncResult(
             ok=False,
-            error_text=(
-                f"{label} exited with rc={proc.returncode}; "
-                f"tail: {tail.decode('utf-8', errors='replace')}"
-            ),
+            error_text=missing_binary_msg,
+            failure=MirrorFailure.TOOL_MISSING,
+        )
+
+    if proc.returncode != 0:
+        output = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")
+        tail = redact_urls_in_text(output)[-ERROR_TAIL_BYTES:]
+        return SyncResult(
+            ok=False,
+            error_text=f"{label} exited with rc={proc.returncode}; tail: {tail}",
+            failure=MirrorFailure.UPSTREAM_SYNC,
         )
 
     return SyncResult(ok=True)

@@ -19,6 +19,11 @@ from ...services.alert_service import (
     force_retry,
     send_test_alert,
 )
+from ...services.mirror_failures import (
+    MIRROR_ALERT_EVENTS,
+    public_alert_text,
+    public_delivery_error,
+)
 
 router = APIRouter(redirect_slashes=False)
 
@@ -98,15 +103,22 @@ def _config_to_dict(c: AlertConfig) -> Dict[str, Any]:
     }
 
 
-def _history_to_dict(h: AlertHistory) -> Dict[str, Any]:
+def _history_message(db: Session, h: AlertHistory) -> str:
+    if h.event_type not in MIRROR_ALERT_EVENTS:
+        return h.message
+    text = public_alert_text(db, h.event_type, h.message)
+    return f"{text.title}: {text.message}"
+
+
+def _history_to_dict(db: Session, h: AlertHistory) -> Dict[str, Any]:
     return {
         "id": h.id,
         "alert_config_id": h.alert_config_id,
         "event_type": h.event_type,
-        "message": h.message,
+        "message": _history_message(db, h),
         "sent_at": _utc_iso(h.sent_at),
         "status": h.status,
-        "error_message": h.error_message,
+        "error_message": public_delivery_error(h.event_type, h.error_message),
         "response_code": h.response_code,
         "attempt_count": h.attempt_count,
         "next_retry_at": _utc_iso(h.next_retry_at),
@@ -281,7 +293,7 @@ async def list_alert_history(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "history": [_history_to_dict(h) for h in records],
+        "history": [_history_to_dict(db, h) for h in records],
     }
 
 
@@ -316,4 +328,4 @@ async def retry_delivery(
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("message"))
     db.refresh(record)
-    return {"status": "success", "delivery": _history_to_dict(record)}
+    return {"status": "success", "delivery": _history_to_dict(db, record)}

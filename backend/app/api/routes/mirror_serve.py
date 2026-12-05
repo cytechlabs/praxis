@@ -27,6 +27,10 @@ Path-traversal guard (CRITICAL):
     OK but escaping; both look like "file not found").
   * Symlinks inside ``live/`` that point outside live/ are also
     rejected by the realpath-prefix check.
+  * The file is then opened component by component without following
+    links, authorized as that open file, and streamed from it
+    (``mirror_download``). Nothing reopens it by name. A file the trace
+    policy concerns is streamed from a private inspected copy.
 
 Authentication is ENFORCED — this router is mounted with
 ``prefix="/mirrors/{slug}/serve"`` BEFORE the bare ``/mirrors``
@@ -37,12 +41,14 @@ surprises). The JWT auth middleware allow-lists this prefix so
 apt/dnf can present the bearer in the standard ``Authorization``
 header without going through the JWT login flow.
 
+Download semantics:
+  * Only regular file ``GET`` is supported; ``HEAD`` returns 405.
+  * Single and multiple byte ranges, ``If-Range``, ``ETag`` and
+    ``Last-Modified`` follow Starlette's ``FileResponse``. For an inspected
+    copy the ``ETag`` is its content hash, and ``If-Range`` must name it.
+
 NOT in scope for slice #2:
-  * Directory listing (``HEAD`` returns 405; only regular file
-    GET is supported).
-  * Range requests (apt/dnf don't typically need them for repo
-    metadata; range support can land later if mirror sizes make
-    full-body downloads costly).
+  * Directory listing.
 """
 
 from __future__ import annotations
@@ -50,15 +56,17 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-from pathlib import Path
-from typing import Optional
+import os
+from typing import Dict, Optional
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.db.models import HostMirrorServeCredential, MirrorRepo
 from app.db.session import get_db
+from app.services.mirror_download import Download, open_download
 from app.services.mirror_paths import live_dir
 from app.services.mirror_serve_credential_service import MirrorServeCredentialService
 
@@ -107,32 +115,90 @@ def _extract_bearer(request: Request) -> Optional[str]:
     return None
 
 
-def _resolve_safe_target(slug: str, requested: str) -> Optional[Path]:
-    """Realpath-prefix guard.
+# Opening a file can wait for an inspection of its tree. Each mirror has its own
+# few worker threads, so that wait holds up neither other mirrors nor the rest of
+# the application. A mirror's limit is held only while downloads of it open.
+_OPENERS_PER_MIRROR = 8
+_openers: Dict[str, "_Openers"] = {}
 
-    Returns the resolved path on success, ``None`` if anything looks
-    like traversal / symlink escape / nonexistent.
-    """
-    live_root = live_dir(slug).resolve()
-    if not live_root.exists():
-        return None
 
-    # Strip leading slashes so the join behaves intuitively (bare
-    # ``foo/bar`` not ``/foo/bar`` which would discard the live_root
-    # prefix on POSIX).
-    safe = requested.lstrip("/")
-    if not safe:
-        return None
+class _Openers:
+    def __init__(self) -> None:
+        self.limiter = anyio.CapacityLimiter(_OPENERS_PER_MIRROR)
+        self.users = 0
 
-    candidate = (live_root / safe).resolve()
+
+async def _open_off_the_loop(slug: str, requested: str) -> Optional[Download]:
+    """``open_download`` for one mirror, run in a worker thread."""
+    openers = _openers.get(slug)
+    if openers is None:
+        openers = _openers[slug] = _Openers()
+    openers.users += 1
+    opened: list = []
+
+    def work() -> None:
+        opened.append(open_download(live_dir(slug), requested))
+
     try:
-        candidate.relative_to(live_root)
-    except ValueError:
-        return None
+        await anyio.to_thread.run_sync(work, limiter=openers.limiter)
+    except BaseException:
+        for download in opened:
+            if download is not None:
+                os.close(download.handle)
+        raise
+    finally:
+        openers.users -= 1
+        if not openers.users:
+            del _openers[slug]
+    return opened[0]
 
-    if not candidate.exists() or not candidate.is_file():
-        return None
-    return candidate
+
+class _OpenFileResponse(FileResponse):
+    """Streams an authorized open file with ``FileResponse``'s handling of ranges
+    and validators, then closes it.
+    """
+
+    def __init__(self, download: Download) -> None:
+        # The process's own handle: opening this reaches the same file, even
+        # after its name has been replaced or removed. An inspected copy is
+        # identified by its content, which times and size need not reveal.
+        super().__init__(
+            f"/proc/self/fd/{download.handle}",
+            headers={"etag": f'"{download.digest}"'} if download.digest else None,
+            media_type="application/octet-stream",
+            stat_result=download.status,
+        )
+        self.download = download
+
+    async def __call__(self, scope, receive, send) -> None:
+        # A server sending a path by itself could open it after the handle closed.
+        extensions = dict(scope.get("extensions") or {})
+        extensions.pop("http.response.pathsend", None)
+        try:
+            await super().__call__(
+                {
+                    **scope,
+                    "extensions": extensions,
+                    "headers": self._request_headers(scope["headers"]),
+                },
+                receive,
+                send,
+            )
+        finally:
+            os.close(self.download.handle)
+
+    def _request_headers(self, headers: list) -> list:
+        """The request headers to answer. For an inspected copy, ``If-Range``
+        holds only if it names the content: a matching date does not show that
+        the content is the same, so the whole file is sent.
+        """
+        etag = self.headers["etag"].encode("latin-1")
+        stale = self.download.digest is not None and any(
+            name == b"if-range" and value != etag for name, value in headers
+        )
+        if not stale:
+            return headers
+        return [item for item in headers if item[0] not in (b"range", b"if-range")]
 
 
 def _verify_bearer(
@@ -202,14 +268,21 @@ async def serve_mirror_file(
             headers={"WWW-Authenticate": 'Bearer realm="praxis-mirror"'},
         )
 
-    target = _resolve_safe_target(slug, path)
-    if target is None:
+    # The filesystem checks stay off the event loop. A published tree can hold a
+    # debmirror trace file that names its upstream with credentials, or links
+    # from the trace directory to such a file; it is withheld under every path
+    # that reaches it, rather than rewritten.
+    download = await _open_off_the_loop(slug, path)
+    if download is None:
         # 404 covers both real misses AND traversal attempts. Don't
         # leak the discrimination to the caller.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
 
-    # Best-effort last_used_at stamp. Failure here MUST NOT block
-    # the response — last_used_at is diagnostic, not security.
-    MirrorServeCredentialService(db).stamp_used(cred)
-
-    return FileResponse(target, media_type="application/octet-stream")
+    try:
+        # Best-effort last_used_at stamp. Failure here MUST NOT block
+        # the response: last_used_at is diagnostic, not security.
+        MirrorServeCredentialService(db).stamp_used(cred)
+        return _OpenFileResponse(download)
+    except BaseException:
+        os.close(download.handle)
+        raise
