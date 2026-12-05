@@ -51,14 +51,16 @@ those state transitions and are NOT touched here.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db.models import (
     AuditEvent,
+    ContentProfile,
     HostFacts,
     MaintenanceWindow,
     MirrorSyncRun,
@@ -642,8 +644,6 @@ def _resolve_host_row(
         # Look up package_family on the underlying ContentProfile row so
         # later slices' content availability checks have it without
         # re-resolving. ``ResolvedBinding`` doesn't carry it.
-        from ..db.models import ContentProfile  # local import: avoid cycles
-
         family_row = (
             db.query(ContentProfile.package_family)
             .filter(ContentProfile.id == binding.profile_id)
@@ -913,11 +913,14 @@ def _summarize(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return summary
 
 
-def _advisory_snapshot(
+def advisory_snapshot(
     advisory: Optional[PatchAdvisory],
 ) -> Dict[str, Any]:
-    """Snapshot the advisory metadata fields the slice 4 UI / audit
-    surface need without joining ``patch_advisories`` again."""
+    """The advisory fields stored on a selection row.
+
+    Shared by every selector that writes selection rows (plans, direct
+    updates and remediation) so the stored snapshot has one shape. With no
+    advisory every key is present and null."""
     if advisory is None:
         return {
             "advisory_id_snapshot": None,
@@ -995,6 +998,70 @@ def security_selection(db: Session, system_id: int) -> Dict[str, List[Dict[str, 
     return by_name
 
 
+def _inventory_missing_row(policy: PatchPolicy, system_id: int) -> Dict[str, Any]:
+    """The single placeholder row of a host with no recorded inventory."""
+    return {
+        "package_name": INVENTORY_MISSING_PACKAGE_NAME,
+        "installed_version_snapshot": None,
+        "available_version_snapshot": None,
+        "selection_reason": SELECTION_REASON_INVENTORY_MISSING,
+        "state": SELECTION_STATE_UNRESOLVABLE,
+        "details": {
+            "scope_kind": policy.scope_kind,
+            "system_id": system_id,
+            "message": (
+                "host has no installed packages and no available "
+                "updates recorded; selection preview cannot be "
+                "computed without inventory"
+            ),
+        },
+        **advisory_snapshot(None),
+    }
+
+
+def _select_for_scope(
+    db: Session,
+    *,
+    system_id: int,
+    scope_kind: str,
+    scope_packages: Set[str],
+    installed_by_name: Dict[str, Package],
+    update_by_name: Dict[str, Tuple[PackageUpdate, Package]],
+) -> List[Dict[str, Any]]:
+    """The rows the policy's package scope selects, before candidate guards."""
+    if scope_kind == "security_only":
+        return _select_security_only(
+            db,
+            system_id=system_id,
+            installed_by_name=installed_by_name,
+            update_by_name=update_by_name,
+        )
+    if scope_kind == "full":
+        return _select_full(
+            update_by_name=update_by_name,
+            installed_by_name=installed_by_name,
+        )
+    if scope_kind == "package_allowlist":
+        return _select_allowlist(
+            allowlist=scope_packages,
+            update_by_name=update_by_name,
+            installed_by_name=installed_by_name,
+        )
+    if scope_kind == "package_denylist":
+        return _select_denylist(
+            denylist=scope_packages,
+            update_by_name=update_by_name,
+            installed_by_name=installed_by_name,
+        )
+    # Defensive: the CHECK constraint already restricts scope_kind, so
+    # reaching here means the schema was widened without updating
+    # this branch. Fail loud so the gap is caught in tests.
+    raise PatchUpdatePlanError(
+        f"unsupported scope_kind={scope_kind!r}; selection-preview "
+        "needs an explicit branch for every scope vocabulary value"
+    )
+
+
 def _compute_host_selection(
     db: Session,
     *,
@@ -1019,25 +1086,7 @@ def _compute_host_selection(
     # Inventory-missing short-circuit (spec: host has no Package AND
     # no PackageUpdate rows -> single placeholder row).
     if not installed_rows and not update_rows:
-        return [
-            {
-                "package_name": INVENTORY_MISSING_PACKAGE_NAME,
-                "installed_version_snapshot": None,
-                "available_version_snapshot": None,
-                "selection_reason": SELECTION_REASON_INVENTORY_MISSING,
-                "state": SELECTION_STATE_UNRESOLVABLE,
-                "details": {
-                    "scope_kind": policy.scope_kind,
-                    "system_id": system_id,
-                    "message": (
-                        "host has no installed packages and no available "
-                        "updates recorded; selection preview cannot be "
-                        "computed without inventory"
-                    ),
-                },
-                **_advisory_snapshot(None),
-            }
-        ]
+        return [_inventory_missing_row(policy, system_id)]
 
     installed_by_name: Dict[str, Package] = {pkg.name: pkg for pkg in installed_rows}
     update_by_name: Dict[str, Tuple[PackageUpdate, Package]] = {
@@ -1046,8 +1095,6 @@ def _compute_host_selection(
 
     scope_kind = policy.scope_kind
     scope_packages = set(policy.scope_packages or [])
-
-    rows: List[Dict[str, Any]] = []
 
     if remediation is not None:
         # A remediation plan updates only the packages its request named, on the
@@ -1075,46 +1122,14 @@ def _compute_host_selection(
         rows = direct_update_service.selection_rows(db, system_id, entry, policy)
         return _apply_candidate_guards(db, rows, update_rows)
 
-    if scope_kind == "security_only":
-        rows.extend(
-            _select_security_only(
-                db,
-                system_id=system_id,
-                installed_by_name=installed_by_name,
-                update_by_name=update_by_name,
-            )
-        )
-    elif scope_kind == "full":
-        rows.extend(
-            _select_full(
-                update_by_name=update_by_name,
-                installed_by_name=installed_by_name,
-            )
-        )
-    elif scope_kind == "package_allowlist":
-        rows.extend(
-            _select_allowlist(
-                allowlist=scope_packages,
-                update_by_name=update_by_name,
-                installed_by_name=installed_by_name,
-            )
-        )
-    elif scope_kind == "package_denylist":
-        rows.extend(
-            _select_denylist(
-                denylist=scope_packages,
-                update_by_name=update_by_name,
-                installed_by_name=installed_by_name,
-            )
-        )
-    else:
-        # Defensive: PRA-161 CHECK already restricts scope_kind, so
-        # reaching here means the schema was widened without updating
-        # this branch. Fail loud so the gap is caught in tests.
-        raise PatchUpdatePlanError(
-            f"unsupported scope_kind={scope_kind!r}; selection-preview "
-            "needs an explicit branch for every scope vocabulary value"
-        )
+    rows = _select_for_scope(
+        db,
+        system_id=system_id,
+        scope_kind=scope_kind,
+        scope_packages=scope_packages,
+        installed_by_name=installed_by_name,
+        update_by_name=update_by_name,
+    )
 
     return _apply_candidate_guards(db, rows, update_rows)
 
@@ -1140,14 +1155,7 @@ def _apply_candidate_guards(
     Dispatch compares the inventory with them and never makes new ones, and the
     recorded path is never downgraded by later changes to trust.
     """
-    pairs_by_name: Dict[str, List[Tuple[PackageUpdate, Package]]] = {}
-    hosts: Dict[int, System] = {}
-    for upd, pkg in update_rows:
-        pairs_by_name.setdefault(pkg.name, []).append((upd, pkg))
-        if pkg.system_id not in hosts:
-            host = db.query(System).filter(System.id == pkg.system_id).first()
-            if host is not None:
-                hosts[pkg.system_id] = host
+    pairs_by_name, hosts = _update_pairs_and_hosts(db, update_rows)
     entries = list_origin_trusts(db)
     now = datetime.utcnow()
     for row in rows:
@@ -1166,67 +1174,103 @@ def _apply_candidate_guards(
             )
             for upd, pkg in pairs
         ]
-        if any(v["governed"] for v in views):
-            path = POLICY_REPOSITORY
-        elif details.get("advisory_origin") == "manual":
-            path = POLICY_OPERATOR_IMPORT
-        else:
-            path = POLICY_ORDINARY
-        details["policy_path"] = path
-        # A package is patched by name, which reaches every installed
-        # architecture, so every architecture must qualify and each keeps its own
-        # evidence: one architecture's origin is never read for another.
-        details["candidates"] = [candidate_snapshot(v, path) for v in views]
-        blockers: List[Dict[str, str]] = []
-        if path == POLICY_REPOSITORY:
-            for view in views:
-                for blocker in view["strict_blockers"]:
-                    if blocker not in blockers:
-                        blockers.append(blocker)
-            # A row names one version for the package, which its preflight and
-            # its install carry for every architecture. Architectures that are
-            # offered different revisions cannot be approved as one row, so
-            # they are refused here, before approval, with the revisions named.
-            offered = {(v["offered_version"], v["offered_epoch"]) for v in views}
-            if len(offered) > 1:
-                blockers.append(
-                    {
-                        "code": "architecture_versions_differ",
-                        "message": (
-                            "the architectures are offered different revisions ("
-                            + ", ".join(
-                                f"{v['architecture'] or 'unnamed'}: {v['offered_version']}"
-                                for v in views
-                            )
-                            + "), and a plan row carries one version"
-                        ),
-                    }
-                )
-        if blockers:
-            row["state"] = SELECTION_STATE_UNRESOLVABLE
-            row["selection_reason"] = SELECTION_REASON_NO_AVAILABLE_UPDATE
-            details["blockers"] = blockers
-            details["message"] = (
-                f"candidate for {row['package_name']!r} is not selected: "
-                + "; ".join(b["message"] for b in blockers)
-            )
-        row["details"] = details
+        _apply_policy_path(row, details, views)
     return rows
 
 
-def _select_security_only(
+def _update_pairs_and_hosts(
     db: Session,
-    *,
-    system_id: int,
-    installed_by_name: Dict[str, Package],
-    update_by_name: Dict[str, Tuple[PackageUpdate, Package]],
-) -> List[Dict[str, Any]]:
-    """One row per (package_name, advisory_id) where the host has an
-    ``applicable`` advisory row. Rows missing a ``PackageUpdate``
-    candidate are recorded as ``unresolvable / no_available_update``
-    so operators can spot drift between the advisory data and the
-    fleet's available updates."""
-    applicability_rows: List[Tuple[PatchAdvisoryHostApplicability, PatchAdvisory]] = (
+    update_rows: Sequence[Tuple[PackageUpdate, Package]],
+) -> Tuple[Dict[str, List[Tuple[PackageUpdate, Package]]], Dict[int, System]]:
+    """The update rows grouped by package name, and the hosts they belong to."""
+    pairs_by_name: Dict[str, List[Tuple[PackageUpdate, Package]]] = {}
+    hosts: Dict[int, System] = {}
+    for upd, pkg in update_rows:
+        pairs_by_name.setdefault(pkg.name, []).append((upd, pkg))
+        if pkg.system_id not in hosts:
+            host = db.query(System).filter(System.id == pkg.system_id).first()
+            if host is not None:
+                hosts[pkg.system_id] = host
+    return pairs_by_name, hosts
+
+
+def _apply_policy_path(
+    row: Dict[str, Any],
+    details: Dict[str, Any],
+    views: List[Dict[str, Any]],
+) -> None:
+    """Record the path and the identities on one selected row, and hold the row
+    back when the repository path refuses it."""
+    if any(v["governed"] for v in views):
+        path = POLICY_REPOSITORY
+    elif details.get("advisory_origin") == "manual":
+        path = POLICY_OPERATOR_IMPORT
+    else:
+        path = POLICY_ORDINARY
+    details["policy_path"] = path
+    # A package is patched by name, which reaches every installed
+    # architecture, so every architecture must qualify and each keeps its own
+    # evidence: one architecture's origin is never read for another.
+    details["candidates"] = [candidate_snapshot(v, path) for v in views]
+    blockers = _repository_blockers(views) if path == POLICY_REPOSITORY else []
+    if blockers:
+        row["state"] = SELECTION_STATE_UNRESOLVABLE
+        row["selection_reason"] = SELECTION_REASON_NO_AVAILABLE_UPDATE
+        details["blockers"] = blockers
+        details["message"] = (
+            f"candidate for {row['package_name']!r} is not selected: "
+            + "; ".join(b["message"] for b in blockers)
+        )
+    row["details"] = details
+
+
+def _repository_blockers(views: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Why the repository path refuses a package, across its architectures."""
+    blockers: List[Dict[str, str]] = []
+    for view in views:
+        for blocker in view["strict_blockers"]:
+            if blocker not in blockers:
+                blockers.append(blocker)
+    # A row names one version for the package, which its preflight and
+    # its install carry for every architecture. Architectures that are
+    # offered different revisions cannot be approved as one row, so
+    # they are refused here, before approval, with the revisions named.
+    offered = {(v["offered_version"], v["offered_epoch"]) for v in views}
+    if len(offered) > 1:
+        blockers.append(
+            {
+                "code": "architecture_versions_differ",
+                "message": (
+                    "the architectures are offered different revisions ("
+                    + ", ".join(
+                        f"{v['architecture'] or 'unnamed'}: {v['offered_version']}"
+                        for v in views
+                    )
+                    + "), and a plan row carries one version"
+                ),
+            }
+        )
+    return blockers
+
+
+@dataclass
+class _SecurityEvidence:
+    """One host's recorded inventory and findings, as the security selector
+    reads them."""
+
+    installed_by_name: Dict[str, Package]
+    update_by_name: Dict[str, Tuple[PackageUpdate, Package]]
+    unknown_siblings: Dict[Tuple[int, str], List[PatchAdvisoryHostApplicability]]
+    evaluated: Set[Tuple[int, str, str]]
+    by_applicability: Dict[int, Any]
+    packages_by_key: Dict[Tuple[str, str], Package]
+    updates_by_package_id: Dict[int, PackageUpdate]
+
+
+def _applicable_advisory_rows(
+    db: Session, system_id: int
+) -> List[Tuple[PatchAdvisoryHostApplicability, PatchAdvisory]]:
+    return (
         db.query(PatchAdvisoryHostApplicability, PatchAdvisory)
         .join(
             PatchAdvisory,
@@ -1245,9 +1289,12 @@ def _select_security_only(
         )
         .all()
     )
-    # A package is patched by name, which reaches every installed architecture.
-    # A sibling architecture whose finding is unknown must therefore block the
-    # selection, not be swept in behind a sibling that is known to qualify.
+
+
+def _unknown_findings(
+    db: Session, system_id: int
+) -> Dict[Tuple[int, str], List[PatchAdvisoryHostApplicability]]:
+    """The host's findings with no verdict, by advisory and package."""
     unknown_siblings: Dict[Tuple[int, str], List[PatchAdvisoryHostApplicability]] = {}
     for sibling in (
         db.query(PatchAdvisoryHostApplicability)
@@ -1264,6 +1311,20 @@ def _select_security_only(
         unknown_siblings.setdefault(
             (sibling.advisory_id, sibling.package_name), []
         ).append(sibling)
+    return unknown_siblings
+
+
+def _load_security_evidence(
+    db: Session,
+    system_id: int,
+    applicability_rows: Sequence[Tuple[PatchAdvisoryHostApplicability, PatchAdvisory]],
+    installed_by_name: Dict[str, Package],
+    update_by_name: Dict[str, Tuple[PackageUpdate, Package]],
+) -> _SecurityEvidence:
+    # A package is patched by name, which reaches every installed architecture.
+    # A sibling architecture whose finding is unknown must therefore block the
+    # selection, not be swept in behind a sibling that is known to qualify.
+    unknown_siblings = _unknown_findings(db, system_id)
     evaluated = {
         (r.advisory_id, r.package_name, r.package_arch or "")
         for r in db.query(PatchAdvisoryHostApplicability).filter(
@@ -1274,7 +1335,7 @@ def _select_security_only(
     # Publisher-fed findings are admitted only on verified evidence; operator
     # imports keep their existing rule (an applicable row with a recorded
     # candidate).
-    evidence = build_host_evidence(
+    by_applicability = build_host_evidence(
         db, system_id, [app_row for app_row, _advisory in applicability_rows]
     )
     packages_by_key = {
@@ -1286,106 +1347,195 @@ def _select_security_only(
         upd.package_id: upd
         for upd in db.query(PackageUpdate).filter(PackageUpdate.system_id == system_id)
     }
+    return _SecurityEvidence(
+        installed_by_name=installed_by_name,
+        update_by_name=update_by_name,
+        unknown_siblings=unknown_siblings,
+        evaluated=evaluated,
+        by_applicability=by_applicability,
+        packages_by_key=packages_by_key,
+        updates_by_package_id=updates_by_package_id,
+    )
 
+
+def _select_security_only(
+    db: Session,
+    *,
+    system_id: int,
+    installed_by_name: Dict[str, Package],
+    update_by_name: Dict[str, Tuple[PackageUpdate, Package]],
+) -> List[Dict[str, Any]]:
+    """One row per (package_name, advisory_id) where the host has an
+    ``applicable`` advisory row. Rows missing a ``PackageUpdate``
+    candidate are recorded as ``unresolvable / no_available_update``
+    so operators can spot drift between the advisory data and the
+    fleet's available updates."""
+    applicability_rows = _applicable_advisory_rows(db, system_id)
+    evidence = _load_security_evidence(
+        db, system_id, applicability_rows, installed_by_name, update_by_name
+    )
     rows: List[Dict[str, Any]] = []
     arch_labels: List[str] = []
     for app_row, advisory in applicability_rows:
-        package_name = app_row.package_name
-        installed_pkg = packages_by_key.get(
-            (package_name, app_row.package_arch or "")
-        ) or installed_by_name.get(package_name)
-        update_row = (
-            updates_by_package_id.get(installed_pkg.id)
-            if installed_pkg is not None
-            else None
-        )
-        if update_row is None and not app_row.package_arch:
-            pair = update_by_name.get(package_name)
-            update_row = pair[0] if pair is not None else None
-        installed_version = (
-            installed_pkg.installed_version if installed_pkg is not None else None
-        )
-        available_version = update_row.available_version if update_row else None
+        rows.append(_security_row(app_row, advisory, evidence))
+        arch_labels.append(app_row.package_arch or "")
+    return _merge_architectures(rows, arch_labels)
 
-        details_message = None
-        qualification = None
-        if advisory.origin == "feed":
-            qualification = _feed_candidate_verdict(
-                evidence.get(app_row.id), installed_pkg
+
+def _installed_and_update(
+    app_row: PatchAdvisoryHostApplicability, evidence: _SecurityEvidence
+) -> Tuple[Optional[Package], Optional[PackageUpdate]]:
+    """The installed build a finding names and the update recorded for it."""
+    package_name = app_row.package_name
+    installed_pkg = evidence.packages_by_key.get(
+        (package_name, app_row.package_arch or "")
+    ) or evidence.installed_by_name.get(package_name)
+    update_row = (
+        evidence.updates_by_package_id.get(installed_pkg.id)
+        if installed_pkg is not None
+        else None
+    )
+    if update_row is None and not app_row.package_arch:
+        pair = evidence.update_by_name.get(package_name)
+        update_row = pair[0] if pair is not None else None
+    return installed_pkg, update_row
+
+
+@dataclass
+class _SecurityVerdict:
+    """Whether a finding selects its package. ``message`` says why not;
+    ``qualification`` is set only for publisher-fed findings."""
+
+    state: str
+    reason: str
+    message: Optional[str] = None
+    qualification: Optional[Dict[str, Any]] = None
+
+
+def _advisory_verdict(
+    advisory: PatchAdvisory,
+    package_name: str,
+    feed_evidence: Any,
+    installed_pkg: Optional[Package],
+    update_row: Optional[PackageUpdate],
+) -> _SecurityVerdict:
+    """The verdict from the finding itself, before sibling builds are looked
+    at."""
+    if advisory.origin == "feed":
+        qualification = _feed_candidate_verdict(feed_evidence, installed_pkg)
+        if qualification["qualifies"]:
+            return _SecurityVerdict(
+                SELECTION_STATE_SELECTED,
+                SELECTION_REASON_POLICY_SECURITY_ADVISORY,
+                qualification=qualification,
             )
-            if qualification["qualifies"]:
-                state = SELECTION_STATE_SELECTED
-                reason = SELECTION_REASON_POLICY_SECURITY_ADVISORY
-            else:
-                state = SELECTION_STATE_UNRESOLVABLE
-                reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
-                details_message = (
-                    f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
-                    f"is applicable to {package_name!r} but is not selected: "
-                    f"{qualification['reason']}"
-                )
-        elif update_row is None:
-            state = SELECTION_STATE_UNRESOLVABLE
-            reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
-            details_message = (
+        return _SecurityVerdict(
+            SELECTION_STATE_UNRESOLVABLE,
+            SELECTION_REASON_NO_AVAILABLE_UPDATE,
+            message=(
+                f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
+                f"is applicable to {package_name!r} but is not selected: "
+                f"{qualification['reason']}"
+            ),
+            qualification=qualification,
+        )
+    if update_row is None:
+        return _SecurityVerdict(
+            SELECTION_STATE_UNRESOLVABLE,
+            SELECTION_REASON_NO_AVAILABLE_UPDATE,
+            message=(
                 f"applicable advisory {advisory.source_kind}/"
                 f"{advisory.source_advisory_id} targets {package_name!r} "
                 "but no PackageUpdate candidate is recorded for the host"
-            )
-        else:
-            state = SELECTION_STATE_SELECTED
-            reason = SELECTION_REASON_POLICY_SECURITY_ADVISORY
-
-        blocker = _unknown_sibling(
-            advisory,
-            app_row,
-            unknown_siblings.get((advisory.id, package_name), []),
-            [
-                arch
-                for (name, arch) in packages_by_key
-                if name == package_name and (advisory.id, name, arch) not in evaluated
-            ],
+            ),
         )
-        if blocker is not None and state == SELECTION_STATE_SELECTED:
-            state = SELECTION_STATE_UNRESOLVABLE
-            reason = SELECTION_REASON_NO_AVAILABLE_UPDATE
-            details_message = (
-                f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
-                f"is applicable to {package_name!r} but is not selected: {blocker}"
-            )
+    return _SecurityVerdict(
+        SELECTION_STATE_SELECTED, SELECTION_REASON_POLICY_SECURITY_ADVISORY
+    )
 
-        details: Dict[str, Any] = {
-            "scope_kind": "security_only",
-            # Whether the operator imported the finding by hand decides which
-            # candidate policy path may apply to it.
-            "advisory_origin": advisory.origin,
-            "advisory": {
-                "id": advisory.id,
-                "source_kind": advisory.source_kind,
-                "source_advisory_id": advisory.source_advisory_id,
-                "advisory_class": advisory.advisory_class,
-                "severity": advisory.severity,
-            },
-            "required_version": app_row.required_version,
-        }
-        if qualification is not None:
-            details["eligibility"] = qualification["eligibility"]
-        if details_message is not None:
-            details["message"] = details_message
 
-        rows.append(
-            {
-                "package_name": package_name,
-                "installed_version_snapshot": installed_version,
-                "available_version_snapshot": available_version,
-                "selection_reason": reason,
-                "state": state,
-                "details": details,
-                **_advisory_snapshot(advisory),
-            }
-        )
-        arch_labels.append(app_row.package_arch or "")
-    return _merge_architectures(rows, arch_labels)
+def _apply_sibling_block(
+    verdict: _SecurityVerdict,
+    advisory: PatchAdvisory,
+    app_row: PatchAdvisoryHostApplicability,
+    evidence: _SecurityEvidence,
+) -> _SecurityVerdict:
+    """Hold back a selected finding when another build of its package is not
+    settled. A finding already held back keeps its own reason."""
+    package_name = app_row.package_name
+    blocker = _unknown_sibling(
+        advisory,
+        app_row,
+        evidence.unknown_siblings.get((advisory.id, package_name), []),
+        [
+            arch
+            for (name, arch) in evidence.packages_by_key
+            if name == package_name
+            and (advisory.id, name, arch) not in evidence.evaluated
+        ],
+    )
+    if blocker is None or verdict.state != SELECTION_STATE_SELECTED:
+        return verdict
+    return _SecurityVerdict(
+        SELECTION_STATE_UNRESOLVABLE,
+        SELECTION_REASON_NO_AVAILABLE_UPDATE,
+        message=(
+            f"advisory {advisory.source_kind}/{advisory.source_advisory_id} "
+            f"is applicable to {package_name!r} but is not selected: {blocker}"
+        ),
+        qualification=verdict.qualification,
+    )
+
+
+def _security_row(
+    app_row: PatchAdvisoryHostApplicability,
+    advisory: PatchAdvisory,
+    evidence: _SecurityEvidence,
+) -> Dict[str, Any]:
+    """The selection row of one applicable finding."""
+    package_name = app_row.package_name
+    installed_pkg, update_row = _installed_and_update(app_row, evidence)
+    installed_version = (
+        installed_pkg.installed_version if installed_pkg is not None else None
+    )
+    available_version = update_row.available_version if update_row else None
+    verdict = _advisory_verdict(
+        advisory,
+        package_name,
+        evidence.by_applicability.get(app_row.id),
+        installed_pkg,
+        update_row,
+    )
+    verdict = _apply_sibling_block(verdict, advisory, app_row, evidence)
+
+    details: Dict[str, Any] = {
+        "scope_kind": "security_only",
+        # Whether the operator imported the finding by hand decides which
+        # candidate policy path may apply to it.
+        "advisory_origin": advisory.origin,
+        "advisory": {
+            "id": advisory.id,
+            "source_kind": advisory.source_kind,
+            "source_advisory_id": advisory.source_advisory_id,
+            "advisory_class": advisory.advisory_class,
+            "severity": advisory.severity,
+        },
+        "required_version": app_row.required_version,
+    }
+    if verdict.qualification is not None:
+        details["eligibility"] = verdict.qualification["eligibility"]
+    if verdict.message is not None:
+        details["message"] = verdict.message
+
+    return {
+        "package_name": package_name,
+        "installed_version_snapshot": installed_version,
+        "available_version_snapshot": available_version,
+        "selection_reason": verdict.reason,
+        "state": verdict.state,
+        "details": details,
+        **advisory_snapshot(advisory),
+    }
 
 
 def _unknown_sibling(
@@ -1524,7 +1674,7 @@ def _select_full(
                     "scope_kind": "full",
                     "update_type": upd.update_type,
                 },
-                **_advisory_snapshot(None),
+                **advisory_snapshot(None),
             }
         )
     return rows
@@ -1562,7 +1712,7 @@ def _select_allowlist(
                             "candidate recorded for the host"
                         ),
                     },
-                    **_advisory_snapshot(None),
+                    **advisory_snapshot(None),
                 }
             )
             continue
@@ -1580,7 +1730,7 @@ def _select_allowlist(
                     "scope_kind": "package_allowlist",
                     "update_type": upd.update_type,
                 },
-                **_advisory_snapshot(None),
+                **advisory_snapshot(None),
             }
         )
     return rows
@@ -1622,7 +1772,7 @@ def _select_denylist(
                     "denylisted": name in denylist,
                     "update_type": upd.update_type,
                 },
-                **_advisory_snapshot(None),
+                **advisory_snapshot(None),
             }
         )
     return rows
@@ -1957,6 +2107,75 @@ def _aggregate_selected_packages(
     return bucket
 
 
+def _preflight_package_family(db: Session, plan_host: PatchUpdatePlanHost) -> str:
+    """The host's package manager family from its facts. A direct update plan
+    asks its own service when the facts do not say."""
+    facts = (
+        db.query(HostFacts).filter(HostFacts.system_id == plan_host.system_id).first()
+    )
+    package_manager_family = _derive_package_manager_family(facts)
+    if (
+        package_manager_family == PACKAGE_MANAGER_FAMILY_UNKNOWN
+        and (plan_host.plan.request_snapshot or {}).get("direct_update") is not None
+    ):
+        from . import direct_update_service
+
+        package_manager_family = direct_update_service.package_family(
+            db, plan_host.system_id
+        )
+    return package_manager_family
+
+
+def _preflight_availability(
+    db: Session,
+    *,
+    plan_host: PatchUpdatePlanHost,
+    package_name: str,
+    pkg: Dict[str, Any],
+    candidates: List[Dict[str, Any]],
+) -> Tuple[str, Dict[str, Any]]:
+    """Content availability state and details of one aggregated package."""
+    if pkg["any_state"] == SELECTION_STATE_EXCLUDED:
+        return CONTENT_AVAILABILITY_NOT_APPLICABLE, {
+            "scope_kind": plan_host.policy_slug_snapshot,
+            "selection_state": SELECTION_STATE_EXCLUDED,
+            "selection_reason": pkg["any_reason"],
+            "message": "selected-package row was excluded; preflight skipped",
+        }
+    if pkg["any_reason"] == SELECTION_REASON_INVENTORY_MISSING:
+        return CONTENT_AVAILABILITY_NOT_APPLICABLE, {
+            "selection_reason": SELECTION_REASON_INVENTORY_MISSING,
+            "message": "host inventory missing; preflight cannot be computed",
+        }
+    if plan_host.content_profile_state != CONTENT_PROFILE_STATE_RESOLVED:
+        return CONTENT_AVAILABILITY_PROFILE_MISSING, {
+            "content_profile_state": plan_host.content_profile_state,
+            "message": (
+                "host has no resolved content profile; defer "
+                "version-level availability check"
+            ),
+        }
+    if pkg["available_version_snapshot"] is None:
+        # Selection layer already flagged this as unresolvable
+        # (no PackageUpdate candidate). There is no version to
+        # query the index against - record as unavailable so the
+        # operator UI surfaces it as a content gap rather than
+        # losing the row entirely.
+        return CONTENT_AVAILABILITY_UNAVAILABLE, {
+            "selection_reason": pkg["any_reason"],
+            "message": (
+                "no available_version_snapshot recorded by the "
+                "selection layer; mirror index cannot be queried"
+            ),
+        }
+    return _check_strict_availability(
+        db,
+        package_name=package_name,
+        required_version=pkg["available_version_snapshot"],
+        candidates=candidates,
+    )
+
+
 def _materialize_preflight_for_host(
     db: Session,
     *,
@@ -1995,19 +2214,7 @@ def _materialize_preflight_for_host(
 
     packages = _aggregate_selected_packages(selected_rows)
 
-    facts = (
-        db.query(HostFacts).filter(HostFacts.system_id == plan_host.system_id).first()
-    )
-    package_manager_family = _derive_package_manager_family(facts)
-    if (
-        package_manager_family == PACKAGE_MANAGER_FAMILY_UNKNOWN
-        and (plan_host.plan.request_snapshot or {}).get("direct_update") is not None
-    ):
-        from . import direct_update_service
-
-        package_manager_family = direct_update_service.package_family(
-            db, plan_host.system_id
-        )
+    package_manager_family = _preflight_package_family(db, plan_host)
 
     installed_by_name: Dict[str, str] = {
         pkg.name: pkg.installed_version
@@ -2025,51 +2232,13 @@ def _materialize_preflight_for_host(
         pkg = packages[name]
         installed_now = installed_by_name.get(name)
 
-        # Determine state.
-        if pkg["any_state"] == SELECTION_STATE_EXCLUDED:
-            state = CONTENT_AVAILABILITY_NOT_APPLICABLE
-            details: Dict[str, Any] = {
-                "scope_kind": plan_host.policy_slug_snapshot,
-                "selection_state": SELECTION_STATE_EXCLUDED,
-                "selection_reason": pkg["any_reason"],
-                "message": "selected-package row was excluded; preflight skipped",
-            }
-        elif pkg["any_reason"] == SELECTION_REASON_INVENTORY_MISSING:
-            state = CONTENT_AVAILABILITY_NOT_APPLICABLE
-            details = {
-                "selection_reason": SELECTION_REASON_INVENTORY_MISSING,
-                "message": "host inventory missing; preflight cannot be computed",
-            }
-        elif plan_host.content_profile_state != CONTENT_PROFILE_STATE_RESOLVED:
-            state = CONTENT_AVAILABILITY_PROFILE_MISSING
-            details = {
-                "content_profile_state": plan_host.content_profile_state,
-                "message": (
-                    "host has no resolved content profile; defer "
-                    "version-level availability check"
-                ),
-            }
-        elif pkg["available_version_snapshot"] is None:
-            # Selection layer already flagged this as unresolvable
-            # (no PackageUpdate candidate). There is no version to
-            # query the index against — record as unavailable so the
-            # operator UI surfaces it as a content gap rather than
-            # losing the row entirely.
-            state = CONTENT_AVAILABILITY_UNAVAILABLE
-            details = {
-                "selection_reason": pkg["any_reason"],
-                "message": (
-                    "no available_version_snapshot recorded by the "
-                    "selection layer; mirror index cannot be queried"
-                ),
-            }
-        else:
-            state, details = _check_strict_availability(
-                db,
-                package_name=name,
-                required_version=pkg["available_version_snapshot"],
-                candidates=candidates,
-            )
+        state, details = _preflight_availability(
+            db,
+            plan_host=plan_host,
+            package_name=name,
+            pkg=pkg,
+            candidates=candidates,
+        )
 
         installed_drift = (
             installed_now is not None

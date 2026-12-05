@@ -85,7 +85,7 @@ from ..db.models import (
     PatchUpdatePlan,
     System,
 )
-from . import reboot_evidence_service
+from . import notification_events, reboot_evidence_service
 from .audit_event_service import safe_emit
 from .patch_execution_service import (
     EXECUTION_HOST_STATE_SUCCEEDED,
@@ -1638,8 +1638,11 @@ def get_plan_reboot_queue(db: Session, plan_id: int) -> Tuple[
 # ---------------------------------------------------------------------------
 
 
-def _parse_window_schedule(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+def parse_window_schedule(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     """Parse a ``MaintenanceWindow.schedule`` JSON blob.
+
+    Returns ``None`` for an absent or unparseable schedule. A dict is
+    returned as is, not copied.
 
     Mirrors the parsing in ``maintenance_window_service._parse_schedule``;
     factored locally so PRA-172's narrow scheduling use case doesn't
@@ -1670,7 +1673,7 @@ def next_window_start(
     """
     if not window.enabled:
         return None
-    schedule = _parse_window_schedule(window.schedule)
+    schedule = parse_window_schedule(window.schedule)
     if not schedule:
         return None
     day_of_week = schedule.get("day_of_week") or []
@@ -1927,8 +1930,6 @@ def _announce_reconciled_rows(
             # ``queued`` audit so operators get one notification per
             # newly-queued host. Fires only for new rows so repeated
             # reconciles do not re-notify.
-            from . import notification_events
-
             notification_events.emit_patch_reboot_required(
                 db,
                 execution_id=row.execution_id,
@@ -2127,8 +2128,6 @@ def surface_reconciliation_failure(
     )
 
     try:
-        from . import notification_events
-
         notification_events.emit_patch_reboot_reconcile_failed(
             db,
             execution_id=execution_id,

@@ -85,7 +85,14 @@ from ..db.models import (
     System,
     User,
 )
-from . import direct_update_builds, patch_scope
+from . import (
+    direct_update_builds,
+    notification_events,
+    patch_cve_changes_service,
+    patch_reboot_service,
+    patch_remediation_service,
+    patch_scope,
+)
 from . import third_party_update_service as candidates
 from . import transport_control
 from .audit_event_service import safe_emit
@@ -683,10 +690,8 @@ def _emit_unrecorded_wave_completions(
         # gates on the wave being complete, not the whole
         # execution. Best-effort: a reboot-queue failure must
         # not roll back the just-emitted ``wave_completed``
-        # audit. Lazy import to avoid a circular reference.
+        # audit.
         try:
-            from . import patch_reboot_service
-
             existing_reboot_ids = {
                 r.id
                 for r in db.query(patch_reboot_service.PatchUpdateExecutionReboot.id)
@@ -751,9 +756,7 @@ def _emit_unrecorded_wave_completions(
             # The wave's reboot rows are missing or partial, so the
             # gate will block the next wave. Report that to operators
             # rather than leaving it to a log line.
-            from . import patch_reboot_service as _reboot
-
-            _reboot.surface_reconciliation_failure(
+            patch_reboot_service.surface_reconciliation_failure(
                 db,
                 execution.id,
                 reason=str(exc),
@@ -770,8 +773,6 @@ def _record_cve_status(db: Session, execution_id: int) -> None:
     """Record, per host, that the finished run now awaits verification, before
     any post-update inventory arrives. Best effort: it never undoes the terminal
     state it follows."""
-    from . import patch_cve_changes_service
-
     try:
         patch_cve_changes_service.record_execution(db, execution_id)
     except Exception:  # pylint: disable=broad-except
@@ -786,8 +787,6 @@ def _record_cve_status_for_host(
     Done as the host completes, ahead of any later wave, scan or inventory that
     could supersede it. Best effort and isolated: a failure rolls back only this
     recording."""
-    from . import patch_cve_changes_service
-
     if execution_host.state != "succeeded" or not execution_host.system_id_snapshot:
         return
     host_id = execution_host.id
@@ -851,8 +850,6 @@ def _maybe_finalize_execution(
     # PRA-178 Slice 3: emit the patch.executed notification beside the
     # existing audit event. Best-effort — a notification/alert delivery
     # failure must not unwind the just-committed terminal state.
-    from . import notification_events
-
     plan_name = None
     if execution.plan is not None:
         plan_name = getattr(execution.plan, "name", None)
@@ -869,13 +866,9 @@ def _maybe_finalize_execution(
     # state. Commit the terminal state first so reconcile reads from
     # stable state (the call shares this session). Best-effort — a
     # reboot-queue failure does NOT roll back the just-emitted
-    # ``completed`` audit. Lazy import to avoid a circular reference
-    # (the reboot service imports from this dispatch module's sibling
-    # execution module).
+    # ``completed`` audit.
     db.commit()
     _record_cve_status(db, execution.id)
-    from . import patch_reboot_service
-
     patch_reboot_service.auto_reconcile_on_terminal(
         db,
         execution.id,
@@ -1206,6 +1199,22 @@ def _policy_path(db: Session, sp: PatchUpdatePlanSelectedPackage) -> str:
     return candidates.POLICY_ORDINARY
 
 
+@dataclass
+class _Revalidation:
+    """Inputs and shared readings of one candidate revalidation pass."""
+
+    db: Session
+    system: System
+    dispatch_callable: Optional[DispatchCallable]
+    actor: Optional[Dict[str, Any]]
+    # Readings shared by the direct update rows of this one check.
+    direct_readings: Dict[str, Any] = field(default_factory=dict)
+    # Trusted origins, read once when a row first needs the host asked.
+    entries: Optional[List[Any]] = None
+    # Install specs by selected row id.
+    specs: Dict[int, List[Tuple[str, str]]] = field(default_factory=dict)
+
+
 def _revalidate_candidates(
     db: Session,
     *,
@@ -1244,154 +1253,11 @@ def _revalidate_candidates(
     the host has already been probed. That form covers direct update and
     repository rows.
     """
+    check = _Revalidation(db, system, dispatch_callable, actor)
     failures: List[Dict[str, Any]] = []
-    specs: Dict[int, List[Tuple[str, str]]] = {}
-    entries = None
-    # Readings shared by the direct update rows of this one check.
-    direct_readings: Dict[str, Any] = {}
     for sp in selected_packages:
         version = sp.available_version_snapshot
-        path = _policy_path(db, sp)
-        identity_specs: List[Tuple[str, str]] = []
-        if (sp.details or {}).get("scope_kind") == "direct_update":
-            from . import direct_update_service
-
-            stale = direct_update_service.revalidate_row(
-                db, system, sp, (actor or {}).get("user_id"), direct_readings
-            )
-            if stale:
-                failures.append(
-                    {"package": sp.package_name, "version": version, "blockers": stale}
-                )
-                continue
-        if (sp.details or {}).get("scope_kind") == "remediation":
-            # A CVE remediation row is installed only while current evidence
-            # still shows the approved candidate meets each fixed version.
-            from . import patch_remediation_service
-
-            stale = patch_remediation_service.revalidate_row(db, system, sp)
-            identity_blockers: List[Dict[str, str]] = []
-            if not stale:
-                identity_blockers, identity_specs = (
-                    patch_remediation_service.revalidate_identities(db, system, sp)
-                )
-            live_blockers: List[Dict[str, str]] = []
-            if not stale and not identity_blockers:
-                # The inventory is a record, not the host: holds set out of band
-                # and a candidate that moved since the last scan are visible
-                # only by asking the package manager now.
-                live_blockers = _live_probe(system, sp, dispatch_callable)
-            if stale or identity_blockers or live_blockers:
-                failures.append(
-                    {
-                        "package": sp.package_name,
-                        "version": version,
-                        "blockers": stale or identity_blockers or live_blockers,
-                    }
-                )
-                continue
-        governed_now, views = candidates.current_governance(
-            db, system.id, sp.package_name
-        )
-        if path != candidates.POLICY_REPOSITORY and not governed_now:
-            if (sp.details or {}).get("scope_kind") == "remediation":
-                # An ordinary distribution package still installs only the
-                # identities that were approved and just proved.
-                specs.setdefault(sp.id, []).extend(identity_specs)
-            continue
-        blockers: List[Dict[str, str]] = []
-        approved = (sp.details or {}).get("candidates") or []
-        approved_by_arch = {a.get("package_architecture"): a for a in approved}
-        current_by_arch = {v["architecture"]: v for v in views}
-        if not approved or not version:
-            blockers.append(
-                {
-                    "code": candidates.BLOCK_NOT_APPROVED,
-                    "message": "no approved candidate identity is recorded for this package",
-                }
-            )
-        else:
-            for arch in sorted(set(current_by_arch) - set(approved_by_arch), key=str):
-                blockers.append(
-                    {
-                        "code": candidates.BLOCK_IDENTITY_ADDED,
-                        "message": f"the inventory now offers an update for {arch or 'an unnamed architecture'} that was not approved",
-                    }
-                )
-            for arch in sorted(set(approved_by_arch) - set(current_by_arch), key=str):
-                blockers.append(
-                    {
-                        "code": candidates.BLOCK_IDENTITY_MISSING,
-                        "message": f"the approved update for {arch or 'an unnamed architecture'} is no longer offered",
-                    }
-                )
-            if not blockers and not current_by_arch:
-                blockers.append(
-                    {
-                        "code": candidates.BLOCK_NOT_OFFERED,
-                        "message": "the inventory offers no candidate for this package",
-                    }
-                )
-        for arch, snapshot in approved_by_arch.items():
-            view = current_by_arch.get(arch)
-            if view is None or not version or blockers:
-                continue
-            if snapshot.get("offered_version") != version:
-                blockers.append(
-                    {
-                        "code": candidates.BLOCK_CHANGED,
-                        "message": "the approved revision is not the one selected for this row",
-                    }
-                )
-                continue
-            verdict = candidates.validate_candidate(
-                db,
-                system_id=system.id,
-                name=sp.package_name,
-                version=version,
-                epoch=snapshot.get("offered_epoch"),
-                architecture=arch,
-                snapshot=snapshot,
-            )
-            found = list(verdict["blockers"])
-            if not found and dispatch_callable is not None:
-                if entries is None:
-                    entries = list_origin_trusts(db)
-                if candidates.has_host_check(snapshot):
-                    found.extend(
-                        candidates.qualify_for_dispatch(
-                            db,
-                            system,
-                            name=sp.package_name,
-                            version=version,
-                            snapshot=snapshot,
-                            entries=entries,
-                            run=dispatch_callable,
-                            actor=actor or {},
-                        )
-                    )
-                else:
-                    found.extend(
-                        _probe_candidate(
-                            system, sp, snapshot, version, entries, dispatch_callable
-                        )
-                    )
-                spec = candidates.install_spec(
-                    snapshot.get("package_manager") or "",
-                    sp.package_name,
-                    version,
-                    snapshot,
-                )
-                if spec is None and not found:
-                    found.append(
-                        {
-                            "code": candidates.BLOCK_IDENTITY,
-                            "message": "the candidate's identity is incomplete",
-                        }
-                    )
-                elif spec is not None:
-                    specs.setdefault(sp.id, []).append(spec)
-            blockers.extend(b for b in found if b not in blockers)
+        blockers = _revalidate_row(check, sp, version)
         if blockers:
             failures.append(
                 {
@@ -1400,7 +1266,203 @@ def _revalidate_candidates(
                     "blockers": blockers,
                 }
             )
-    return failures, specs
+    return failures, check.specs
+
+
+def _scope_kind(sp: PatchUpdatePlanSelectedPackage) -> Optional[str]:
+    return (sp.details or {}).get("scope_kind")
+
+
+def _revalidate_row(
+    check: _Revalidation,
+    sp: PatchUpdatePlanSelectedPackage,
+    version: Optional[str],
+) -> List[Dict[str, str]]:
+    """Why one selected row no longer qualifies; empty when it still does.
+    The checks of the row's scope come first and, when they refuse it, current
+    governance is not consulted."""
+    path = _policy_path(check.db, sp)
+    identity_specs: List[Tuple[str, str]] = []
+    if _scope_kind(sp) == "direct_update":
+        from . import direct_update_service
+
+        stale = direct_update_service.revalidate_row(
+            check.db,
+            check.system,
+            sp,
+            (check.actor or {}).get("user_id"),
+            check.direct_readings,
+        )
+        if stale:
+            return stale
+    if _scope_kind(sp) == "remediation":
+        refused, identity_specs = _recheck_remediation_row(check, sp)
+        if refused:
+            return refused
+    governed_now, views = candidates.current_governance(
+        check.db, check.system.id, sp.package_name
+    )
+    if path != candidates.POLICY_REPOSITORY and not governed_now:
+        if _scope_kind(sp) == "remediation":
+            # An ordinary distribution package still installs only the
+            # identities that were approved and just proved.
+            check.specs.setdefault(sp.id, []).extend(identity_specs)
+        return []
+    return _approved_identity_blockers(check, sp, version, views)
+
+
+def _recheck_remediation_row(
+    check: _Revalidation, sp: PatchUpdatePlanSelectedPackage
+) -> Tuple[List[Dict[str, str]], List[Tuple[str, str]]]:
+    """Blockers and proven install specs for a CVE remediation row, which is
+    installed only while current evidence still shows the approved candidate
+    meets each fixed version. Each check runs only if the ones before it
+    passed."""
+    stale = patch_remediation_service.revalidate_row(check.db, check.system, sp)
+    if stale:
+        return stale, []
+    identity_blockers, identity_specs = patch_remediation_service.revalidate_identities(
+        check.db, check.system, sp
+    )
+    if identity_blockers:
+        return identity_blockers, identity_specs
+    # The inventory is a record, not the host: holds set out of band and a
+    # candidate that moved since the last scan are visible only by asking the
+    # package manager now.
+    return _live_probe(check.system, sp, check.dispatch_callable), identity_specs
+
+
+def _identity_set_blockers(
+    version: Optional[str],
+    approved: List[Dict[str, Any]],
+    approved_by_arch: Dict[Any, Dict[str, Any]],
+    current_by_arch: Dict[Any, Any],
+) -> List[Dict[str, str]]:
+    """Why the architectures offered now are not exactly the approved ones."""
+    if not approved or not version:
+        return [
+            {
+                "code": candidates.BLOCK_NOT_APPROVED,
+                "message": "no approved candidate identity is recorded for this package",
+            }
+        ]
+    blockers: List[Dict[str, str]] = []
+    for arch in sorted(set(current_by_arch) - set(approved_by_arch), key=str):
+        blockers.append(
+            {
+                "code": candidates.BLOCK_IDENTITY_ADDED,
+                "message": f"the inventory now offers an update for {arch or 'an unnamed architecture'} that was not approved",
+            }
+        )
+    for arch in sorted(set(approved_by_arch) - set(current_by_arch), key=str):
+        blockers.append(
+            {
+                "code": candidates.BLOCK_IDENTITY_MISSING,
+                "message": f"the approved update for {arch or 'an unnamed architecture'} is no longer offered",
+            }
+        )
+    if not blockers and not current_by_arch:
+        blockers.append(
+            {
+                "code": candidates.BLOCK_NOT_OFFERED,
+                "message": "the inventory offers no candidate for this package",
+            }
+        )
+    return blockers
+
+
+def _approved_identity_blockers(
+    check: _Revalidation,
+    sp: PatchUpdatePlanSelectedPackage,
+    version: Optional[str],
+    views: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    """The strict check of a row against the identities that were approved. The
+    first architecture that is refused ends the check."""
+    approved = (sp.details or {}).get("candidates") or []
+    approved_by_arch = {a.get("package_architecture"): a for a in approved}
+    current_by_arch = {v["architecture"]: v for v in views}
+    blockers = _identity_set_blockers(
+        version, approved, approved_by_arch, current_by_arch
+    )
+    for arch, snapshot in approved_by_arch.items():
+        view = current_by_arch.get(arch)
+        if view is None or not version or blockers:
+            continue
+        found = _architecture_blockers(check, sp, version, arch, snapshot)
+        blockers.extend(b for b in found if b not in blockers)
+    return blockers
+
+
+def _architecture_blockers(
+    check: _Revalidation,
+    sp: PatchUpdatePlanSelectedPackage,
+    version: str,
+    arch: Any,
+    snapshot: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Check one approved identity against stored state and, when that passes
+    and the host may be asked, against the host. Records its install spec."""
+    if snapshot.get("offered_version") != version:
+        return [
+            {
+                "code": candidates.BLOCK_CHANGED,
+                "message": "the approved revision is not the one selected for this row",
+            }
+        ]
+    verdict = candidates.validate_candidate(
+        check.db,
+        system_id=check.system.id,
+        name=sp.package_name,
+        version=version,
+        epoch=snapshot.get("offered_epoch"),
+        architecture=arch,
+        snapshot=snapshot,
+    )
+    found = list(verdict["blockers"])
+    if not found and check.dispatch_callable is not None:
+        found.extend(_host_identity_blockers(check, sp, snapshot, version))
+        spec = candidates.install_spec(
+            snapshot.get("package_manager") or "",
+            sp.package_name,
+            version,
+            snapshot,
+        )
+        if spec is None and not found:
+            found.append(
+                {
+                    "code": candidates.BLOCK_IDENTITY,
+                    "message": "the candidate's identity is incomplete",
+                }
+            )
+        elif spec is not None:
+            check.specs.setdefault(sp.id, []).append(spec)
+    return found
+
+
+def _host_identity_blockers(
+    check: _Revalidation,
+    sp: PatchUpdatePlanSelectedPackage,
+    snapshot: Dict[str, Any],
+    version: str,
+) -> List[Dict[str, str]]:
+    """Ask the host about one approved identity."""
+    if check.entries is None:
+        check.entries = list_origin_trusts(check.db)
+    if candidates.has_host_check(snapshot):
+        return candidates.qualify_for_dispatch(
+            check.db,
+            check.system,
+            name=sp.package_name,
+            version=version,
+            snapshot=snapshot,
+            entries=check.entries,
+            run=check.dispatch_callable,
+            actor=check.actor or {},
+        )
+    return _probe_candidate(
+        check.system, sp, snapshot, version, check.entries, check.dispatch_callable
+    )
 
 
 def _live_probe(
@@ -1418,78 +1480,103 @@ def _live_probe(
     if not approved or not version:
         return blockers
     for snapshot in approved:
-        manager = snapshot.get("package_manager")
-        argvs = (
-            candidates.live_argvs(manager, sp.package_name, snapshot)
-            if manager
-            else None
-        )
-        if argvs is None:
-            blockers.append(
-                {
-                    "code": candidates.BLOCK_PROBE_FAILED,
-                    "message": "no live check exists for this package identity",
-                }
-            )
-            continue
-        outputs: List[str] = []
-        failed = False
-        for argv in argvs:
-            try:
-                result = dispatch_callable(system, argv)
-            except Exception:  # pylint: disable=broad-except
-                result = DispatchResult(exit_code=-1, error=ERROR_CODE_TRANSPORT_ERROR)
-            tolerated = (
-                argv[:3] == ["dnf", "-q", "versionlock"]
-                and result.exit_code != 0
-                and not result.error
-                and any(
-                    marker in (result.stderr or "").lower()
-                    or marker in (result.stdout or "").lower()
-                    for marker in candidates.VERSIONLOCK_ABSENT
-                )
-            )
-            if tolerated:
-                outputs.append("")
-                continue
-            # A dry run that stops at the confirmation prompt exits non-zero by
-            # design, having shown the transaction it would have made.
-            dry_run_shown = (
-                argv[:2] == ["dnf", "--assumeno"]
-                and not result.error
-                and candidates.DNF_ABORTED
-                in ((result.stdout or "") + (result.stderr or "")).lower()
-            )
-            if dry_run_shown:
-                outputs.append(result.stdout or "")
-                continue
-            if result.error or result.exit_code != 0:
-                failed = True
-                break
-            outputs.append(result.stdout or "")
-        if failed:
-            blockers.append(
-                {
-                    "code": candidates.BLOCK_PROBE_FAILED,
-                    "message": "the host could not confirm the holds and the "
-                    "candidate for this package",
-                }
-            )
-            continue
         blockers.extend(
-            candidates.evaluate_live(
-                manager=manager,
-                name=sp.package_name,
-                version=version,
-                snapshot=snapshot,
-                outputs=outputs,
-            )
+            _live_identity_blockers(system, sp, snapshot, version, dispatch_callable)
         )
     unique: List[Dict[str, str]] = []
     for blocker in blockers:
         if blocker not in unique:
             unique.append(blocker)
     return unique
+
+
+def _live_identity_blockers(
+    system: System,
+    sp: PatchUpdatePlanSelectedPackage,
+    snapshot: Dict[str, Any],
+    version: str,
+    dispatch_callable: DispatchCallable,
+) -> List[Dict[str, str]]:
+    manager = snapshot.get("package_manager")
+    argvs = (
+        candidates.live_argvs(manager, sp.package_name, snapshot) if manager else None
+    )
+    if argvs is None:
+        return [
+            {
+                "code": candidates.BLOCK_PROBE_FAILED,
+                "message": "no live check exists for this package identity",
+            }
+        ]
+    outputs = _live_outputs(system, argvs, dispatch_callable)
+    if outputs is None:
+        return [
+            {
+                "code": candidates.BLOCK_PROBE_FAILED,
+                "message": "the host could not confirm the holds and the "
+                "candidate for this package",
+            }
+        ]
+    return candidates.evaluate_live(
+        manager=manager,
+        name=sp.package_name,
+        version=version,
+        snapshot=snapshot,
+        outputs=outputs,
+    )
+
+
+def _live_outputs(
+    system: System,
+    argvs: List[List[str]],
+    dispatch_callable: DispatchCallable,
+) -> Optional[List[str]]:
+    """The output of every live check command, or ``None`` as soon as one cannot
+    be accepted; the commands after it are not sent."""
+    outputs: List[str] = []
+    for argv in argvs:
+        try:
+            result = dispatch_callable(system, argv)
+        except Exception:  # pylint: disable=broad-except
+            result = DispatchResult(exit_code=-1, error=ERROR_CODE_TRANSPORT_ERROR)
+        output = _live_output(argv, result)
+        if output is None:
+            return None
+        outputs.append(output)
+    return outputs
+
+
+def _live_output(argv: List[str], result: DispatchResult) -> Optional[str]:
+    """The text to judge from one live check command, or ``None`` when its result
+    cannot be accepted."""
+    if _versionlock_is_absent(argv, result):
+        return ""
+    # A dry run that stops at the confirmation prompt exits non-zero by
+    # design, having shown the transaction it would have made.
+    dry_run_shown = (
+        argv[:2] == ["dnf", "--assumeno"]
+        and not result.error
+        and candidates.DNF_ABORTED
+        in ((result.stdout or "") + (result.stderr or "")).lower()
+    )
+    if not dry_run_shown and (result.error or result.exit_code != 0):
+        return None
+    return result.stdout or ""
+
+
+def _versionlock_is_absent(argv: List[str], result: DispatchResult) -> bool:
+    """Whether a version lock query failed only because the host has no version
+    lock support, so nothing can be locked."""
+    return (
+        argv[:3] == ["dnf", "-q", "versionlock"]
+        and result.exit_code != 0
+        and not result.error
+        and any(
+            marker in (result.stderr or "").lower()
+            or marker in (result.stdout or "").lower()
+            for marker in candidates.VERSIONLOCK_ABSENT
+        )
+    )
 
 
 def _mutation_intent(
@@ -1621,12 +1708,16 @@ def _last_check(
         .one()
     )
 
-    def nothing() -> Optional[Dict[str, Any]]:
-        return None
+    def refused(
+        stop: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Callable[[], Dict[str, Any]]]:
+        # A refused check stays refused if its window judgement is asked.
+        return stop, lambda: stop
 
     if execution.state != EXECUTION_STATE_RUNNING:
-        stop = {"outcome": OUTCOME_NOT_RUNNING, "execution_state": execution.state}
-        return stop, nothing
+        return refused(
+            {"outcome": OUTCOME_NOT_RUNNING, "execution_state": execution.state}
+        )
     failures, _specs = _revalidate_candidates(
         db,
         system=system,
@@ -1635,12 +1726,12 @@ def _last_check(
         actor=actor,
     )
     if failures:
-        return {"outcome": "failed", "failures": failures}, nothing
+        return refused({"outcome": "failed", "failures": failures})
     deferral = direct_update_service.dispatch_deferral(
         db, execution, selected_packages, now=clock()
     )
     if deferral is not None:
-        return {"outcome": OUTCOME_DEFERRED, "reason": deferral["code"]}, nothing
+        return refused({"outcome": OUTCOME_DEFERRED, "reason": deferral["code"]})
     gate = direct_update_service.command_window_gate(db, execution, selected_packages)
 
     def at_send() -> Optional[Dict[str, Any]]:
@@ -1756,23 +1847,89 @@ def _stop_unsent_host(db: Session, stop: Dict[str, Any], **host: Any) -> Dict[st
     return summary
 
 
-def _process_host(
+@dataclass
+class _HostTurn:
+    """One claimed host's turn: who is asking and what the plan selected."""
+
+    execution: PatchUpdateExecution
+    execution_host: PatchUpdateExecutionHost
+    plan_host_id: int
+    selected_packages: List[PatchUpdatePlanSelectedPackage]
+    package_family: str
+    direct: bool
+    # ``actor_user_id``, ``actor_username`` and ``actor_ip``.
+    audit_actor: Dict[str, Any]
+
+    def actor(self) -> Dict[str, Any]:
+        """The actor as candidate checks and the send check take it."""
+        return {
+            "user_id": self.audit_actor["actor_user_id"],
+            "username": self.audit_actor["actor_username"],
+            "ip": self.audit_actor["actor_ip"],
+        }
+
+    def host_args(self) -> Dict[str, Any]:
+        """The keyword arguments that fail or release this host."""
+        return {
+            "execution": self.execution,
+            "execution_host": self.execution_host,
+            "selected_packages": self.selected_packages,
+            "package_family": self.package_family,
+            "direct": self.direct,
+            **self.audit_actor,
+        }
+
+    def audit(self, action: str, extra: Dict[str, Any]) -> None:
+        """Emit one host event for this turn."""
+        _emit_host_audit(
+            action=action,
+            execution=self.execution,
+            execution_host=self.execution_host,
+            extra=extra,
+            **self.audit_actor,
+        )
+
+
+def _host_summary(
+    execution_host: PatchUpdateExecutionHost, outcome: str, **extra: Any
+) -> Dict[str, Any]:
+    return {
+        "execution_host_id": execution_host.id,
+        "system_id": execution_host.system_id_snapshot,
+        "outcome": outcome,
+        **extra,
+    }
+
+
+def _running_hosts_by_wave(
+    db: Session, execution_id: int, wave_index: int
+) -> Tuple[int, int]:
+    """How many hosts are ``running`` in this wave and in the waves before it."""
+    running_rows = (
+        db.query(
+            PatchUpdateExecutionHost.wave_index,
+            func.count(PatchUpdateExecutionHost.id),
+        )
+        .filter(
+            PatchUpdateExecutionHost.execution_id == execution_id,
+            PatchUpdateExecutionHost.state == EXECUTION_HOST_STATE_RUNNING,
+        )
+        .group_by(PatchUpdateExecutionHost.wave_index)
+        .all()
+    )
+    running_here = sum(n for wave, n in running_rows if wave == wave_index)
+    running_earlier = sum(n for wave, n in running_rows if wave < wave_index)
+    return running_here, running_earlier
+
+
+def _claim_host(
     db: Session,
-    *,
     execution: PatchUpdateExecution,
     execution_host: PatchUpdateExecutionHost,
-    actor_user_id: int,
-    actor_username: Optional[str],
-    actor_ip: Optional[str],
-    dispatch_callable: DispatchCallable,
-    clock: Optional[Callable[[], datetime]] = None,
-    automatic: bool = False,
-) -> Dict[str, Any]:
-    """Dispatch a single host. Updates host state + per-package
-    rows + emits audit events. Returns a summary dict for the
-    batch result envelope."""
-    plan_host_id = execution_host.plan_host_id
-
+) -> Optional[Dict[str, Any]]:
+    """Claim a pending host for this dispatcher. Returns ``None`` when the claim
+    is held, uncommitted, by the current transaction; otherwise the summary of
+    why the host was left alone."""
     # PRA-180 PATCH-01: atomically claim the host before doing any
     # dispatch work. The previous ``state = RUNNING`` + ``flush`` let
     # two concurrent ``dispatch_next_batch`` calls (operator
@@ -1814,29 +1971,9 @@ def _process_host(
     if locked is not None and locked.state != EXECUTION_STATE_RUNNING:
         state = locked.state
         db.commit()
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": OUTCOME_NOT_RUNNING,
-            "execution_state": state,
-        }
-    running_rows = (
-        db.query(
-            PatchUpdateExecutionHost.wave_index,
-            func.count(PatchUpdateExecutionHost.id),
-        )
-        .filter(
-            PatchUpdateExecutionHost.execution_id == execution.id,
-            PatchUpdateExecutionHost.state == EXECUTION_HOST_STATE_RUNNING,
-        )
-        .group_by(PatchUpdateExecutionHost.wave_index)
-        .all()
-    )
-    running_here = sum(
-        n for wave, n in running_rows if wave == execution_host.wave_index
-    )
-    running_earlier = sum(
-        n for wave, n in running_rows if wave < execution_host.wave_index
+        return _host_summary(execution_host, OUTCOME_NOT_RUNNING, execution_state=state)
+    running_here, running_earlier = _running_hosts_by_wave(
+        db, execution.id, execution_host.wave_index
     )
     if (
         locked is None
@@ -1845,11 +1982,7 @@ def _process_host(
         or running_earlier > 0
     ):
         db.commit()
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": OUTCOME_AT_CAPACITY,
-        }
+        return _host_summary(execution_host, OUTCOME_AT_CAPACITY)
     now_started = datetime.utcnow()
     claimed = (
         db.query(PatchUpdateExecutionHost)
@@ -1871,246 +2004,215 @@ def _process_host(
         # synchronize_session=False left the in-Python row stale; refresh
         # so callers/logging see the real (running) state.
         db.refresh(execution_host)
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": OUTCOME_SKIPPED_CLAIM,
-        }
+        return _host_summary(execution_host, OUTCOME_SKIPPED_CLAIM)
     # Won the claim. Refresh the stale ORM row (synchronize_session=False)
-    # so the rest of this function operates on the running state.
+    # so the rest of the turn operates on the running state.
     db.refresh(execution_host)
+    return None
 
-    selected_packages = _selected_packages_for_host(db, plan_host_id)
-    package_family = _resolve_package_family(db, plan_host_id)
 
-    # A direct update host outside its maintenance window gives up the claim and
-    # stays pending, whoever asked for the batch.
+def _defer_outside_window(
+    db: Session,
+    execution: PatchUpdateExecution,
+    execution_host: PatchUpdateExecutionHost,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    clock: Callable[[], datetime],
+) -> Optional[Dict[str, Any]]:
+    """A direct update host outside its maintenance window gives up the claim
+    and stays pending, whoever asked for the batch."""
+    from . import direct_update_service
+
     deferral = direct_update_service.dispatch_deferral(
-        db, execution, selected_packages, now=(clock or datetime.utcnow)()
+        db, execution, selected_packages, now=clock()
     )
-    if deferral is not None:
-        host_id = execution_host.id
-        system_snapshot = execution_host.system_id_snapshot
-        db.rollback()
-        return {
-            "execution_host_id": host_id,
-            "system_id": system_snapshot,
-            "outcome": OUTCOME_DEFERRED,
-            "reason": deferral["code"],
-        }
-    direct = any(
-        (sp.details or {}).get("scope_kind") == "direct_update"
-        for sp in selected_packages
-    )
+    if deferral is None:
+        return None
+    host_id = execution_host.id
+    system_snapshot = execution_host.system_id_snapshot
+    db.rollback()
+    return {
+        "execution_host_id": host_id,
+        "system_id": system_snapshot,
+        "outcome": OUTCOME_DEFERRED,
+        "reason": deferral["code"],
+    }
 
-    # Audit the host start BEFORE the dispatch call so the audit row is
-    # in place even if the transport call hangs and we abort.
-    _emit_host_audit(
-        action=AUDIT_EXECUTION_HOST_STARTED,
-        execution=execution,
-        execution_host=execution_host,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-        extra={
-            "package_family": package_family,
-            "selected_package_count": len(selected_packages),
-        },
-    )
 
-    # Defensive: a planned host with zero selected packages should
-    # never have reached `pending` (Slice 1 marks it `skipped`),
-    # but guard the dispatcher path anyway.
-    if not selected_packages:
-        execution_host.state = EXECUTION_HOST_STATE_FAILED
-        execution_host.completed_at = datetime.utcnow()
-        execution_host.error_details = {
-            "code": ERROR_CODE_NO_SELECTED_PACKAGES,
-            "message": "host has no selected packages to dispatch",
-        }
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_FAILED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={"error_code": ERROR_CODE_NO_SELECTED_PACKAGES},
-        )
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": "failed",
-            "error_code": ERROR_CODE_NO_SELECTED_PACKAGES,
-        }
-
-    if package_family == PACKAGE_MANAGER_FAMILY_UNKNOWN:
-        execution_host.state = EXECUTION_HOST_STATE_FAILED
-        execution_host.completed_at = datetime.utcnow()
-        execution_host.error_details = {
-            "code": ERROR_CODE_UNSUPPORTED_FAMILY,
-            "package_family": package_family,
-            "message": "host package-manager family is 'unknown'; refuse to dispatch",
-        }
+def _fail_undispatched_host(
+    db: Session,
+    turn: _HostTurn,
+    error_details: Dict[str, Any],
+    *,
+    record_packages: bool = True,
+) -> Dict[str, Any]:
+    """Fail a claimed host for which no command can be built or delivered."""
+    error_code = error_details["code"]
+    execution_host = turn.execution_host
+    execution_host.state = EXECUTION_HOST_STATE_FAILED
+    execution_host.completed_at = datetime.utcnow()
+    execution_host.error_details = error_details
+    if record_packages:
         _record_per_package_outcomes(
             db,
             execution_host=execution_host,
-            selected_packages=selected_packages,
-            package_family=package_family,
+            selected_packages=turn.selected_packages,
+            package_family=turn.package_family,
             outcome=PACKAGE_OUTCOME_FAILED,
-            error_code=ERROR_CODE_UNSUPPORTED_FAMILY,
-            preflight_versions=_preflight_versions_for_host(db, plan_host_id),
+            error_code=error_code,
+            preflight_versions=_preflight_versions_for_host(db, turn.plan_host_id),
         )
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_FAILED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={"error_code": ERROR_CODE_UNSUPPORTED_FAMILY},
-        )
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": "failed",
-            "error_code": ERROR_CODE_UNSUPPORTED_FAMILY,
-        }
+    db.flush()
+    turn.audit(AUDIT_EXECUTION_HOST_FAILED, {"error_code": error_code})
+    return _host_summary(execution_host, "failed", error_code=error_code)
 
+
+def _dispatch_target(
+    db: Session, turn: _HostTurn
+) -> Tuple[Optional[System], Optional[Dict[str, Any]]]:
+    """``(system, None)`` for a host a command can be built for, otherwise
+    ``(None, summary)`` once the host has been failed."""
+    # Defensive: a planned host with zero selected packages should
+    # never have reached `pending` (materialization marks it `skipped`),
+    # but guard the dispatcher path anyway.
+    if not turn.selected_packages:
+        return None, _fail_undispatched_host(
+            db,
+            turn,
+            {
+                "code": ERROR_CODE_NO_SELECTED_PACKAGES,
+                "message": "host has no selected packages to dispatch",
+            },
+            record_packages=False,
+        )
+    if turn.package_family == PACKAGE_MANAGER_FAMILY_UNKNOWN:
+        return None, _fail_undispatched_host(
+            db,
+            turn,
+            {
+                "code": ERROR_CODE_UNSUPPORTED_FAMILY,
+                "package_family": turn.package_family,
+                "message": "host package-manager family is 'unknown'; refuse to dispatch",
+            },
+        )
     # Resolve the System ORM row for the dispatch call. Slice 1
     # tolerates `system_id_snapshot is None` (host was deleted) but
     # those rows land as `skipped` at materialization time, not
     # `pending`. Defensive: if we somehow reached here without a
     # system_id, fail with a structured error.
     system: Optional[System] = None
-    if execution_host.system_id_snapshot is not None:
+    if turn.execution_host.system_id_snapshot is not None:
         system = (
             db.query(System)
-            .filter(System.id == execution_host.system_id_snapshot)
+            .filter(System.id == turn.execution_host.system_id_snapshot)
             .first()
         )
     if system is None:
-        execution_host.state = EXECUTION_HOST_STATE_FAILED
-        execution_host.completed_at = datetime.utcnow()
-        execution_host.error_details = {
-            "code": ERROR_CODE_TRANSPORT_UNAVAILABLE,
-            "message": "system row not found at dispatch time",
-            "system_id_snapshot": execution_host.system_id_snapshot,
-        }
-        _record_per_package_outcomes(
+        return None, _fail_undispatched_host(
             db,
-            execution_host=execution_host,
-            selected_packages=selected_packages,
-            package_family=package_family,
-            outcome=PACKAGE_OUTCOME_FAILED,
-            error_code=ERROR_CODE_TRANSPORT_UNAVAILABLE,
-            preflight_versions=_preflight_versions_for_host(db, plan_host_id),
+            turn,
+            {
+                "code": ERROR_CODE_TRANSPORT_UNAVAILABLE,
+                "message": "system row not found at dispatch time",
+                "system_id_snapshot": turn.execution_host.system_id_snapshot,
+            },
         )
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_FAILED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={"error_code": ERROR_CODE_TRANSPORT_UNAVAILABLE},
-        )
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": "failed",
-            "error_code": ERROR_CODE_TRANSPORT_UNAVAILABLE,
-        }
+    return system, None
 
-    actor = {"user_id": actor_user_id, "username": actor_username, "ip": actor_ip}
-    host_args = {
-        "execution": execution,
-        "execution_host": execution_host,
-        "selected_packages": selected_packages,
-        "package_family": package_family,
-        "direct": direct,
-        "actor_user_id": actor_user_id,
-        "actor_username": actor_username,
-        "actor_ip": actor_ip,
-    }
-    with (
-        transport_control.controlled(transport_control.PROBE_SECONDS)
-        if direct
-        else contextlib.nullcontext()
-    ):
-        failures, verified_specs = _revalidate_candidates(
-            db,
-            system=system,
-            selected_packages=selected_packages,
-            dispatch_callable=dispatch_callable,
-            actor=actor,
-        )
-    if failures:
-        return _fail_unqualified_host(db, failures=failures, **host_args)
 
+def _defer_blocked_remediation(
+    db: Session,
+    turn: _HostTurn,
+    *,
+    clock: Callable[[], datetime],
+    automatic: bool,
+) -> Optional[Dict[str, Any]]:
+    """The remediation recheck of a claimed host. A refusal rolls the claim back,
+    records why, and returns the deferred summary."""
     remediation_rows = [
-        sp
-        for sp in selected_packages
-        if (sp.details or {}).get("scope_kind") == "remediation"
+        sp for sp in turn.selected_packages if _scope_kind(sp) == "remediation"
     ]
-    if remediation_rows:
-        # The last look before the host changes, after every probe of the host
-        # and sampled from the clock now, so a window that closed while earlier
-        # hosts ran is seen by this one. It runs inside the transaction that
-        # holds the claim; a failure rolls that transaction back, so a claim for
-        # work that does not go ahead is never committed, and a crash at any
-        # point leaves the host pending. ``automatic`` is the caller's
-        # provenance: unattended work that has lost its rule is never retried as
-        # if an operator had asked for it.
-        from . import patch_remediation_reconcile_service as remediation_gate
+    if not remediation_rows:
+        return None
+    # The last look before the host changes, after every probe of the host
+    # and sampled from the clock now, so a window that closed while earlier
+    # hosts ran is seen by this one. It runs inside the transaction that
+    # holds the claim; a failure rolls that transaction back, so a claim for
+    # work that does not go ahead is never committed, and a crash at any
+    # point leaves the host pending. ``automatic`` is the caller's
+    # provenance: unattended work that has lost its rule is never retried as
+    # if an operator had asked for it.
+    from . import patch_remediation_reconcile_service as remediation_gate
 
-        blocked = remediation_gate.host_recheck(
-            db,
-            execution=execution,
-            execution_host=execution_host,
-            selected=remediation_rows,
-            actor_user_id=actor_user_id,
-            now=(clock or datetime.utcnow)(),
-            automatic=automatic,
-        )
-        if blocked is not None:
-            host_id = execution_host.id
-            plan_host = execution_host.plan_host_id
-            system_snapshot = execution_host.system_id_snapshot
-            names = [sp.package_name for sp in remediation_rows]
-            db.rollback()
-            remediation_gate.record_host_deferral(db, plan_host, names, blocked)
-            return {
-                "execution_host_id": host_id,
-                "system_id": system_snapshot,
-                "outcome": OUTCOME_DEFERRED,
-                "reason": blocked.get("code"),
-            }
+    execution_host = turn.execution_host
+    blocked = remediation_gate.host_recheck(
+        db,
+        execution=turn.execution,
+        execution_host=execution_host,
+        selected=remediation_rows,
+        actor_user_id=turn.audit_actor["actor_user_id"],
+        now=clock(),
+        automatic=automatic,
+    )
+    if blocked is None:
+        return None
+    host_id = execution_host.id
+    plan_host = execution_host.plan_host_id
+    system_snapshot = execution_host.system_id_snapshot
+    names = [sp.package_name for sp in remediation_rows]
+    db.rollback()
+    remediation_gate.record_host_deferral(db, plan_host, names, blocked)
+    return {
+        "execution_host_id": host_id,
+        "system_id": system_snapshot,
+        "outcome": OUTCOME_DEFERRED,
+        "reason": blocked.get("code"),
+    }
 
+
+def _package_specs(
+    db: Session,
+    turn: _HostTurn,
+    system: System,
+    verified_specs: Dict[int, List[Tuple[str, str]]],
+) -> List[Tuple[str, Optional[str]]]:
+    """What the command names for each selected row: the identities just
+    verified for it, otherwise the row's default."""
     package_specs: List[Tuple[str, Optional[str]]] = []
-    for sp in selected_packages:
+    for sp in turn.selected_packages:
         default = [(sp.package_name, sp.available_version_snapshot)]
-        if direct:
+        if turn.direct:
             default = direct_update_builds.install_specs(
-                db, system.id, sp, package_family
+                db, system.id, sp, turn.package_family
             )
         package_specs.extend(verified_specs.get(sp.id, default))
-    cmd = build_command_for_family(package_family, package_specs)
+    return package_specs
+
+
+@dataclass
+class _SendRecord:
+    """What was committed about a command before it is sent. With ``stop`` set
+    the command must not be sent."""
+
+    stop: Optional[Dict[str, Any]] = None
+    intent: Dict[str, Any] = field(default_factory=dict)
+    versions_before: Any = None
+
+
+def _commit_send_intent(
+    db: Session,
+    turn: _HostTurn,
+    system: System,
+    cmd: List[str],
+    package_specs: List[Tuple[str, Optional[str]]],
+    send_check: Callable[[], Tuple[Any, Callable[[], Optional[Dict[str, Any]]]]],
+) -> _SendRecord:
+    """Commit the claim together with what is about to be sent. A direct update
+    is checked after the host has been read, and its window once more after the
+    intent has been committed."""
+    from . import direct_update_service
 
     versions_before = None
-    send_check = functools.partial(
-        _last_check,
-        db,
-        execution_id=execution.id,
-        system=system,
-        selected_packages=selected_packages,
-        actor=actor,
-        clock=clock or datetime.utcnow,
-    )
-    if direct:
+    if turn.direct:
         # The claim is made durable before the host is read. A crash from here
         # to the intent below leaves a running host with nothing recorded as
         # sent, which reconciliation gives back.
@@ -2121,24 +2223,38 @@ def _process_host(
         # the intent is committed.
         stop, at_send = send_check()
         if stop is not None:
-            return _stop_unsent_host(db, stop, **host_args)
+            return _SendRecord(stop=stop)
 
     # Record what is about to be submitted, and commit it with the claim, before
     # the remote call. A crash after the host accepted the command then leaves a
     # running host with an intent instead of a rolled-back claim that would be
     # dispatched a second time.
-    intent = _mutation_intent(db, system.id, cmd, package_specs, selected_packages)
-    if direct:
+    intent = _mutation_intent(db, system.id, cmd, package_specs, turn.selected_packages)
+    if turn.direct:
         intent["history_ids"] = direct_update_service.prepare_history(
-            db, execution, system, selected_packages
+            db, turn.execution, system, turn.selected_packages
         )
         intent["versions_before"] = versions_before
-    execution_host.mutation_intent = intent
+    turn.execution_host.mutation_intent = intent
     db.commit()
-    if direct:
+    if turn.direct:
         stop = at_send()
         if stop is not None:
-            return _stop_unsent_host(db, stop, **host_args)
+            return _SendRecord(stop=stop)
+    return _SendRecord(intent=intent, versions_before=versions_before)
+
+
+def _send_command(
+    db: Session,
+    turn: _HostTurn,
+    system: System,
+    cmd: List[str],
+    send_check: Callable[[], Tuple[Any, Callable[[], Optional[Dict[str, Any]]]]],
+    dispatch_callable: DispatchCallable,
+) -> DispatchResult:
+    """Hand the command to the adapter. An adapter that raises becomes a
+    transport error result."""
+    from . import direct_update_service
 
     def before_send() -> Optional[Dict[str, Any]]:
         # Opening the connection takes time too, so the default transport asks
@@ -2149,32 +2265,32 @@ def _process_host(
         return refusal or final()
 
     chosen: List[str] = []
-    claimed_id = execution_host.id
+    claimed_id = turn.execution_host.id
 
     def on_transport(name: str) -> None:
         direct_update_service.record_delivery(db, claimed_id, name)
         chosen.append(name)
 
-    # Hand off to the adapter. Catch broad exceptions defensively so
-    # one host's transport blowup cannot crash the rest of the batch.
+    # Catch broad exceptions defensively so one host's transport blowup cannot
+    # crash the rest of the batch.
     try:
         with (
             transport_control.controlled(
                 transport_control.COMMAND_SECONDS, before_send, on_transport
             )
-            if direct
+            if turn.direct
             else contextlib.nullcontext()
         ):
-            result = dispatch_callable(system, cmd)
+            return dispatch_callable(system, cmd)
     except Exception as exc:  # pragma: no cover - defensive
         # A direct update answers its caller with this text, so it names the
         # exception class only: the message can carry host or credential detail.
-        if direct:
+        if turn.direct:
             db.rollback()
-        result = DispatchResult(
+        return DispatchResult(
             exit_code=-1,
             error=ERROR_CODE_TRANSPORT_ERROR,
-            stderr=type(exc).__name__ if direct else f"adapter raised: {exc}",
+            stderr=type(exc).__name__ if turn.direct else f"adapter raised: {exc}",
             transport_name=chosen[-1] if chosen else None,
             # Whatever broke, a transport that can still deliver a command may
             # have taken this one.
@@ -2182,34 +2298,154 @@ def _process_host(
             and not direct_update_service.host_evidence_settles(chosen[-1]),
         )
 
-    if direct and result.send_refusal is not None:
-        return _stop_unsent_host(db, result.send_refusal, **host_args)
-    if direct and direct_update_service.send_is_unconfirmed(result):
+
+def _command_evidence(result: DispatchResult, cmd: List[str]) -> Dict[str, Any]:
+    """How a command ran, as stored on the host row.
+
+    ``command`` is the planned/raw argv (the apt-get / dnf
+    invocation the dispatcher built); ``effective_argv`` (when the default
+    dispatcher ran) records the post-wrap argv actually sent to the transport so
+    operators see e.g. ``sudo -n apt-get install -y ...`` without recomputing it
+    from ``credential.sudo_method``. The sudo password (password mode) never
+    appears in ``effective_argv``: it travels through ``stdin`` and is never
+    persisted.
+    """
+    return {
+        "duration_ms": result.duration_ms,
+        "transport": result.transport_name,
+        "command": " ".join(shlex.quote(c) for c in cmd),
+        "effective_argv": (
+            list(result.effective_argv) if result.effective_argv is not None else None
+        ),
+    }
+
+
+def _record_command_failure(
+    db: Session,
+    turn: _HostTurn,
+    cmd: List[str],
+    result: DispatchResult,
+    unconfirmed: Optional[Tuple[str, str]],
+    preflight_versions: Dict[str, Optional[str]],
+) -> None:
+    """Record a host whose command failed, or whose clean exit verification
+    could not confirm."""
+    error_code = (
+        unconfirmed[0]
+        if unconfirmed is not None
+        else result.error or ERROR_CODE_PACKAGE_MANAGER_FAILED
+    )
+    execution_host = turn.execution_host
+    execution_host.state = EXECUTION_HOST_STATE_FAILED
+    execution_host.completed_at = datetime.utcnow()
+    execution_host.error_details = {
+        "code": error_code,
+        **({"message": unconfirmed[1]} if unconfirmed is not None else {}),
+        "exit_code": result.exit_code,
+        "stdout": _truncate(result.stdout),
+        "stderr": _truncate(result.stderr),
+        **_command_evidence(result, cmd),
+    }
+    _record_per_package_outcomes(
+        db,
+        execution_host=execution_host,
+        selected_packages=turn.selected_packages,
+        package_family=turn.package_family,
+        # After a clean exit, verification marks exactly the packages it could
+        # not confirm.
+        outcome=(
+            PACKAGE_OUTCOME_SUCCEEDED
+            if unconfirmed is not None
+            else PACKAGE_OUTCOME_FAILED
+        ),
+        error_code=None if unconfirmed is not None else error_code,
+        preflight_versions=preflight_versions,
+    )
+    db.flush()
+    turn.audit(
+        AUDIT_EXECUTION_HOST_FAILED,
+        {
+            "error_code": error_code,
+            "exit_code": result.exit_code,
+            "transport": result.transport_name,
+        },
+    )
+
+
+def _record_command_success(
+    db: Session,
+    turn: _HostTurn,
+    cmd: List[str],
+    result: DispatchResult,
+    preflight_versions: Dict[str, Optional[str]],
+) -> None:
+    execution_host = turn.execution_host
+    execution_host.state = EXECUTION_HOST_STATE_SUCCEEDED
+    execution_host.completed_at = datetime.utcnow()
+    execution_host.error_details = {
+        "stdout": _truncate(result.stdout),
+        "stderr": _truncate(result.stderr),
+        "exit_code": result.exit_code,
+        **_command_evidence(result, cmd),
+    }
+    _record_per_package_outcomes(
+        db,
+        execution_host=execution_host,
+        selected_packages=turn.selected_packages,
+        package_family=turn.package_family,
+        outcome=PACKAGE_OUTCOME_SUCCEEDED,
+        error_code=None,
+        preflight_versions=preflight_versions,
+    )
+    db.flush()
+    turn.audit(
+        AUDIT_EXECUTION_HOST_SUCCEEDED,
+        {
+            "exit_code": result.exit_code,
+            "transport": result.transport_name,
+            "duration_ms": result.duration_ms,
+        },
+    )
+
+
+def _settle_sent_host(
+    db: Session,
+    turn: _HostTurn,
+    system: System,
+    cmd: List[str],
+    result: DispatchResult,
+    sent: _SendRecord,
+) -> Dict[str, Any]:
+    """Turn the adapter's result into the host's recorded state, audit event and
+    batch summary."""
+    from . import direct_update_service
+
+    execution_host = turn.execution_host
+    if turn.direct and result.send_refusal is not None:
+        return _stop_unsent_host(db, result.send_refusal, **turn.host_args())
+    if turn.direct and direct_update_service.send_is_unconfirmed(result):
         # The host may have the command and may still be running it. It stays
         # claimed by this run, is never sent again, and is settled from what the
         # host reports later.
         direct_update_service.hold_unconfirmed(db, execution_host, result)
-        return {
-            "execution_host_id": execution_host.id,
-            "system_id": execution_host.system_id_snapshot,
-            "outcome": OUTCOME_UNCONFIRMED,
-            "transport": result.transport_name,
-        }
+        return _host_summary(
+            execution_host, OUTCOME_UNCONFIRMED, transport=result.transport_name
+        )
 
     verification = (
         direct_update_service.verify_host(
             db,
-            execution,
+            turn.execution,
             system,
-            selected_packages,
-            intent["history_ids"],
-            versions_before,
+            turn.selected_packages,
+            sent.intent["history_ids"],
+            sent.versions_before,
             result,
         )
-        if direct
+        if turn.direct
         else None
     )
-    preflight_versions = _preflight_versions_for_host(db, plan_host_id)
+    preflight_versions = _preflight_versions_for_host(db, turn.plan_host_id)
     # A direct update's host fails on what verification found, before the
     # thresholds, the audit, the reboot queue or a later wave read its result.
     unconfirmed = (
@@ -2220,119 +2456,247 @@ def _process_host(
 
     if result.error or result.exit_code != 0 or unconfirmed is not None:
         host_outcome = "failed"
-        error_code = (
-            unconfirmed[0]
-            if unconfirmed is not None
-            else result.error or ERROR_CODE_PACKAGE_MANAGER_FAILED
-        )
-        execution_host.state = EXECUTION_HOST_STATE_FAILED
-        execution_host.completed_at = datetime.utcnow()
-        # PRA-175 Slice 2: ``command`` is the planned/raw argv (the
-        # apt-get / dnf invocation the dispatcher built);
-        # ``effective_argv`` (when the default dispatcher ran)
-        # records the post-wrap argv actually sent to the transport
-        # so operators see e.g. ``sudo -n apt-get install -y …``
-        # without recomputing it from ``credential.sudo_method``.
-        # The sudo password (password mode) never appears in
-        # ``effective_argv`` — it travels through ``stdin`` and is
-        # never persisted.
-        execution_host.error_details = {
-            "code": error_code,
-            **({"message": unconfirmed[1]} if unconfirmed is not None else {}),
-            "exit_code": result.exit_code,
-            "stdout": _truncate(result.stdout),
-            "stderr": _truncate(result.stderr),
-            "duration_ms": result.duration_ms,
-            "transport": result.transport_name,
-            "command": " ".join(shlex.quote(c) for c in cmd),
-            "effective_argv": (
-                list(result.effective_argv)
-                if result.effective_argv is not None
-                else None
-            ),
-        }
-        _record_per_package_outcomes(
-            db,
-            execution_host=execution_host,
-            selected_packages=selected_packages,
-            package_family=package_family,
-            # After a clean exit, verification below marks exactly the packages
-            # it could not confirm.
-            outcome=(
-                PACKAGE_OUTCOME_SUCCEEDED
-                if unconfirmed is not None
-                else PACKAGE_OUTCOME_FAILED
-            ),
-            error_code=None if unconfirmed is not None else error_code,
-            preflight_versions=preflight_versions,
-        )
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_FAILED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={
-                "error_code": error_code,
-                "exit_code": result.exit_code,
-                "transport": result.transport_name,
-            },
-        )
+        _record_command_failure(db, turn, cmd, result, unconfirmed, preflight_versions)
     else:
         host_outcome = "succeeded"
-        execution_host.state = EXECUTION_HOST_STATE_SUCCEEDED
-        execution_host.completed_at = datetime.utcnow()
-        execution_host.error_details = {
-            "stdout": _truncate(result.stdout),
-            "stderr": _truncate(result.stderr),
-            "exit_code": result.exit_code,
-            "duration_ms": result.duration_ms,
-            "transport": result.transport_name,
-            "command": " ".join(shlex.quote(c) for c in cmd),
-            "effective_argv": (
-                list(result.effective_argv)
-                if result.effective_argv is not None
-                else None
-            ),
-        }
-        _record_per_package_outcomes(
-            db,
-            execution_host=execution_host,
-            selected_packages=selected_packages,
-            package_family=package_family,
-            outcome=PACKAGE_OUTCOME_SUCCEEDED,
-            error_code=None,
-            preflight_versions=preflight_versions,
-        )
-        db.flush()
-        _emit_host_audit(
-            action=AUDIT_EXECUTION_HOST_SUCCEEDED,
-            execution=execution,
-            execution_host=execution_host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={
-                "exit_code": result.exit_code,
-                "transport": result.transport_name,
-                "duration_ms": result.duration_ms,
-            },
-        )
+        _record_command_success(db, turn, cmd, result, preflight_versions)
 
     if verification is not None:
         direct_update_service.finish_host(
-            db, execution, execution_host, selected_packages, verification
+            db, turn.execution, execution_host, turn.selected_packages, verification
         )
 
-    return {
-        "execution_host_id": execution_host.id,
-        "system_id": execution_host.system_id_snapshot,
-        "outcome": host_outcome,
-        "exit_code": result.exit_code,
-        "transport": result.transport_name,
+    return _host_summary(
+        execution_host,
+        host_outcome,
+        exit_code=result.exit_code,
+        transport=result.transport_name,
+    )
+
+
+def _process_host(
+    db: Session,
+    *,
+    execution: PatchUpdateExecution,
+    execution_host: PatchUpdateExecutionHost,
+    actor_user_id: int,
+    actor_username: Optional[str],
+    actor_ip: Optional[str],
+    dispatch_callable: DispatchCallable,
+    clock: Optional[Callable[[], datetime]] = None,
+    automatic: bool = False,
+) -> Dict[str, Any]:
+    """Dispatch a single host. Updates host state + per-package
+    rows + emits audit events. Returns a summary dict for the
+    batch result envelope."""
+    plan_host_id = execution_host.plan_host_id
+    left_alone = _claim_host(db, execution, execution_host)
+    if left_alone is not None:
+        return left_alone
+
+    selected_packages = _selected_packages_for_host(db, plan_host_id)
+    package_family = _resolve_package_family(db, plan_host_id)
+    clock = clock or datetime.utcnow
+    deferred = _defer_outside_window(
+        db, execution, execution_host, selected_packages, clock
+    )
+    if deferred is not None:
+        return deferred
+    turn = _HostTurn(
+        execution=execution,
+        execution_host=execution_host,
+        plan_host_id=plan_host_id,
+        selected_packages=selected_packages,
+        package_family=package_family,
+        direct=any(_scope_kind(sp) == "direct_update" for sp in selected_packages),
+        audit_actor={
+            "actor_user_id": actor_user_id,
+            "actor_username": actor_username,
+            "actor_ip": actor_ip,
+        },
+    )
+
+    # Audit the host start BEFORE the dispatch call so the audit row is
+    # in place even if the transport call hangs and we abort.
+    turn.audit(
+        AUDIT_EXECUTION_HOST_STARTED,
+        {
+            "package_family": package_family,
+            "selected_package_count": len(selected_packages),
+        },
+    )
+    system, failed = _dispatch_target(db, turn)
+    if failed is not None:
+        return failed
+
+    actor = turn.actor()
+    with (
+        transport_control.controlled(transport_control.PROBE_SECONDS)
+        if turn.direct
+        else contextlib.nullcontext()
+    ):
+        failures, verified_specs = _revalidate_candidates(
+            db,
+            system=system,
+            selected_packages=selected_packages,
+            dispatch_callable=dispatch_callable,
+            actor=actor,
+        )
+    if failures:
+        return _fail_unqualified_host(db, failures=failures, **turn.host_args())
+    deferred = _defer_blocked_remediation(db, turn, clock=clock, automatic=automatic)
+    if deferred is not None:
+        return deferred
+
+    package_specs = _package_specs(db, turn, system, verified_specs)
+    cmd = build_command_for_family(package_family, package_specs)
+    send_check = functools.partial(
+        _last_check,
+        db,
+        execution_id=execution.id,
+        system=system,
+        selected_packages=selected_packages,
+        actor=actor,
+        clock=clock,
+    )
+    sent = _commit_send_intent(db, turn, system, cmd, package_specs, send_check)
+    if sent.stop is not None:
+        return _stop_unsent_host(db, sent.stop, **turn.host_args())
+    result = _send_command(db, turn, system, cmd, send_check, dispatch_callable)
+    return _settle_sent_host(db, turn, system, cmd, result, sent)
+
+
+def _close_drained_execution(
+    db: Session, execution: PatchUpdateExecution, audit_actor: Dict[str, Any]
+) -> DispatchBatchSummary:
+    """Nothing is left to dispatch in any wave. Run a final reconciliation pass
+    so any waves that completed earlier without a dispatch call (e.g.
+    all-skipped waves recorded at materialization time) get their
+    wave_completed event, and so the execution transitions to its terminal state
+    if every host is terminal."""
+    summary = DispatchBatchSummary(
+        execution_id=execution.id,
+        wave_index=None,
+        no_pending=True,
+    )
+    summary.completed_wave_indexes = _emit_unrecorded_wave_completions(
+        db, execution=execution, **audit_actor
+    )
+    if _maybe_finalize_execution(db, execution=execution, **audit_actor):
+        summary.finalized_state = execution.state
+    execution.progress_summary = _build_progress_summary(db, execution.id)
+    db.commit()
+    db.refresh(execution)
+    return summary
+
+
+def _hold_for_reboot_gate(
+    db: Session,
+    execution: PatchUpdateExecution,
+    wave_index: int,
+    gate_blocker: Dict[str, Any],
+) -> DispatchBatchSummary:
+    summary = DispatchBatchSummary(
+        execution_id=execution.id,
+        wave_index=wave_index,
+        dispatched_count=0,
+        no_pending=False,
+        pause_reason="reboot_gate_pending",
+        threshold_pause=gate_blocker,
+    )
+    # Refresh progress_summary so the read API surfaces the
+    # blocker context.
+    execution.progress_summary = {
+        **(execution.progress_summary or {}),
+        "wave_reboot_gate_blocker": gate_blocker,
     }
+    db.commit()
+    db.refresh(execution)
+    return summary
+
+
+def _clear_reboot_gate_blocker(db: Session, execution: PatchUpdateExecution) -> None:
+    """Drop blocker context a previous call recorded."""
+    if (execution.progress_summary or {}).get("wave_reboot_gate_blocker") is not None:
+        updated_summary = dict(execution.progress_summary or {})
+        updated_summary.pop("wave_reboot_gate_blocker", None)
+        execution.progress_summary = updated_summary
+        db.commit()
+        db.refresh(execution)
+
+
+def _batch_stop_reason(host_summary: Dict[str, Any]) -> Optional[str]:
+    """Why the batch ends at a host that was not touched and stays pending, or
+    ``None`` when this outcome does not end it."""
+    outcome = host_summary["outcome"]
+    if outcome == OUTCOME_NOT_RUNNING:
+        return (
+            f"execution transitioned to {host_summary['execution_state']!r} "
+            "mid-batch"
+        )
+    # Nothing further is tried in this batch: the reason is the same for the
+    # rest.
+    if outcome == OUTCOME_AT_CAPACITY:
+        return PAUSE_REASON_AT_CAPACITY
+    if outcome == OUTCOME_DEFERRED:
+        return PAUSE_REASON_RECHECK_FAILED
+    return None
+
+
+def _count_host_result(
+    db: Session,
+    summary: DispatchBatchSummary,
+    host_row: PatchUpdateExecutionHost,
+    host_summary: Dict[str, Any],
+) -> bool:
+    """Add a dispatched host to the batch. Returns whether it reached a result
+    that can complete a wave or breach a threshold."""
+    summary.host_outcomes.append(host_summary)
+    if host_summary["outcome"] == OUTCOME_UNCONFIRMED:
+        # Neither succeeded nor failed yet: nothing completes or breaches.
+        return False
+    if host_summary["outcome"] == "succeeded":
+        summary.succeeded_count += 1
+        _record_cve_status_for_host(db, host_row)
+    else:
+        summary.failed_count += 1
+    return True
+
+
+def _run_lifecycle_hooks(
+    db: Session,
+    execution: PatchUpdateExecution,
+    summary: DispatchBatchSummary,
+    audit_actor: Dict[str, Any],
+) -> bool:
+    """The lifecycle hooks after one host. Returns whether the batch
+    must stop.
+
+    Order matters:
+    1. Wave-completion: emit wave_completed for any waves that just became fully
+       terminal (idempotent via progress_summary.completed_wave_indexes).
+    2. Plan-completion: if every host is terminal, finalize succeeded/failed and
+       stop the loop.
+    3. Threshold auto-pause: if not finalized, check the failure-threshold and
+       pause if breached.
+    """
+    newly_done = _emit_unrecorded_wave_completions(
+        db, execution=execution, **audit_actor
+    )
+    for w in newly_done:
+        if w not in summary.completed_wave_indexes:
+            summary.completed_wave_indexes.append(w)
+
+    if _maybe_finalize_execution(db, execution=execution, **audit_actor):
+        summary.finalized_state = execution.state
+        return True
+
+    breach = _maybe_threshold_auto_pause(db, execution=execution, **audit_actor)
+    if breach is None:
+        return False
+    summary.threshold_pause = breach
+    summary.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
+    return True
 
 
 def dispatch_next_batch(
@@ -2388,38 +2752,14 @@ def dispatch_next_batch(
     if dispatch_callable is None:
         dispatch_callable = lambda system, cmd: default_dispatch(db, system, cmd)
 
+    audit_actor = {
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+    }
     wave_index = _select_lowest_pending_wave(db, execution.id)
     if wave_index is None:
-        # Nothing left to dispatch in any wave. Run a final
-        # reconciliation pass so any waves that completed earlier
-        # without a dispatch call (e.g. all-skipped waves recorded at
-        # materialization time) get their wave_completed event, and
-        # so the execution transitions to its terminal state if every
-        # host is terminal.
-        summary = DispatchBatchSummary(
-            execution_id=execution.id,
-            wave_index=None,
-            no_pending=True,
-        )
-        summary.completed_wave_indexes = _emit_unrecorded_wave_completions(
-            db,
-            execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-        )
-        if _maybe_finalize_execution(
-            db,
-            execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-        ):
-            summary.finalized_state = execution.state
-        execution.progress_summary = _build_progress_summary(db, execution.id)
-        db.commit()
-        db.refresh(execution)
-        return summary
+        return _close_drained_execution(db, execution, audit_actor)
 
     # PRA-172 Slice 5: dependent-wave reboot gate. Before
     # dispatching wave_index, check that all earlier waves' reboot
@@ -2429,40 +2769,13 @@ def dispatch_next_batch(
     # OR has rows in ``failed`` (terminal verification failure),
     # refuse to advance. Remaining wave_index hosts stay
     # ``pending`` so a subsequent dispatch call can retry once
-    # operators drive the reboot queue forward. Lazy import to
-    # avoid a circular reference.
-    from . import patch_reboot_service
-
+    # operators drive the reboot queue forward.
     gate_blocker = patch_reboot_service.is_wave_blocked_by_reboot_gate(
         db, execution.id, wave_index
     )
     if gate_blocker is not None:
-        summary = DispatchBatchSummary(
-            execution_id=execution.id,
-            wave_index=wave_index,
-            dispatched_count=0,
-            no_pending=False,
-            pause_reason="reboot_gate_pending",
-            threshold_pause=gate_blocker,
-        )
-        # Refresh progress_summary so the read API surfaces the
-        # blocker context.
-        execution.progress_summary = {
-            **(execution.progress_summary or {}),
-            "wave_reboot_gate_blocker": gate_blocker,
-        }
-        db.commit()
-        db.refresh(execution)
-        return summary
-
-    # No gate block: clear any stale blocker context the previous
-    # call may have recorded.
-    if (execution.progress_summary or {}).get("wave_reboot_gate_blocker") is not None:
-        updated_summary = dict(execution.progress_summary or {})
-        updated_summary.pop("wave_reboot_gate_blocker", None)
-        execution.progress_summary = updated_summary
-        db.commit()
-        db.refresh(execution)
+        return _hold_for_reboot_gate(db, execution, wave_index, gate_blocker)
+    _clear_reboot_gate_blocker(db, execution)
 
     hosts = _take_pending_hosts(
         db, execution.id, wave_index, execution.max_parallel_per_wave
@@ -2502,22 +2815,10 @@ def dispatch_next_batch(
                 clock=clock,
                 automatic=automatic,
             )
-        if host_summary["outcome"] == OUTCOME_NOT_RUNNING:
+        stop_reason = _batch_stop_reason(host_summary)
+        if stop_reason is not None:
             summary.dispatched_count -= 1
-            summary.pause_reason = (
-                f"execution transitioned to {host_summary['execution_state']!r} "
-                "mid-batch"
-            )
-            break
-        if host_summary["outcome"] in (OUTCOME_AT_CAPACITY, OUTCOME_DEFERRED):
-            # The host was not touched and stays pending. Nothing further is
-            # tried in this batch: the reason is the same for the rest.
-            summary.dispatched_count -= 1
-            summary.pause_reason = (
-                PAUSE_REASON_AT_CAPACITY
-                if host_summary["outcome"] == OUTCOME_AT_CAPACITY
-                else PAUSE_REASON_RECHECK_FAILED
-            )
+            summary.pause_reason = stop_reason
             break
         if host_summary["outcome"] == OUTCOME_SKIPPED_CLAIM:
             # PRA-180 PATCH-01: a concurrent dispatcher claimed this host
@@ -2525,55 +2826,9 @@ def dispatch_next_batch(
             # here, so don't record or count it.
             summary.dispatched_count -= 1
             continue
-        summary.host_outcomes.append(host_summary)
-        if host_summary["outcome"] == OUTCOME_UNCONFIRMED:
-            # Neither succeeded nor failed yet: nothing completes or breaches.
+        if not _count_host_result(db, summary, host_row, host_summary):
             continue
-        if host_summary["outcome"] == "succeeded":
-            summary.succeeded_count += 1
-            _record_cve_status_for_host(db, host_row)
-        else:
-            summary.failed_count += 1
-
-        # Slice 3 lifecycle hooks. Order matters:
-        # 1. Wave-completion: emit wave_completed for any waves that
-        #    just became fully terminal (idempotent via
-        #    progress_summary.completed_wave_indexes).
-        # 2. Plan-completion: if every host is terminal, finalize
-        #    succeeded/failed and stop the loop.
-        # 3. Threshold auto-pause: if not finalized, check the
-        #    failure-threshold and pause if breached.
-        newly_done = _emit_unrecorded_wave_completions(
-            db,
-            execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-        )
-        for w in newly_done:
-            if w not in summary.completed_wave_indexes:
-                summary.completed_wave_indexes.append(w)
-
-        if _maybe_finalize_execution(
-            db,
-            execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-        ):
-            summary.finalized_state = execution.state
-            break
-
-        breach = _maybe_threshold_auto_pause(
-            db,
-            execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-        )
-        if breach is not None:
-            summary.threshold_pause = breach
-            summary.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
+        if _run_lifecycle_hooks(db, execution, summary, audit_actor):
             break
 
     execution.progress_summary = _build_progress_summary(db, execution.id)

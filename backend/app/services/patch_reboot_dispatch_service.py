@@ -73,9 +73,11 @@ from . import (
     patch_reboot_service,
     patch_reboot_settings,
     reboot_evidence_service,
+    ssh_facts_collector_service,
     transport_control,
 )
 from .audit_event_service import safe_emit
+from .patch_execution_dispatch_service import _run_async_from_sync
 from .patch_reboot_service import (
     REBOOT_DECISION_EVIDENCE_UNKNOWN,
     REBOOT_DECISION_FACT_NOT_REQUIRED,
@@ -412,10 +414,8 @@ def default_reboot_dispatch(
         finally:
             ssh_service.close_all_connections()
 
-    # Reuse PRA-171's sync↔async bridge so a sync FastAPI route can
-    # call us safely even from within a parent event loop.
-    from .patch_execution_dispatch_service import _run_async_from_sync
-
+    # The shared sync-to-async bridge lets a sync FastAPI route call us
+    # safely even from within a parent event loop.
     return _run_async_from_sync(_run())
 
 
@@ -478,8 +478,6 @@ def _facts_view(system_id: int, facts: Any) -> Dict[str, Any]:
 def collect_fresh_facts(db: Session, system: System) -> Optional[Dict[str, Any]]:
     """Collect the host's facts over SSH now and return the uptime and kernel
     just read, or ``None`` when this collection did not establish them."""
-    from . import ssh_facts_collector_service
-
     system_id = system.id
     try:
         result = ssh_facts_collector_service.collect_and_ingest(db, system_id=system_id)
