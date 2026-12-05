@@ -2426,7 +2426,7 @@ def _run_status(
     if run.state in ("paused", "canceled"):
         return ITEM_HELD, _stopped_reason(run, execution), None
     if run.state == "skipped":
-        why = findings._reason_text(run.skip_reasons) or ("skipped by the execution")
+        why = findings.reason_text(run.skip_reasons) or "skipped by the execution"
         return ITEM_HELD, why, None
     if run.state == "failed":
         why = str((run.error_details or {}).get("code") or "failed")
