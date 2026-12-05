@@ -10,7 +10,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from app.services import direct_update_runner
-from app.services import direct_update_service
 from app.services import direct_update_service as direct
 from app.services import patch_activation as activation
 from app.services import patch_execution_dispatch_service as dsp
@@ -184,9 +183,11 @@ def test_direct_package_row_refusal_precedence(
     monkeypatch.setattr(direct.remediation, "active_item", _active)
     monkeypatch.setattr(direct.plans, "security_selection", lambda *_a: {})
 
-    [row] = direct._package_rows(
+    rows = direct._package_rows(
         db, 7, {"scope_kind": scope}, ["openssl"], security_only
     )
+    assert len(rows) == 1
+    row = rows[0]
 
     assert row["state"] == expected[0]
     if case == "noadvisory":
@@ -237,9 +238,11 @@ def test_direct_selection_rows_freeze(
         "security_only": security,
     }
 
-    [out] = direct.selection_rows(
+    rows = direct.selection_rows(
         None, 1, entry, NS(scope_kind="full", scope_packages=None)
     )
+    assert len(rows) == 1
+    out = rows[0]
 
     assert out["selection_reason"] == getattr(direct.plans, reason_name)
     assert out["available_version_snapshot"] == ("L2" if selected else None)
@@ -1734,9 +1737,7 @@ def _patch_revalidation(monkeypatch, log, *, governed=True, views=(), **over):
     }
     values.update(over)
     monkeypatch.setattr(dsp, "_policy_path", rec("policy", values["policy"]))
-    monkeypatch.setattr(
-        direct_update_service, "revalidate_row", rec("direct", values["direct"])
-    )
+    monkeypatch.setattr(direct, "revalidate_row", rec("direct", values["direct"]))
     monkeypatch.setattr(rem, "revalidate_row", rec("stale", values["stale"]))
     monkeypatch.setattr(
         rem, "revalidate_identities", rec("identities", values["identities"])
@@ -2326,3 +2327,26 @@ def test_remediation_status_read_skips_the_lookup_for_a_falsy_plan_host_id():
     rem.refresh_item(db, item, now=datetime(2026, 1, 1))
     assert db.calls == ["commit"]
     assert item.status == rem.ITEM_CANCELED
+
+
+@pytest.mark.parametrize(
+    "skip_reasons, why",
+    [
+        (
+            [
+                {"code": "host_offline", "details": {"hostname": "other-host"}},
+                {"code": "host_offline"},
+                "window_closed",
+            ],
+            "host offline; window closed",
+        ),
+        ([], "skipped by the execution"),
+        (None, "skipped by the execution"),
+    ],
+)
+def test_remediation_skipped_run_reports_reason_codes_only(skip_reasons, why):
+    item = _unbound_item()
+    run = NS(execution_id=9, state="skipped", skip_reasons=skip_reasons)
+    result = rem._run_status(_DB(), item, run, None, datetime(2026, 1, 1))
+    assert result == (rem.ITEM_HELD, why, None)
+    assert item.execution_id == 9
