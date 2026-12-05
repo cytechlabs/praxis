@@ -24,7 +24,7 @@ import logging
 from pathlib import Path
 
 from .. import mirror_gpg
-from . import SigningResult, containment_refusal
+from ..mirror_signing_contracts import SigningResult, containment_refusal
 from .deb import _atomic_write_bytes
 
 logger = logging.getLogger(__name__)
