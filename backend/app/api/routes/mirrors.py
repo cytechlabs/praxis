@@ -28,7 +28,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from fastapi import (
     APIRouter,
@@ -36,10 +36,14 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Request,
     Response,
     status,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.schemas.mirrors import (
@@ -63,6 +67,7 @@ from app.db.models import MirrorRepo, MirrorSigningKey, MirrorSyncRun, System
 from app.db.session import get_db
 from app.services.access_authorization_service import scoped_system_ids
 from app.services.broker_client import BrokerClient
+from app.services.mirror_failures import MirrorFailure, public_error_text
 from app.services.mirror_host_trust import install_mirror_trust_on_host
 from app.services.mirror_sign_current import claim_and_sign_current
 from app.services.mirror_signing_key_service import (
@@ -72,12 +77,50 @@ from app.services.mirror_signing_key_service import (
     RotationNotFound,
 )
 from app.services.mirror_sweep import claim_and_sync_one_mirror
+from app.services.mirror_url_credentials import (
+    is_redaction_placeholder,
+    redact_url,
+    redact_urls_in_text,
+    url_is_sensitive,
+)
 from app.services.ssh_service import SSHService
 from app.services.transport.factory import get_transport
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["mirrors"])
+
+class _NoInputEchoRoute(APIRoute):
+    """Report request validation errors without repeating what was sent.
+
+    The default body includes the rejected input, and for a missing field the
+    whole request, either of which can contain an upstream credential.
+    """
+
+    def get_route_handler(self) -> Callable:
+        handler = super().get_route_handler()
+
+        async def validated(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise RequestValidationError(
+                    [
+                        {
+                            "type": error["type"],
+                            "loc": error["loc"],
+                            "msg": redact_urls_in_text(error["msg"]),
+                        }
+                        for error in exc.errors()
+                    ]
+                ) from None
+
+        return validated
+
+
+router = APIRouter(tags=["mirrors"], route_class=_NoInputEchoRoute)
+
+# Columns a PATCH may explicitly set to null.
+_NULLABLE_UPDATE_FIELDS = {"components", "disk_budget_bytes"}
 
 
 # ---------------------------------------------------------------------------
@@ -139,9 +182,17 @@ def _compute_signing_status(db: Session, mirror: MirrorRepo) -> str:
     if active is None:
         return "no_key_yet"
 
+    # A sync refused over the stored URL says nothing about signing.
+    refused = MirrorFailure.CREDENTIAL_URL.value
     last_run = (
         db.query(MirrorSyncRun)
-        .filter(MirrorSyncRun.mirror_repo_id == mirror.id)
+        .filter(
+            MirrorSyncRun.mirror_repo_id == mirror.id,
+            or_(
+                MirrorSyncRun.error_text.is_(None),
+                MirrorSyncRun.error_text != refused,
+            ),
+        )
         .order_by(MirrorSyncRun.started_at.desc())
         .first()
     )
@@ -180,7 +231,8 @@ def _to_read(mirror: MirrorRepo, db: Optional[Session] = None) -> dict:
         "slug": mirror.slug,
         "display_name": mirror.display_name,
         "package_family": mirror.package_family,
-        "upstream_url": mirror.upstream_url,
+        "upstream_url": redact_url(mirror.upstream_url),
+        "upstream_url_redacted": url_is_sensitive(mirror.upstream_url),
         "distribution": mirror.distribution,
         "components": _decode_string_list(mirror.components),
         "architectures": _decode_string_list(mirror.architectures),
@@ -194,7 +246,7 @@ def _to_read(mirror: MirrorRepo, db: Optional[Session] = None) -> dict:
         "last_sync_started_at": mirror.last_sync_started_at,
         "last_sync_finished_at": mirror.last_sync_finished_at,
         "last_sync_status": mirror.last_sync_status,
-        "last_sync_error": mirror.last_sync_error,
+        "last_sync_error": public_error_text(mirror.last_sync_error),
         "current_disk_bytes": mirror.current_disk_bytes,
         "deleted_at": mirror.deleted_at,
         "created_at": mirror.created_at,
@@ -219,7 +271,7 @@ def _run_to_read(run: MirrorSyncRun) -> dict:
         "package_count": run.package_count,
         "manifest_sha256": run.manifest_sha256,
         "manifest_path": run.manifest_path,
-        "error_text": run.error_text,
+        "error_text": public_error_text(run.error_text),
         "estimate_unavailable": run.estimate_unavailable,
         "created_at": run.created_at,
     }
@@ -345,6 +397,12 @@ async def trigger_on_demand_sync(
                 f"Mirror '{mirror.slug}' has a sync in progress. Wait for "
                 "it to finish, or check /runs for the current run."
             ),
+        )
+
+    if url_is_sensitive(mirror.upstream_url):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=MirrorFailure.CREDENTIAL_URL.value,
         )
 
     slug = mirror.slug
@@ -1074,6 +1132,20 @@ async def update_mirror(
     mirror = _live_or_404(db, mirror_id)
 
     updates = body.dict(exclude_unset=True)
+    # A NOT NULL violation makes the database log the whole row.
+    nulls = sorted(
+        field
+        for field, value in updates.items()
+        if value is None and field not in _NULLABLE_UPDATE_FIELDS
+    )
+    if nulls:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"fields cannot be null: {', '.join(nulls)}",
+        )
+    if "upstream_url" in updates:
+        _apply_upstream_url_rules(mirror, updates)
+
     for field, value in updates.items():
         if field == "components":
             mirror.components = _encode_string_list(value or [])
@@ -1086,6 +1158,22 @@ async def update_mirror(
     db.refresh(mirror)
     logger.info("Updated mirror %s (id=%d): %s", mirror.slug, mirror.id, list(updates))
     return _to_read(mirror, db)
+
+
+def _apply_upstream_url_rules(mirror: MirrorRepo, updates: dict) -> None:
+    """Keep a stored credential-bearing URL unless the caller replaces it."""
+    submitted = updates["upstream_url"]
+    stored_sensitive = url_is_sensitive(mirror.upstream_url)
+    if stored_sensitive and submitted == redact_url(mirror.upstream_url):
+        del updates["upstream_url"]
+    elif is_redaction_placeholder(submitted):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "upstream_url is a redacted placeholder that does not match the "
+                "stored value. Submit a complete URL without credentials."
+            ),
+        )
 
 
 @router.delete("/{mirror_id}", status_code=status.HTTP_204_NO_CONTENT)

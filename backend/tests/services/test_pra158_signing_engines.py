@@ -10,6 +10,8 @@ test_pra157_real_subprocess).
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 
 import pytest
@@ -377,19 +379,99 @@ def test_promote_staged_manifest_raises_when_nothing_staged(monkeypatch, tmp_pat
         promote_staged_manifest("never-staged", 99)
 
 
-@skip_without_gpg
-def test_promote_staged_manifest_rolls_back_on_sig_failure(monkeypatch, tmp_path):
-    """If the signature mv fails after the
-    manifest mv succeeds, the manifest must NOT remain in snapshots/.
-    Slice ships paired artifacts or none.
-    """
-    from app.services.mirror_paths import (
-        snapshot_manifest_path,
-        snapshot_manifest_signature_path,
-    )
-    from app.services.mirror_signing import manifest as manifest_mod
+def _stage_pair(monkeypatch, tmp_path, run_id: int = 7):
+    """A staged pair of synthetic bytes, and where promotion would put it."""
+    from app.services import mirror_paths
 
     monkeypatch.setenv("PRAXIS_MIRROR_ROOT", str(tmp_path))
+    mirror_paths.staged_manifest_dir("test-mirror", run_id).mkdir(parents=True)
+    mirror_paths.staged_manifest_path("test-mirror", run_id).write_bytes(b"new\n")
+    mirror_paths.staged_manifest_signature_path("test-mirror", run_id).write_bytes(
+        b"new signature\n"
+    )
+    mirror_paths.snapshots_dir("test-mirror").mkdir(parents=True)
+    return (
+        mirror_paths.snapshot_manifest_path("test-mirror", run_id),
+        mirror_paths.snapshot_manifest_signature_path("test-mirror", run_id),
+    )
+
+
+def _snapshot_bytes(tmp_path) -> dict:
+    folder = tmp_path / "test-mirror" / "snapshots"
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+@pytest.mark.parametrize("held", [(0, 1), (0,), (1,)], ids=["pair", "manifest", "sig"])
+def test_promote_staged_manifest_never_replaces_a_file(monkeypatch, tmp_path, held):
+    targets = _stage_pair(monkeypatch, tmp_path)
+    for index in held:
+        targets[index].write_bytes(f"retained {index}\n".encode())
+    before = _snapshot_bytes(tmp_path)
+
+    with pytest.raises(FileExistsError):
+        promote_staged_manifest("test-mirror", 7)
+
+    assert _snapshot_bytes(tmp_path) == before
+    cleanup_staged("test-mirror", 7)
+    assert _snapshot_bytes(tmp_path) == before
+
+
+def test_promote_staged_manifest_keeps_a_file_that_appears_late(monkeypatch, tmp_path):
+    """Not only the check: the move itself never takes an existing name."""
+    from app.services.mirror_signing import manifest as manifest_mod
+
+    targets = _stage_pair(monkeypatch, tmp_path)
+    targets[1].write_bytes(b"retained signature\n")
+    monkeypatch.setattr(manifest_mod.os.path, "lexists", lambda _path: False)
+
+    with pytest.raises(FileExistsError):
+        promote_staged_manifest("test-mirror", 7)
+
+    assert _snapshot_bytes(tmp_path) == {targets[1].name: b"retained signature\n"}
+
+
+def test_promote_staged_manifest_rolls_back_on_sig_failure(monkeypatch, tmp_path):
+    """If the signature cannot be moved after the manifest was, the manifest
+    must not remain in snapshots/: a paired artifact or none.
+    """
+    from app.services.mirror_signing import manifest as manifest_mod
+
+    targets = _stage_pair(monkeypatch, tmp_path)
+    other = targets[0].with_name("6.manifest.json")
+    other.write_bytes(b"earlier\n")
+    link = manifest_mod.os.link
+
+    def full_after_the_manifest(source, destination):
+        if destination == targets[1]:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        link(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manifest_mod.os, "link", full_after_the_manifest)
+        with pytest.raises(OSError):
+            promote_staged_manifest("test-mirror", 7)
+
+    assert _snapshot_bytes(tmp_path) == {other.name: b"earlier\n"}
+
+    assert promote_staged_manifest("test-mirror", 7) == targets
+    assert _snapshot_bytes(tmp_path) == {
+        other.name: b"earlier\n",
+        targets[0].name: b"new\n",
+        targets[1].name: b"new signature\n",
+    }
+
+
+@skip_without_gpg
+def test_staging_never_writes_into_a_published_file(monkeypatch, tmp_path):
+    """A staged name left behind may share its bytes with the published one."""
+    from app.services import mirror_paths
+
+    targets = _stage_pair(monkeypatch, tmp_path)
+    targets[0].write_bytes(b"retained\n")
+    leftover = mirror_paths.staged_manifest_path("test-mirror", 7)
+    leftover.unlink()
+    os.link(targets[0], leftover)
+
     with ephemeral_gnupg_home() as home:
         fpr = generate_keypair(home, "test-mirror")
         stage_signed_manifest(
@@ -400,20 +482,8 @@ def test_promote_staged_manifest_rolls_back_on_sig_failure(monkeypatch, tmp_path
             gnupg_home=home,
         )
 
-    # Pre-create the sig destination as a non-empty dir → Path.replace
-    # of a file onto a non-empty dir raises OSError, exercising the
-    # rollback path.
-    sig_dst = snapshot_manifest_signature_path("test-mirror", 7)
-    sig_dst.mkdir(parents=True)
-    (sig_dst / "wedge").write_text("not a file")
-
-    with pytest.raises(OSError):
-        manifest_mod.promote_staged_manifest("test-mirror", 7)
-
-    # The manifest must NOT be visible at the snapshots/ destination —
-    # rollback either restored it to staging or unlinked it. Either
-    # way, no orphan unsigned manifest is published.
-    assert not snapshot_manifest_path("test-mirror", 7).is_file()
+    assert targets[0].read_bytes() == b"retained\n"
+    assert leftover.read_bytes() != b"retained\n"
 
 
 def test_cleanup_staged_is_idempotent_when_dir_missing(monkeypatch, tmp_path):

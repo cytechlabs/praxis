@@ -18,16 +18,15 @@ import pytest
 
 from app.db.models import MirrorRepo, MirrorSyncRun
 from app.services import mirror_disk, mirror_manifest, mirror_paths
+from app.services.mirror_failures import MirrorFailure
+from app.services.mirror_publication import Publication, PublicationError
 from app.services.mirror_sync import SyncResult, engine_for
 from app.services.mirror_sync.deb import (
     DebSyncEngine,
     _build_debmirror_argv,
     _decode_string_list,
 )
-from app.services.mirror_sync.service import (
-    _promote_work_to_live,
-    perform_sync_for_mirror,
-)
+from app.services.mirror_sync.service import perform_sync_for_mirror
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -972,7 +971,7 @@ def test_orchestrator_finalizes_failed_when_engine_fails(
     assert ok is False
     db.refresh(run)
     assert run.status == "failed"
-    assert "upstream timeout" in (run.error_text or "")
+    assert run.error_text == MirrorFailure.UPSTREAM_SYNC.value
     # live/ wasn't promoted — failure path leaves it untouched.
     assert not mirror_paths.live_dir(mirror.slug).exists() or not any(
         mirror_paths.live_dir(mirror.slug).iterdir()
@@ -1001,9 +1000,9 @@ def test_orchestrator_records_estimate_unavailable_warning(
     assert run.estimate_unavailable is True
 
 
-def test_promote_work_to_live_copies_contents_and_deletes_extras(tmp_path):
-    """rsync --delete must add new files AND remove files in live/
-    that are no longer in work/.
+def test_publication_replaces_live_with_the_work_tree(tmp_path):
+    """The published tree must gain new files AND lose files that are no
+    longer in work/.
     """
     work = tmp_path / "work"
     live = tmp_path / "live"
@@ -1016,16 +1015,17 @@ def test_promote_work_to_live_copies_contents_and_deletes_extras(tmp_path):
 
     (work / "still.deb").write_bytes(b"new-version")
 
-    result = _promote_work_to_live(work, live)
-    assert result.ok is True
+    with Publication(live) as publication:
+        publication.build(work)
+        publication.switch(0)
+        publication.confirm()
+
     assert (live / "new.deb").read_bytes() == b"new"
     assert (live / "still.deb").read_bytes() == b"new-version"
     assert not (live / "stale.deb").exists()
 
 
-def test_promote_fails_if_work_missing(tmp_path):
-    work = tmp_path / "missing"
-    live = tmp_path / "live"
-    result = _promote_work_to_live(work, live)
-    assert result.ok is False
-    assert "work dir" in (result.error_text or "")
+def test_publication_fails_if_work_missing(tmp_path):
+    with pytest.raises(PublicationError, match="work dir"):
+        with Publication(tmp_path / "live") as publication:
+            publication.build(tmp_path / "missing")

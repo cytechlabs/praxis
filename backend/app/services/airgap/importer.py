@@ -31,8 +31,12 @@ End-to-end flow (top-level ``run_import``):
        a. For each mirror in scope, compute the prefixed slug and
           check collisions across mirror + channel + profile slugs
           (including soft-deleted, slice-#1 lock).
-       b. Promote staging/<orig_slug>/{live,snapshots} into the
-          canonical mirror root under the prefixed slug via
+       b. Check every mirror's complete final tree against the
+          ``project/trace/`` policy, a delta's after assembling in
+          scratch the files its signed manifest lists. One failing
+          tree refuses the whole bundle before anything is installed.
+          Then claim every mirror directory by creating it, and promote
+          staging/<orig_slug>/{live,snapshots} into it via
           ``os.rename`` (cross-FS fallback to ``shutil.move``).
        c. Write ``praxis-mirror.json`` at the mirror volume root if
           missing.
@@ -44,7 +48,8 @@ End-to-end flow (top-level ``run_import``):
           ``ContentProfile`` + ``ContentProfileChannel`` rows with
           prefixed slugs.
   6. Transition row to ``status='ok'`` with ``payload_sha256`` +
-     ``byte_count`` + ``target_mirror_slugs`` populated.
+     ``byte_count`` + ``target_mirror_slugs`` populated, in the same
+     transaction as the rows of step 5.
 
 Locks (PRA-160 design conversation + carry-forwards):
   * Trust: only keys in ``airgap_import_trust_keys`` (deleted_at
@@ -58,23 +63,32 @@ Locks (PRA-160 design conversation + carry-forwards):
   * Slug prefix: ``imported-<bundle_short>-<original_slug>`` for
     mirror, channel, and profile slugs. Bundle short = first 8
     chars of bundle_id sans dashes.
+  * One import of a bundle runs at a time: pre-flight and execution
+    hold a database advisory lock for its bundle id.
   * Failure path: row → ``failed`` with ``error_text`` populated;
-    staging dir cleaned up; partial DB rows rolled back via the
-    transaction boundary in ``ingest_staged_bundle``.
+    the rows are rolled back, and the staging, assembly and mirror
+    directories this attempt created are removed. Nothing else is.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import logging
+import os
 import re
 import shutil
+import stat
 import tarfile
+import tempfile
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from datetime import datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ...db.models import (
@@ -97,6 +111,7 @@ from ..mirror_paths import (
     mirror_root,
     snapshots_dir,
 )
+from ..mirror_trace import tree_has_exposing_trace
 from .paths import airgap_import_staging_root
 from .schema import BundleDescriptor, UnsupportedSchemaVersion, deserialize_descriptor
 
@@ -117,6 +132,21 @@ _MIRROR_MEMBER_RE = re.compile(
 )
 _SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _CHUNK_BYTES = 1024 * 1024
+# Where delta trees are assembled: on the mirror volume, so that installing one
+# is a rename. The name is not a possible mirror slug.
+_ASSEMBLY_DIR_NAME = ".airgap-import-assembly"
+
+_TREE_REFUSED = (
+    "import refused: a mirror tree in this bundle fails the project/trace "
+    "policy: it names an upstream with credentials or cannot be checked. "
+    "Nothing was installed. Clean the source mirror, export a new full bundle "
+    "from it and import that."
+)
+# Advisory-lock namespace of import claims, "AI".
+_IMPORT_LOCK_NAMESPACE = 0x4149
+# A row still ``verifying`` this soon after pre-flight may be waiting for its
+# background task to start, so a forced retry does not take it over yet.
+_QUEUED_GRACE = timedelta(seconds=60)
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +235,18 @@ class BundleDescriptorUnreadable(ImporterRefusal):
     code = "bundle_descriptor_unreadable"
 
 
+class MirrorTreeRefused(ImporterRefusal):
+    """A mirror's final tree, staged or assembled, may not be installed."""
+
+    code = "mirror_trace_policy_refused"
+
+
+class DestinationOccupied(ImporterRefusal):
+    """A mirror directory the import needs exists and is not this attempt's."""
+
+    code = "import_destination_exists"
+
+
 class ParentBundleMissing(ImporterRefusal):
     """Delta bundle's ``parent_bundle_id`` doesn't
     correspond to a row in ``airgap_imports`` on this instance.
@@ -229,15 +271,14 @@ class ParentBundleNotOk(ImporterRefusal):
 
 
 class DeltaAssemblyMismatch(ImporterRefusal):
-    """The assembled (parent + delta) live tree's
-    manifest sha256 doesn't match the descriptor's declared sha.
+    """The assembled delta tree's manifest sha256 doesn't match the
+    descriptor's declared sha.
 
-    The delta's mirror manifest sha is the FINAL post-assembly tree's
-    sha (not a delta-only sha). After cp parent → target + overlay
-    delta files, recomputing the manifest must match. Mismatch means
-    the parent's on-disk state has drifted (was modified after
-    import) or the delta was crafted against a different parent
-    revision than the operator pointed at.
+    The delta's mirror manifest sha is that of the FINAL tree, not of
+    the delta alone. It is assembled from the signed manifest's names,
+    so a mismatch means a parent no longer supplies one of them with
+    the signed bytes (changed after import, or only reachable outside
+    its tree) or the delta was crafted against another revision.
     """
 
     code = "delta_assembly_mismatch"
@@ -260,7 +301,7 @@ class BundleDescriptorRebindMismatch(ImporterRefusal):
 
 # Bundle ids are UUIDv4 from slice #1's planner (str(uuid.uuid4())).
 # Strict regex on the canonical 8-4-4-4-12 hex shape (lowercase) to
-# block descriptor-driven path traversal before _staging_root_for
+# block descriptor-driven path traversal before _new_staging_root
 # composes a directory name from the field.
 _BUNDLE_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -312,7 +353,7 @@ def _validate_descriptor_ids(descriptor: BundleDescriptor) -> None:
 
 
       * ``bundle_id`` must be UUIDv4-shaped (8-4-4-4-12 lowercase hex).
-        ``_staging_root_for`` and the audit ``target_id`` use this
+        ``_new_staging_root`` and the audit ``target_id`` use this
         verbatim — a malformed value could escape the staging root
         or smuggle metadata through the audit trail.
       * Every mirror/channel/profile slug must match
@@ -405,10 +446,8 @@ def _validate_descriptor_self_consistency(descriptor: BundleDescriptor) -> None:
 class VerifiedBundle:
     """Output of ``verify_and_stage``.
 
-    ``staging_root`` is a per-import scratch dir under
-    ``PRAXIS_AIRGAP_IMPORT_STAGING/<bundle_id>/``. After successful
-    ingest the caller ``rmtree``s it; on failure the orchestrator
-    cleans up the same path so a retry starts fresh.
+    ``staging_root`` is a scratch dir created for this attempt alone under
+    ``PRAXIS_AIRGAP_IMPORT_STAGING``. Whoever receives it removes it.
     """
 
     descriptor: BundleDescriptor
@@ -435,7 +474,7 @@ def verify_and_stage(
     from pre-flight. After signature verification + deserialize,
     we re-validate descriptor structural invariants AND require
     ``descriptor.bundle_id == expected_bundle_id`` BEFORE composing
-    any descriptor-derived path (``_staging_root_for``, per-mirror
+    any descriptor-derived path (``_new_staging_root``, per-mirror
     ``mirrors/<slug>/...`` paths). A swapped tar therefore can't
     stage under the wrong bundle id, and a same-bundle descriptor
     with bad slugs can't reach descriptor-derived paths.
@@ -479,7 +518,7 @@ def verify_and_stage(
     # ---- rebind + structural validation BEFORE
     # any descriptor-derived path is composed. The descriptor is
     # now signature-verified and is the trusted source of truth;
-    # validate its ids before they reach _staging_root_for or
+    # validate its ids before they reach _new_staging_root or
     # per-mirror path construction.
     _validate_descriptor_ids(descriptor)
     _validate_descriptor_self_consistency(descriptor)
@@ -523,11 +562,33 @@ def verify_and_stage(
             )
 
     # ---- Stream-extract + verify per-member sha256 --------------
-    staging_root = _staging_root_for(descriptor.bundle_id)
-    if staging_root.exists():
-        shutil.rmtree(staging_root, ignore_errors=False)
-    staging_root.mkdir(parents=True, exist_ok=False)
+    staging_root = _new_staging_root(descriptor.bundle_id)
+    try:
+        payload_sha256, byte_count = _extract_payload(
+            tar_path, descriptor, staging_root
+        )
+        # ---- Per-mirror manifest signature verification ----------
+        _verify_per_mirror_manifest_sigs(
+            descriptor=descriptor, staging_root=staging_root
+        )
+    except BaseException:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        raise
 
+    return VerifiedBundle(
+        descriptor=descriptor,
+        staging_root=staging_root,
+        payload_sha256=payload_sha256,
+        byte_count=byte_count,
+    )
+
+
+def _extract_payload(
+    tar_path: Path, descriptor: BundleDescriptor, staging_root: Path
+) -> Tuple[str, int]:
+    """Extract every payload member into ``staging_root``, checking each against
+    the signed index. Returns the tar's sha256 and byte count.
+    """
     expected_by_path = {e.path_in_tar: e for e in descriptor.payload_index}
     seen_paths: set[str] = set()
     total_hasher = hashlib.sha256()
@@ -577,16 +638,7 @@ def verify_and_stage(
             {"missing_paths_in_tar": missing[:25]},  # cap for body size
         )
 
-    # ---- Per-mirror manifest signature verification --------------
-    _verify_per_mirror_manifest_sigs(descriptor=descriptor, staging_root=staging_root)
-
-    payload_sha256 = total_hasher.hexdigest()
-    return VerifiedBundle(
-        descriptor=descriptor,
-        staging_root=staging_root,
-        payload_sha256=payload_sha256,
-        byte_count=total_bytes,
-    )
+    return total_hasher.hexdigest(), total_bytes
 
 
 def _read_descriptor_pair(tar_path: Path) -> Tuple[bytes, bytes]:
@@ -881,10 +933,45 @@ def _verify_per_mirror_manifest_sigs(
                 ) from exc
 
 
-def _staging_root_for(bundle_id: str) -> Path:
-    """Return ``<PRAXIS_AIRGAP_IMPORT_STAGING>/<bundle_id>/`` for
-    per-import scratch state."""
-    return airgap_import_staging_root() / bundle_id
+def _new_staging_root(bundle_id: str) -> Path:
+    """Create an empty scratch dir for one import attempt, under a name no other
+    attempt has, so that removing it removes only what this attempt wrote.
+    """
+    base = airgap_import_staging_root()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{bundle_id}.", dir=base))
+
+
+@contextmanager
+def _claim_bundle(db: Session, bundle_id: str) -> Iterator[bool]:
+    """Try to become the only holder of one bundle's import among every process
+    sharing the database. Yields whether that succeeded; never waits.
+
+    The lock lives on a connection of its own, so it outlasts the session's
+    commits and is dropped by the database if the process dies.
+    """
+    keys = {"ns": _IMPORT_LOCK_NAMESPACE, "bundle": bundle_id}
+    connection = db.get_bind().engine.connect()
+    held = False
+    try:
+        connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+        held = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(:ns, hashtext(:bundle))"), keys
+            ).scalar()
+        )
+        yield held
+    finally:
+        try:
+            if held:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:ns, hashtext(:bundle))"), keys
+                )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("could not release the claim on bundle %s", bundle_id)
+            connection.invalidate()
+        finally:
+            connection.close()
 
 
 class _HashingReader:
@@ -969,36 +1056,48 @@ def _check_slug_collision(
         )
 
 
+def _claim_destinations(target_slugs: List[str], claimed: List[Path]) -> None:
+    """Create every mirror directory this attempt installs into, recording each
+    in ``claimed``. Creation is exclusive: an existing directory is somebody
+    else's and is left alone.
+    """
+    mirror_root().mkdir(parents=True, exist_ok=True)
+    for target_slug in target_slugs:
+        destination = mirror_repo_root(target_slug)
+        try:
+            destination.mkdir()
+        except FileExistsError as exc:
+            raise DestinationOccupied(
+                f"import refused: {destination} already exists and this attempt "
+                "did not create it. Nothing was installed. If no mirror uses "
+                "that directory, move it aside and retry with force.",
+                {"target_slug": target_slug},
+            ) from exc
+        claimed.append(destination)
+
+
 def _promote_mirror_tree(
     *,
     staging_root: Path,
     original_slug: str,
     target_slug: str,
-    run_id: int,
+    tree: Path,
 ) -> None:
-    """Move staging/<orig>/{live,snapshots} → mirror_root/<target>/...
+    """Install a checked mirror into the directory claimed for it: the staged
+    manifest sidecars into ``snapshots/`` and ``tree`` as ``live/``.
 
     Uses ``shutil.move`` so cross-FS moves work (staging may be on
-    a different volume than the mirror root in production). The
-    target dir must not exist (slug-collision check above already
-    ensured this for fresh imports).
+    a different volume than the mirror root in production).
     """
     src_mirror = staging_root / "mirrors" / original_slug
-    dest_root = mirror_repo_root(target_slug)
-    dest_root.mkdir(parents=True, exist_ok=True)
     # snapshots/
-    src_snap = src_mirror / "snapshots"
     dest_snap = snapshots_dir(target_slug)
-    dest_snap.mkdir(parents=True, exist_ok=True)
+    dest_snap.mkdir()
     # Move the imported manifest+sig pair into snapshots/.
-    for child in src_snap.iterdir():
+    for child in (src_mirror / "snapshots").iterdir():
         shutil.move(str(child), str(dest_snap / child.name))
     # live/
-    src_live = src_mirror / "live"
-    dest_live = live_dir(target_slug)
-    if dest_live.exists():
-        shutil.rmtree(dest_live, ignore_errors=False)
-    shutil.move(str(src_live), str(dest_live))
+    shutil.move(str(tree), str(live_dir(target_slug)))
 
 
 def _resolve_parent_chain(db: Session, *, head_bundle_id: str) -> List["AirgapImport"]:
@@ -1075,18 +1174,73 @@ def _resolve_parent_chain(db: Session, *, head_bundle_id: str) -> List["AirgapIm
     return chain
 
 
-def _copy_parent_live_to_target(
-    *,
-    parent_target_mirror_slug: str,
-    delta_target_slug: str,
-) -> None:
-    """Copy a parent-imported mirror's live tree to the delta's
-    target live (PRA-160 #4).
-
-    ``shutil.copytree`` with ``dirs_exist_ok=True`` so multiple
-    parent layers in a chain can stack cumulatively. Each successive
-    layer overlays the previous via the same copytree call.
+@contextmanager
+def _assembly_scratch(bundle_id: str) -> Iterator[Path]:
+    """A new scratch dir on the mirror volume for one attempt's delta trees,
+    removed with whatever was not installed from it.
     """
+    base = mirror_root() / _ASSEMBLY_DIR_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=f"{bundle_id}.", dir=base))
+    try:
+        yield scratch
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _signed_names(
+    staging_root: Path, original_slug: str, run_id: int
+) -> Optional[Set[str]]:
+    """The file names listed by the bundle's signed manifest of one mirror, or
+    ``None`` if it lists none that can be read.
+    """
+    sidecar = (
+        staging_root
+        / "mirrors"
+        / original_slug
+        / "snapshots"
+        / f"{run_id}.manifest.json"
+    )
+    try:
+        return {
+            str(item["filename"]) for item in json.loads(sidecar.read_bytes())["files"]
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _regular_names(tree: Path) -> Iterator[str]:
+    """The names of the regular files physically in ``tree``. Links are neither
+    listed nor followed.
+    """
+    for directory, _, names in os.walk(tree):
+        for name in names:
+            path = Path(directory) / name
+            if stat.S_ISREG(path.lstat().st_mode):
+                yield path.relative_to(tree).as_posix()
+
+
+def _layer_file(layer: Path, name: str) -> Optional[Path]:
+    """The regular file that ``name`` stands for in the resolved tree ``layer``,
+    directly or through links that end inside that tree. ``None`` if there is no
+    such file, or ``name`` is not a plain relative name.
+    """
+    relative = PurePosixPath(name)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        return None
+    try:
+        found = (layer / relative).resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError):
+        return None
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        return None
+    return found if found.is_relative_to(layer) and found.is_file() else None
+
+
+def _parent_live(parent_target_mirror_slug: str) -> Path:
+    """The resolved live tree of an installed parent mirror."""
     src_live = live_dir(parent_target_mirror_slug)
     if not src_live.exists():
         raise ParentBundleNotOk(
@@ -1098,37 +1252,52 @@ def _copy_parent_live_to_target(
                 "reason": "parent_live_missing",
             },
         )
-    dest_live = live_dir(delta_target_slug)
-    dest_live.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src_live, dest_live, dirs_exist_ok=True)
+    return src_live.resolve()
 
 
-def _overlay_delta_live(
+def _assemble_delta_tree(
     *,
     staging_root: Path,
     original_slug: str,
-    target_slug: str,
+    parent_target_slugs: List[str],
+    tree: Path,
+    names: Optional[Set[str]],
 ) -> None:
-    """Overlay staging/<orig>/live/* onto the target's existing live
-    tree (PRA-160 #4).
+    """Build a delta mirror's final live tree at ``tree``: a regular file for
+    each name of the signed manifest, copied from the newest layer that has it,
+    the delta first and then each parent back to the root.
 
-    Used after ``_copy_parent_live_to_target`` populated the target
-    with the parent's bytes. Files in the delta replace files at
-    the same path; new files are added; v1 does not represent
-    deletions.
+    Nothing else in a parent is installed, so aliases and other files added
+    there are left behind. A signed name that a parent holds as a link ending
+    inside its own tree is installed as a file with those bytes. A name no layer
+    supplies is missing from the result, which then fails the manifest
+    comparison. Without readable ``names``, the regular files of the layers are
+    taken and the same comparison decides. Parents are only read.
     """
-    src_live = staging_root / "mirrors" / original_slug / "live"
-    if not src_live.exists():
-        # No diff in this mirror's live tree — descriptor.payload_index
-        # may still have included the manifest sidecar pair without
-        # any live entries. The parent copy is the final tree.
-        return
-    dest_live = live_dir(target_slug)
-    shutil.copytree(src_live, dest_live, dirs_exist_ok=True)
+    layers = [_parent_live(slug) for slug in parent_target_slugs]
+    delta = staging_root / "mirrors" / original_slug / "live"
+    # A delta may carry no live files for a mirror.
+    if delta.exists():
+        layers.append(delta.resolve())
+    if names is None:
+        names = {name for layer in layers for name in _regular_names(layer)}
+    tree.mkdir()
+    for name in sorted(names):
+        for layer in reversed(layers):
+            source = _layer_file(layer, name)
+            if source is not None:
+                copy = tree / name
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, copy)
+                break
 
 
 def _compute_assembled_manifest_sha(
-    target_slug: str, *, run_id: int, package_family: str
+    target_slug: str,
+    *,
+    run_id: int,
+    package_family: str,
+    tree: Path,
 ) -> str:
     """Build a PRA-157 manifest of the assembled live tree and
     return its content-only sha256 (PRA-160 #4).
@@ -1147,8 +1316,140 @@ def _compute_assembled_manifest_sha(
         slug=target_slug,
         run_id=run_id,
         package_family=package_family,
+        root=tree,
     )
     return mirror_manifest.manifest_sha256(manifest)
+
+
+def _require_installable(tree: Path, *, mirror_slug: str, kind: str) -> None:
+    """Refuse a final mirror tree that fails the ``project/trace/`` policy."""
+    if tree_has_exposing_trace(tree):
+        raise MirrorTreeRefused(
+            _TREE_REFUSED,
+            {"reason": "trace_policy", "mirror_slug": mirror_slug, "kind": kind},
+        )
+
+
+def _prepare_mirror_trees(
+    descriptor: BundleDescriptor,
+    staging_root: Path,
+    scratch: Optional[Path],
+    parent_chain: List["AirgapImport"],
+) -> Dict[str, Path]:
+    """The final live tree of every mirror in the bundle, each checked, keyed by
+    original slug. Nothing is installed. A delta is assembled in ``scratch``.
+    """
+    trees: Dict[str, Path] = {}
+    for mirror_desc in descriptor.mirrors:
+        original = mirror_desc.mirror_slug
+        if scratch is None:
+            tree = staging_root / "mirrors" / original / "live"
+            _require_installable(tree, mirror_slug=original, kind=descriptor.kind)
+            trees[original] = tree
+            continue
+        tree = scratch / original
+        _assemble_delta_tree(
+            staging_root=staging_root,
+            original_slug=original,
+            parent_target_slugs=[
+                derive_imported_slug(p.bundle_id, original) for p in parent_chain
+            ],
+            tree=tree,
+            names=_signed_names(staging_root, original, mirror_desc.run_id),
+        )
+        _require_installable(tree, mirror_slug=original, kind=descriptor.kind)
+        target_slug = derive_imported_slug(descriptor.bundle_id, original)
+        assembled_sha = _compute_assembled_manifest_sha(
+            target_slug,
+            run_id=mirror_desc.run_id,
+            package_family=mirror_desc.package_family,
+            tree=tree,
+        )
+        if assembled_sha != mirror_desc.manifest_sha256:
+            raise DeltaAssemblyMismatch(
+                f"mirror {original!r} delta assembly "
+                f"sha256 {assembled_sha!r} does not match descriptor's "
+                f"declared sha256 {mirror_desc.manifest_sha256!r}; "
+                "parent on disk may have drifted or the delta was "
+                "crafted against a different parent revision",
+                {
+                    "mirror_slug": original,
+                    "target_slug": target_slug,
+                    "assembled_sha256": assembled_sha,
+                    "expected_sha256": mirror_desc.manifest_sha256,
+                    "parent_chain_bundle_ids": [p.bundle_id for p in parent_chain],
+                },
+            )
+        trees[original] = tree
+    return trees
+
+
+def _install_mirror_trees(
+    descriptor: BundleDescriptor,
+    staging_root: Path,
+    parent_chain: List["AirgapImport"],
+    claimed: List[Path],
+) -> List[str]:
+    """Check every mirror's final tree, claim every destination and only then
+    install. Returns the installed slugs in descriptor order; ``claimed``
+    receives the directories created, for the caller to remove on failure.
+    """
+    target_slugs = [
+        derive_imported_slug(descriptor.bundle_id, m.mirror_slug)
+        for m in descriptor.mirrors
+    ]
+    scope = (
+        _assembly_scratch(descriptor.bundle_id)
+        if descriptor.kind == "delta"
+        else nullcontext()
+    )
+    with scope as scratch:
+        trees = _prepare_mirror_trees(descriptor, staging_root, scratch, parent_chain)
+        _ensure_mirror_layout_descriptor()
+        _claim_destinations(target_slugs, claimed)
+        for mirror_desc, target_slug in zip(descriptor.mirrors, target_slugs):
+            _promote_mirror_tree(
+                staging_root=staging_root,
+                original_slug=mirror_desc.mirror_slug,
+                target_slug=target_slug,
+                tree=trees[mirror_desc.mirror_slug],
+            )
+    return target_slugs
+
+
+def _undo_import(
+    db: Session, bundle_id: str, target_slugs: List[str], claimed: List[Path]
+) -> bool:
+    """Roll back one failed attempt. Returns True if its commit had in fact taken
+    effect, and then removes nothing. The directories the attempt created are
+    removed only once its rows are known to be absent.
+    """
+    try:
+        db.rollback()
+        committed = (
+            db.query(MirrorRepo.id)
+            .filter(
+                MirrorRepo.slug.in_(target_slugs),
+                MirrorRepo.upstream_url.like(f"airgap-imported://{bundle_id}/%"),
+            )
+            .first()
+            is not None
+        )
+    except Exception:  # pylint: disable=broad-except
+        logger.error(
+            "cannot tell whether airgap import %s was committed; keeping %s",
+            bundle_id,
+            [str(path) for path in claimed],
+        )
+        return False
+    if committed:
+        return True
+    for destination in claimed:
+        try:
+            shutil.rmtree(destination)
+        except OSError:
+            logger.error("could not remove %s after a failed import", destination)
+    return False
 
 
 def _ensure_mirror_layout_descriptor() -> None:
@@ -1163,8 +1464,6 @@ def _ensure_mirror_layout_descriptor() -> None:
     if descriptor_path.exists():
         return
     root.mkdir(parents=True, exist_ok=True)
-    import json  # pylint: disable=import-outside-toplevel
-
     descriptor_path.write_text(
         json.dumps(
             {
@@ -1186,6 +1485,7 @@ def ingest_staged_bundle(
     payload_sha256: str,
     byte_count: int,
     parent_chain: Optional[List["AirgapImport"]] = None,
+    before_commit: Optional[Callable[[List[str]], None]] = None,
 ) -> List[str]:
     """Promote staging → canonical paths, create DB rows.
 
@@ -1199,14 +1499,23 @@ def ingest_staged_bundle(
     PRA-160 slice #4: when ``descriptor.kind == 'delta'``, the
     caller passes ``parent_chain`` (root → ... → direct parent,
     every row at ``status='ok'``). For each mirror in scope the
-    importer copies each chain layer's live tree to the delta's
-    target slug in chain order (cumulative overlay), then overlays
-    the delta's extracted live files. After assembly, the final
-    manifest sha is recomputed and compared against
+    importer assembles in scratch exactly the files of the signed
+    manifest, each from the delta or else the newest parent that
+    has it. After assembly, the final manifest sha is recomputed
+    and compared against
     ``descriptor.mirror.manifest_sha256`` — mismatch raises
     ``DeltaAssemblyMismatch`` so a parent that drifted on disk or
     a delta crafted against a different parent revision can't
     silently succeed.
+
+    A tree that fails the ``project/trace/`` policy raises
+    ``MirrorTreeRefused`` before any mirror is installed or any row
+    is added. Installed mirrors, channels and history are only read.
+
+    Installation is all or nothing: on any failure the rows are rolled
+    back and the mirror directories this call created are removed.
+    ``before_commit`` receives the installed slugs and may add to the
+    same transaction.
     """
     bundle_id = descriptor.bundle_id
     mirror_target_by_orig: Dict[str, str] = {
@@ -1227,84 +1536,43 @@ def ingest_staged_bundle(
         profile_slugs=list(profile_target_by_orig.values()),
     )
 
-    _ensure_mirror_layout_descriptor()
+    claimed: List[Path] = []
+    target_mirror_slugs = list(mirror_target_by_orig.values())
+    try:
+        # On-disk trees go in BEFORE the rows, and only once every one of them
+        # has passed its checks. A refusal installs nothing.
+        _install_mirror_trees(descriptor, staging_root, parent_chain or [], claimed)
+        _add_import_rows(
+            db,
+            descriptor,
+            mirror_target_by_orig,
+            channel_target_by_orig,
+            profile_target_by_orig,
+        )
+        if before_commit is not None:
+            before_commit(target_mirror_slugs)
+        db.commit()
+    except BaseException as exc:
+        committed = _undo_import(db, bundle_id, target_mirror_slugs, claimed)
+        if not (committed and isinstance(exc, Exception)):
+            raise
+        logger.warning("airgap import %s committed despite %r", bundle_id, exc)
+    # Staging dir is now consumed; remove this attempt's scratch.
+    shutil.rmtree(staging_root, ignore_errors=True)
+    return target_mirror_slugs
 
-    # PRA-160 #4: precompute per-chain-layer parent target slugs
-    # for each original mirror_slug so the delta assembly can walk
-    # them in root-first order.
-    parent_chain = parent_chain or []
-    parent_layer_slugs_by_orig: Dict[str, List[str]] = {}
-    if descriptor.kind == "delta":
-        for mirror_desc in descriptor.mirrors:
-            parent_layer_slugs_by_orig[mirror_desc.mirror_slug] = [
-                derive_imported_slug(p.bundle_id, mirror_desc.mirror_slug)
-                for p in parent_chain
-            ]
 
-    # Promote on-disk tree per mirror BEFORE inserting rows. If a
-    # promotion fails partway, the airgap_imports row goes to
-    # ``failed`` and the staging dir stays for inspection. We do
-    # NOT roll the previously-promoted mirrors back to staging in
-    # v1 — operator triage is the recovery path.
-    target_mirror_slugs: List[str] = []
-    for mirror_desc in descriptor.mirrors:
-        target_slug = mirror_target_by_orig[mirror_desc.mirror_slug]
-        if descriptor.kind == "delta":
-            # 1. Move the delta's manifest sidecar pair into the
-            #    target's snapshots/.
-            src_mirror = staging_root / "mirrors" / mirror_desc.mirror_slug
-            mirror_repo_root(target_slug).mkdir(parents=True, exist_ok=True)
-            dest_snap = snapshots_dir(target_slug)
-            dest_snap.mkdir(parents=True, exist_ok=True)
-            for child in (src_mirror / "snapshots").iterdir():
-                shutil.move(str(child), str(dest_snap / child.name))
-            # 2. Copy each parent-chain layer's live tree onto the
-            #    delta's target live (root-first; later layers
-            #    overlay earlier ones via dirs_exist_ok=True).
-            for parent_target_slug in parent_layer_slugs_by_orig[
-                mirror_desc.mirror_slug
-            ]:
-                _copy_parent_live_to_target(
-                    parent_target_mirror_slug=parent_target_slug,
-                    delta_target_slug=target_slug,
-                )
-            # 3. Overlay the delta's live diff (if any).
-            _overlay_delta_live(
-                staging_root=staging_root,
-                original_slug=mirror_desc.mirror_slug,
-                target_slug=target_slug,
-            )
-            # 4. Verify the assembled tree's manifest sha matches
-            #    the descriptor's declared sha.
-            assembled_sha = _compute_assembled_manifest_sha(
-                target_slug,
-                run_id=mirror_desc.run_id,
-                package_family=mirror_desc.package_family,
-            )
-            if assembled_sha != mirror_desc.manifest_sha256:
-                raise DeltaAssemblyMismatch(
-                    f"mirror {mirror_desc.mirror_slug!r} delta assembly "
-                    f"sha256 {assembled_sha!r} does not match descriptor's "
-                    f"declared sha256 {mirror_desc.manifest_sha256!r}; "
-                    "parent on disk may have drifted or the delta was "
-                    "crafted against a different parent revision",
-                    {
-                        "mirror_slug": mirror_desc.mirror_slug,
-                        "target_slug": target_slug,
-                        "assembled_sha256": assembled_sha,
-                        "expected_sha256": mirror_desc.manifest_sha256,
-                        "parent_chain_bundle_ids": [p.bundle_id for p in parent_chain],
-                    },
-                )
-        else:
-            _promote_mirror_tree(
-                staging_root=staging_root,
-                original_slug=mirror_desc.mirror_slug,
-                target_slug=target_slug,
-                run_id=mirror_desc.run_id,
-            )
-        target_mirror_slugs.append(target_slug)
-
+def _add_import_rows(
+    db: Session,
+    descriptor: BundleDescriptor,
+    mirror_target_by_orig: Dict[str, str],
+    channel_target_by_orig: Dict[str, str],
+    profile_target_by_orig: Dict[str, str],
+) -> None:
+    """Add the mirror, run, channel and profile rows of an installed bundle to
+    the open transaction.
+    """
+    bundle_id = descriptor.bundle_id
     # DB rows in a single transaction so a row-insert failure
     # rolls back cleanly. The on-disk promotions above are NOT
     # transactional; an inserted MirrorRepo with no on-disk live
@@ -1414,19 +1682,11 @@ def ingest_staged_bundle(
                 continue
             db.add(ContentProfileChannel(profile_id=prof_row.id, channel_id=chan_id))
 
-    db.commit()
-    # Staging dir is now consumed; remove the per-bundle scratch.
-    if staging_root.exists():
-        shutil.rmtree(staging_root, ignore_errors=True)
-    return target_mirror_slugs
-
 
 def _json_dumps(value) -> str:
     """Serialize a list/value as compact JSON for the
     ``mirror_repos.components`` / ``mirror_repos.architectures``
     columns (stored as Text per PRA-157)."""
-    import json  # pylint: disable=import-outside-toplevel
-
     return json.dumps(value or [], sort_keys=True, separators=(",", ":"))
 
 
@@ -1572,12 +1832,47 @@ class AirgapImportOrchestrator:
             )
             raise
 
-        bundle_id = preview.bundle_id
+        with _claim_bundle(self.db, preview.bundle_id) as held:
+            if not held:
+                self._refuse_running(preview.bundle_id, actor_user_id)
+            return self._claim_row(
+                preview=preview,
+                tar_path=tar_path,
+                force=force,
+                actor_user_id=actor_user_id,
+            )
 
+    def _refuse_running(
+        self, bundle_id: str, actor_user_id: Optional[int], **details
+    ) -> None:
+        """Refuse because another attempt at this bundle is under way."""
+        context = {"bundle_id": bundle_id, **details, "reason": "import_in_progress"}
+        self._emit_refusal(
+            actor_user_id=actor_user_id,
+            code=BundleAlreadyImported.code,
+            context=context,
+        )
+        raise BundleAlreadyImported(
+            f"bundle_id={bundle_id!r} import is already in progress; wait for "
+            "it to finish",
+            context,
+        )
+
+    def _claim_row(
+        self,
+        *,
+        preview: BundleDescriptor,
+        tar_path: Path,
+        force: bool,
+        actor_user_id: Optional[int],
+    ) -> AirgapImport:
+        """Insert or reuse the import row. The bundle's claim is held."""
+        bundle_id = preview.bundle_id
         # ---- Idempotency ----
         existing = (
             self.db.query(AirgapImport)
             .filter(AirgapImport.bundle_id == bundle_id)
+            .populate_existing()
             .one_or_none()
         )
         if existing is not None:
@@ -1607,6 +1902,16 @@ class AirgapImportOrchestrator:
                         "retry a failed import"
                     ),
                     ctx,
+                )
+            if (
+                existing.status == "verifying"
+                and datetime.utcnow() - existing.started_at < _QUEUED_GRACE
+            ):
+                self._refuse_running(
+                    bundle_id,
+                    actor_user_id,
+                    existing_status=existing.status,
+                    existing_id=existing.id,
                 )
             # Force=True is NOT a cascade-replace.
             # An ``ok`` row's mirror/channel/profile rows are still
@@ -1729,21 +2034,38 @@ class AirgapImportOrchestrator:
 
         Split out from ``run_import`` so the
         route's synchronous pre-flight creates the row and the
-        BackgroundTasks runner only does the heavy work.
+        BackgroundTasks runner only does the heavy work. Holds the
+        bundle's claim throughout; a second runner is refused without
+        touching the row.
         """
-        if row.status != "verifying":
-            raise RuntimeError(
-                f"execute_import expected row at status='verifying', "
-                f"got {row.status!r}"
-            )
+        bundle_id = row.bundle_id
+        with _claim_bundle(self.db, bundle_id) as held:
+            if not held:
+                self._refuse_running(bundle_id, actor_user_id)
+            self.db.refresh(row)
+            if row.status != "verifying":
+                raise RuntimeError(
+                    f"execute_import expected row at status='verifying', "
+                    f"got {row.status!r}"
+                )
+            verified = self._verify(row, actor_user_id)
+            try:
+                return self._install(row, verified, actor_user_id)
+            finally:
+                # Whatever ingest did not consume is this attempt's alone.
+                shutil.rmtree(verified.staging_root, ignore_errors=True)
 
+    def _verify(
+        self, row: AirgapImport, actor_user_id: Optional[int]
+    ) -> VerifiedBundle:
+        """Verify and stage the row's bundle, failing the row if that fails."""
         # ---- Verify + stage. Catches broad
         # exceptions so tarfile/OSError failures terminalize the
         # row. Binds row.bundle_id into the verifier
         # so the descriptor's structural validation + rebind check
         # happens BEFORE any descriptor-derived path is composed.
         try:
-            verified = verify_and_stage(
+            return verify_and_stage(
                 tar_path=Path(row.path),
                 db=self.db,
                 expected_bundle_id=row.bundle_id,
@@ -1771,37 +2093,41 @@ class AirgapImportOrchestrator:
             )
             raise
 
-        row.status = "extracting"
-        row.payload_sha256 = verified.payload_sha256
-        row.byte_count = verified.byte_count
+    def _mark_ok(self, row: AirgapImport, target_slugs: List[str]) -> None:
+        """Mark the row ``ok`` in the transaction that installs its rows."""
+        row.status = "ok"
+        row.target_mirror_slugs = list(target_slugs)
+        row.finished_at = datetime.utcnow()
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
 
-        # PRA-160 #4: for delta bundles, walk the parent chain in
-        # airgap_imports BEFORE the ingest so a missing/non-ok
-        # ancestor terminalizes the row at status='failed' with
-        # stage='verify' instead of leaving partial state from
-        # ingest. Refusals propagate through the existing
-        # ImporterRefusal arm in the broader try/except below.
-        parent_chain: List[AirgapImport] = []
-        if verified.descriptor.kind == "delta":
-            try:
+    def _install(
+        self,
+        row: AirgapImport,
+        verified: VerifiedBundle,
+        actor_user_id: Optional[int],
+    ) -> AirgapImport:
+        """Install a verified bundle, failing the row if that fails."""
+        stage = "ingest"
+        try:
+            row.status = "extracting"
+            row.payload_sha256 = verified.payload_sha256
+            row.byte_count = verified.byte_count
+            self.db.add(row)
+            self.db.commit()
+            self.db.refresh(row)
+
+            # For delta bundles, walk the parent chain in
+            # airgap_imports BEFORE the ingest so a missing/non-ok
+            # ancestor terminalizes the row at status='failed' with
+            # stage='verify'.
+            parent_chain: List[AirgapImport] = []
+            if verified.descriptor.kind == "delta":
+                stage = "verify"
                 parent_chain = _resolve_parent_chain(
                     self.db, head_bundle_id=row.bundle_id
                 )
-            except ImporterRefusal as exc:
-                self._fail_import(
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    stage="verify",
-                    code=exc.code,
-                    error_text=str(exc),
-                    context=exc.context,
-                )
-                raise
+                stage = "ingest"
 
-        try:
             target_slugs = ingest_staged_bundle(
                 db=self.db,
                 descriptor=verified.descriptor,
@@ -1809,12 +2135,13 @@ class AirgapImportOrchestrator:
                 payload_sha256=verified.payload_sha256,
                 byte_count=verified.byte_count,
                 parent_chain=parent_chain,
+                before_commit=lambda slugs: self._mark_ok(row, slugs),
             )
         except ImporterRefusal as exc:
             self._fail_import(
                 row=row,
                 actor_user_id=actor_user_id,
-                stage="ingest",
+                stage=stage,
                 code=exc.code,
                 error_text=str(exc),
                 context=exc.context,
@@ -1824,20 +2151,14 @@ class AirgapImportOrchestrator:
             self._fail_import(
                 row=row,
                 actor_user_id=actor_user_id,
-                stage="ingest",
-                code="ingest_failed",
-                error_text=f"ingest failed: {exc!r}",
+                stage=stage,
+                code=f"{stage}_failed",
+                error_text=f"{stage} failed: {exc!r}",
                 context={"exception_type": type(exc).__name__},
             )
             raise
 
-        row.status = "ok"
-        row.target_mirror_slugs = target_slugs
-        row.finished_at = datetime.utcnow()
-        self.db.add(row)
-        self.db.commit()
         self.db.refresh(row)
-
         safe_emit(
             action="airgap_import.ok",
             actor_user_id=actor_user_id,
@@ -1885,16 +2206,19 @@ class AirgapImportOrchestrator:
         error_text: str,
         context: dict,
     ) -> None:
+        self.db.rollback()
+        self.db.refresh(row)
+        if row.status == "ok":
+            # The commit took effect although it reported failure.
+            logger.error("airgap import %s is installed; not failing it", row.bundle_id)
+            return
         row.status = "failed"
         row.error_text = error_text
+        row.target_mirror_slugs = []
         row.finished_at = datetime.utcnow()
         self.db.add(row)
         self.db.commit()
         self.db.refresh(row)
-        # Best-effort staging cleanup.
-        staging = _staging_root_for(row.bundle_id)
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
         safe_emit(
             action="airgap_import.failed",
             actor_user_id=actor_user_id,

@@ -29,11 +29,14 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 from ..db.models import MirrorRepo, MirrorSyncRun
 
 logger = logging.getLogger(__name__)
+
+# A dropped run's id, manifest path and signature path.
+DroppedRun = Tuple[int, Optional[str], Optional[str]]
 
 
 @dataclass(frozen=True)
@@ -46,10 +49,61 @@ class RetentionResult:
     # missing" (legacy unsigned PRA-157 run dropped) at log-line
     # granularity.
     signature_files_unlinked: int = 0
+    # Files of dropped runs still on disk, for ``remove_dropped_files``.
+    deferred: Tuple[DroppedRun, ...] = ()
+
+
+def remove_dropped_files(slug: str, dropped: Iterable[DroppedRun]) -> Tuple[int, int]:
+    """Unlink the manifest and signature files of dropped runs, best effort.
+    Returns how many of each were unlinked. Only safe once the removal of their
+    rows is committed, or in a caller whose rollback may lose the files.
+    """
+    unlinked = 0
+    sig_unlinked = 0
+    for run_id, manifest_path, signature_path in dropped:
+        if manifest_path:
+            try:
+                Path(manifest_path).unlink(missing_ok=True)
+                unlinked += 1
+            except OSError as exc:
+                # Best-effort. The row is dropped regardless; an orphaned file
+                # gets surfaced to the operator via logs and can be cleaned by
+                # hand.
+                logger.warning(
+                    "mirror retention: couldn't unlink manifest file %s "
+                    "for run %d (%s): %s",
+                    manifest_path,
+                    run_id,
+                    slug,
+                    exc,
+                )
+        # Also drop the detached signature sidecar
+        # (snapshots/<run_id>.manifest.json.sig) so signed runs don't leave
+        # .sig orphans accumulating in snapshots/ after the manifest and row
+        # are gone. NULL on runs that predate signing; a missing file is
+        # benign (best effort, as for the manifest above).
+        if signature_path:
+            try:
+                Path(signature_path).unlink(missing_ok=True)
+                sig_unlinked += 1
+            except OSError as exc:
+                logger.warning(
+                    "mirror retention: couldn't unlink signature file %s "
+                    "for run %d (%s): %s",
+                    signature_path,
+                    run_id,
+                    slug,
+                    exc,
+                )
+    return unlinked, sig_unlinked
 
 
 def apply_retention_for_mirror(
-    db, mirror: MirrorRepo, *, now: Optional[datetime] = None
+    db,
+    mirror: MirrorRepo,
+    *,
+    now: Optional[datetime] = None,
+    defer_files: bool = False,
 ) -> RetentionResult:
     """Drop ok rows for ``mirror`` outside the retention window.
 
@@ -72,6 +126,10 @@ def apply_retention_for_mirror(
     that scenario keeps the *previous* ok row and lets the caller
     commit two ok rows. The flush inside this function makes the
     helper safe regardless of caller.
+
+    With ``defer_files`` no file is touched: the caller passes the result's
+    ``deferred`` entries to ``remove_dropped_files`` once its commit is
+    confirmed, so that a failed commit loses nothing.
     """
     if now is None:
         now = datetime.utcnow()
@@ -124,45 +182,13 @@ def apply_retention_for_mirror(
             signature_files_unlinked=0,
         )
 
-    unlinked = 0
-    sig_unlinked = 0
+    dropped = tuple(
+        (run.id, run.manifest_path, run.manifest_signature_path) for run in drops
+    )
+    unlinked, sig_unlinked = (
+        (0, 0) if defer_files else remove_dropped_files(mirror.slug, dropped)
+    )
     for run in drops:
-        if run.manifest_path:
-            try:
-                Path(run.manifest_path).unlink(missing_ok=True)
-                unlinked += 1
-            except OSError as exc:
-                # Best-effort. The row is still going to be dropped;
-                # an orphaned file gets surfaced to the operator via
-                # logs and can be cleaned by hand. Don't roll back
-                # the retention transaction over a stale path.
-                logger.warning(
-                    "mirror retention: couldn't unlink manifest file %s "
-                    "for run %d (%s): %s",
-                    run.manifest_path,
-                    run.id,
-                    mirror.slug,
-                    exc,
-                )
-        # PRA-158 #2-c: also drop the detached signature sidecar
-        # (snapshots/<run_id>.manifest.json.sig) so signed runs
-        # don't leave .sig orphans accumulating in snapshots/ after
-        # the manifest + DB row are gone. NULL on pre-PRA-158 runs;
-        # missing-file is benign (best-effort, mirrors the manifest
-        # unlink discipline above).
-        if run.manifest_signature_path:
-            try:
-                Path(run.manifest_signature_path).unlink(missing_ok=True)
-                sig_unlinked += 1
-            except OSError as exc:
-                logger.warning(
-                    "mirror retention: couldn't unlink signature file %s "
-                    "for run %d (%s): %s",
-                    run.manifest_signature_path,
-                    run.id,
-                    mirror.slug,
-                    exc,
-                )
         db.delete(run)
 
     # PRA-170: production SessionLocal is autoflush=False, so a caller
@@ -186,4 +212,5 @@ def apply_retention_for_mirror(
         dropped_run_ids=[r.id for r in drops],
         manifest_files_unlinked=unlinked,
         signature_files_unlinked=sig_unlinked,
+        deferred=dropped if defer_files else (),
     )
