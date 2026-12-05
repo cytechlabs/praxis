@@ -24,7 +24,6 @@ import MainLayout from '@/components/MainLayout';
 import Badge from '@/components/ui/Badge';
 import PageHeader from '@/components/ui/PageHeader';
 import { Button, ErrorState, LoadingState } from '@/components/ui';
-import ExportButton from '@/components/ExportButton';
 import { useAuth } from '@/context/AuthContext';
 import {
   approvePatchUpdatePlan,
@@ -51,8 +50,6 @@ import {
   PatchUpdateExecutionApiError,
   startPatchUpdateExecution,
   type ExecutionHostPackage,
-  type ExecutionHostState,
-  type PackageOutcome,
   type PatchUpdateExecutionDetail,
 } from '@/services/patchExecutionService';
 import { refusalSummary } from '@/components/patch/DispatchNextControl';
@@ -634,6 +631,210 @@ const PreflightRowsPanel: React.FC<{ rows: PreflightSnapshot[] }> = ({ rows }) =
 );
 
 // ---------------------------------------------------------------------------
+// PRA-171 Slice 4 - structured failed-host error_details renderer.
+// Surfaces the well-known keys the dispatch service writes (transport,
+// exit_code, command, stderr, stdout, code, etc.) in a tidy field
+// layout. Falls back to a raw JSON <pre> for unexpected payload
+// shapes so the operator never loses visibility.
+// ---------------------------------------------------------------------------
+
+const KNOWN_ERROR_DETAIL_KEYS = [
+  'code',
+  'transport',
+  'exit_code',
+  'duration_ms',
+  'command',
+  'stderr',
+  'stdout',
+  'message',
+] as const;
+
+const ExecutionHostErrorDetails: React.FC<{
+  details: Record<string, unknown>;
+}> = ({ details }) => {
+  const knownEntries: Array<[string, unknown]> = KNOWN_ERROR_DETAIL_KEYS
+    .filter((k) => details[k] !== undefined && details[k] !== null && details[k] !== '')
+    .map((k) => [k, details[k]]);
+  const otherKeys = Object.keys(details).filter(
+    (k) => !KNOWN_ERROR_DETAIL_KEYS.includes(k as (typeof KNOWN_ERROR_DETAIL_KEYS)[number]),
+  );
+  const hasKnown = knownEntries.length > 0;
+  const hasOther = otherKeys.length > 0;
+  if (!hasKnown && !hasOther) return null;
+
+  const renderValue = (key: string, value: unknown) => {
+    if (key === 'stderr' || key === 'stdout' || key === 'command') {
+      const text = typeof value === 'string' ? value : JSON.stringify(value);
+      return (
+        <pre className="whitespace-pre-wrap break-all text-[10px] bg-praxis-bg/60 p-1.5 rounded max-h-40 overflow-auto">
+          {text}
+        </pre>
+      );
+    }
+    if (typeof value === 'string' || typeof value === 'number') {
+      return <span className="font-mono">{String(value)}</span>;
+    }
+    return (
+      <span className="font-mono text-[10px]">{JSON.stringify(value)}</span>
+    );
+  };
+
+  return (
+    <div className="rounded-md border border-red-200 bg-red-50 p-2 space-y-1.5">
+      <div className="text-xs font-semibold text-red-800">
+        Failure details
+      </div>
+      {hasKnown && (
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-2 gap-y-0.5 text-xs">
+          {knownEntries.map(([k, v]) => (
+            <React.Fragment key={k}>
+              <dt className="text-praxis-text-muted">{k}</dt>
+              <dd>{renderValue(k, v)}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+      )}
+      {hasOther && (
+        <details className="text-[10px]">
+          <summary className="cursor-pointer text-praxis-text-muted">
+            Raw details ({otherKeys.length} other field{otherKeys.length === 1 ? '' : 's'})
+          </summary>
+          <pre className="bg-praxis-bg/60 p-1.5 rounded mt-1 overflow-auto max-h-40">
+            {JSON.stringify(
+              Object.fromEntries(otherKeys.map((k) => [k, details[k]])),
+              null,
+              2,
+            )}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+};
+
+const ExecutionHostRow: React.FC<{
+  executionId: number;
+  host: PatchUpdateExecutionDetail['hosts'][number];
+  reportError: (label: string, e: unknown) => void;
+}> = ({ executionId, host, reportError }) => {
+  const [expanded, setExpanded] = useState(false);
+  const [drillLoaded, setDrillLoaded] = useState(false);
+  const [drillBusy, setDrillBusy] = useState(false);
+  const [packages, setPackages] = useState<ExecutionHostPackage[]>([]);
+
+  const toggleExpanded = useCallback(async () => {
+    const next = !expanded;
+    setExpanded(next);
+    if (!next || drillLoaded || drillBusy) return;
+    setDrillBusy(true);
+    try {
+      const rows = await listExecutionHostPackages(executionId, host.id);
+      setPackages(rows);
+      setDrillLoaded(true);
+    } catch (e) {
+      reportError('Load host packages', e);
+    } finally {
+      setDrillBusy(false);
+    }
+  }, [expanded, drillLoaded, drillBusy, executionId, host.id, reportError]);
+
+  const errorDetails = host.error_details as Record<string, unknown> | null;
+  const stderrSummary =
+    typeof errorDetails?.stderr === 'string'
+      ? (errorDetails.stderr as string).slice(0, 200)
+      : null;
+
+  return (
+    <>
+      <tr className="border-t border-praxis-border align-top">
+        <td className="px-2 py-1">
+          <button
+            type="button"
+            onClick={toggleExpanded}
+            aria-expanded={expanded}
+            className="text-praxis-text-muted"
+          >
+            {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+        </td>
+        <td className="px-2 py-1 font-mono">{host.wave_index}</td>
+        <td className="px-2 py-1">
+          {host.system_hostname_snapshot || `system #${host.system_id_snapshot ?? '?'}`}
+        </td>
+        <td className="px-2 py-1">
+          <Badge variant={EXECUTION_HOST_STATE_BADGE[host.state]}>{humanizeStatus(host.state)}</Badge>
+        </td>
+        <td className="px-2 py-1">{host.selected_package_count}</td>
+        <td className="px-2 py-1 text-praxis-text-muted">
+          {refusalSummary(errorDetails) || stderrSummary || (host.skip_reasons.length > 0
+            ? host.skip_reasons.map((r) => r.code).join(', ')
+            : '-')}
+        </td>
+      </tr>
+      {expanded && (
+        <tr className="border-t border-praxis-border bg-praxis-bg/30">
+          <td></td>
+          <td colSpan={5} className="px-2 py-2 space-y-2">
+            {drillBusy && <LoadingState label="Loading" />}
+            {drillLoaded && packages.length === 0 && (
+              <div className="text-praxis-text-muted">
+                No package result rows yet for this host. The dispatcher writes
+                them when a batch is processed.
+              </div>
+            )}
+            {drillLoaded && packages.length > 0 && (
+              <table className="min-w-full text-xs">
+                <thead className="text-praxis-text-muted">
+                  <tr>
+                    <th className="px-2 py-1 text-left font-medium">Package</th>
+                    <th className="px-2 py-1 text-left font-medium">Requested</th>
+                    <th className="px-2 py-1 text-left font-medium">Before</th>
+                    <th className="px-2 py-1 text-left font-medium">After</th>
+                    <th className="px-2 py-1 text-left font-medium">Outcome</th>
+                    <th className="px-2 py-1 text-left font-medium">Error</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {packages.map((p) => (
+                    <tr key={p.id} className="border-t border-praxis-border">
+                      <td className="px-2 py-1 font-mono">{p.package_name}</td>
+                      <td className="px-2 py-1">{p.requested_version_snapshot ?? '-'}</td>
+                      <td className="px-2 py-1">{p.installed_version_before ?? '-'}</td>
+                      <td className="px-2 py-1">{p.installed_version_after ?? '-'}</td>
+                      <td className="px-2 py-1">
+                        <Badge
+                          variant={
+                            p.outcome === 'succeeded'
+                              ? 'success'
+                              : p.outcome === 'failed'
+                                ? 'danger'
+                                : p.outcome === 'skipped'
+                                  ? 'warning'
+                                  : 'neutral'
+                          }
+                        >
+                          {p.outcome}
+                        </Badge>
+                      </td>
+                      <td className="px-2 py-1 text-praxis-text-muted">
+                        {p.error_code ?? '-'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {errorDetails && (
+              <ExecutionHostErrorDetails details={errorDetails} />
+            )}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+};
+
+// ---------------------------------------------------------------------------
 // PRA-171 Slice 1 - execution panel
 //
 // Surfaces the most recent execution for the plan with a live progress
@@ -808,210 +1009,6 @@ const ExecutionPanel: React.FC<{
         reportError={reportError}
       />
     </section>
-  );
-};
-
-const ExecutionHostRow: React.FC<{
-  executionId: number;
-  host: PatchUpdateExecutionDetail['hosts'][number];
-  reportError: (label: string, e: unknown) => void;
-}> = ({ executionId, host, reportError }) => {
-  const [expanded, setExpanded] = useState(false);
-  const [drillLoaded, setDrillLoaded] = useState(false);
-  const [drillBusy, setDrillBusy] = useState(false);
-  const [packages, setPackages] = useState<ExecutionHostPackage[]>([]);
-
-  const toggleExpanded = useCallback(async () => {
-    const next = !expanded;
-    setExpanded(next);
-    if (!next || drillLoaded || drillBusy) return;
-    setDrillBusy(true);
-    try {
-      const rows = await listExecutionHostPackages(executionId, host.id);
-      setPackages(rows);
-      setDrillLoaded(true);
-    } catch (e) {
-      reportError('Load host packages', e);
-    } finally {
-      setDrillBusy(false);
-    }
-  }, [expanded, drillLoaded, drillBusy, executionId, host.id, reportError]);
-
-  const errorDetails = host.error_details as Record<string, unknown> | null;
-  const stderrSummary =
-    typeof errorDetails?.stderr === 'string'
-      ? (errorDetails.stderr as string).slice(0, 200)
-      : null;
-
-  return (
-    <>
-      <tr className="border-t border-praxis-border align-top">
-        <td className="px-2 py-1">
-          <button
-            type="button"
-            onClick={toggleExpanded}
-            aria-expanded={expanded}
-            className="text-praxis-text-muted"
-          >
-            {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          </button>
-        </td>
-        <td className="px-2 py-1 font-mono">{host.wave_index}</td>
-        <td className="px-2 py-1">
-          {host.system_hostname_snapshot || `system #${host.system_id_snapshot ?? '?'}`}
-        </td>
-        <td className="px-2 py-1">
-          <Badge variant={EXECUTION_HOST_STATE_BADGE[host.state]}>{humanizeStatus(host.state)}</Badge>
-        </td>
-        <td className="px-2 py-1">{host.selected_package_count}</td>
-        <td className="px-2 py-1 text-praxis-text-muted">
-          {refusalSummary(errorDetails) || stderrSummary || (host.skip_reasons.length > 0
-            ? host.skip_reasons.map((r) => r.code).join(', ')
-            : '-')}
-        </td>
-      </tr>
-      {expanded && (
-        <tr className="border-t border-praxis-border bg-praxis-bg/30">
-          <td></td>
-          <td colSpan={5} className="px-2 py-2 space-y-2">
-            {drillBusy && <LoadingState label="Loading" />}
-            {drillLoaded && packages.length === 0 && (
-              <div className="text-praxis-text-muted">
-                No package result rows yet for this host. The dispatcher writes
-                them when a batch is processed.
-              </div>
-            )}
-            {drillLoaded && packages.length > 0 && (
-              <table className="min-w-full text-xs">
-                <thead className="text-praxis-text-muted">
-                  <tr>
-                    <th className="px-2 py-1 text-left font-medium">Package</th>
-                    <th className="px-2 py-1 text-left font-medium">Requested</th>
-                    <th className="px-2 py-1 text-left font-medium">Before</th>
-                    <th className="px-2 py-1 text-left font-medium">After</th>
-                    <th className="px-2 py-1 text-left font-medium">Outcome</th>
-                    <th className="px-2 py-1 text-left font-medium">Error</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {packages.map((p) => (
-                    <tr key={p.id} className="border-t border-praxis-border">
-                      <td className="px-2 py-1 font-mono">{p.package_name}</td>
-                      <td className="px-2 py-1">{p.requested_version_snapshot ?? '-'}</td>
-                      <td className="px-2 py-1">{p.installed_version_before ?? '-'}</td>
-                      <td className="px-2 py-1">{p.installed_version_after ?? '-'}</td>
-                      <td className="px-2 py-1">
-                        <Badge
-                          variant={
-                            p.outcome === 'succeeded'
-                              ? 'success'
-                              : p.outcome === 'failed'
-                                ? 'danger'
-                                : p.outcome === 'skipped'
-                                  ? 'warning'
-                                  : 'neutral'
-                          }
-                        >
-                          {p.outcome}
-                        </Badge>
-                      </td>
-                      <td className="px-2 py-1 text-praxis-text-muted">
-                        {p.error_code ?? '-'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            {errorDetails && (
-              <ExecutionHostErrorDetails details={errorDetails} />
-            )}
-          </td>
-        </tr>
-      )}
-    </>
-  );
-};
-
-// ---------------------------------------------------------------------------
-// PRA-171 Slice 4 - structured failed-host error_details renderer.
-// Surfaces the well-known keys the dispatch service writes (transport,
-// exit_code, command, stderr, stdout, code, etc.) in a tidy field
-// layout. Falls back to a raw JSON <pre> for unexpected payload
-// shapes so the operator never loses visibility.
-// ---------------------------------------------------------------------------
-
-const KNOWN_ERROR_DETAIL_KEYS = [
-  'code',
-  'transport',
-  'exit_code',
-  'duration_ms',
-  'command',
-  'stderr',
-  'stdout',
-  'message',
-] as const;
-
-const ExecutionHostErrorDetails: React.FC<{
-  details: Record<string, unknown>;
-}> = ({ details }) => {
-  const knownEntries: Array<[string, unknown]> = KNOWN_ERROR_DETAIL_KEYS
-    .filter((k) => details[k] !== undefined && details[k] !== null && details[k] !== '')
-    .map((k) => [k, details[k]]);
-  const otherKeys = Object.keys(details).filter(
-    (k) => !KNOWN_ERROR_DETAIL_KEYS.includes(k as (typeof KNOWN_ERROR_DETAIL_KEYS)[number]),
-  );
-  const hasKnown = knownEntries.length > 0;
-  const hasOther = otherKeys.length > 0;
-  if (!hasKnown && !hasOther) return null;
-
-  const renderValue = (key: string, value: unknown) => {
-    if (key === 'stderr' || key === 'stdout' || key === 'command') {
-      const text = typeof value === 'string' ? value : JSON.stringify(value);
-      return (
-        <pre className="whitespace-pre-wrap break-all text-[10px] bg-praxis-bg/60 p-1.5 rounded max-h-40 overflow-auto">
-          {text}
-        </pre>
-      );
-    }
-    if (typeof value === 'string' || typeof value === 'number') {
-      return <span className="font-mono">{String(value)}</span>;
-    }
-    return (
-      <span className="font-mono text-[10px]">{JSON.stringify(value)}</span>
-    );
-  };
-
-  return (
-    <div className="rounded-md border border-red-200 bg-red-50 p-2 space-y-1.5">
-      <div className="text-xs font-semibold text-red-800">
-        Failure details
-      </div>
-      {hasKnown && (
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-2 gap-y-0.5 text-xs">
-          {knownEntries.map(([k, v]) => (
-            <React.Fragment key={k}>
-              <dt className="text-praxis-text-muted">{k}</dt>
-              <dd>{renderValue(k, v)}</dd>
-            </React.Fragment>
-          ))}
-        </dl>
-      )}
-      {hasOther && (
-        <details className="text-[10px]">
-          <summary className="cursor-pointer text-praxis-text-muted">
-            Raw details ({otherKeys.length} other field{otherKeys.length === 1 ? '' : 's'})
-          </summary>
-          <pre className="bg-praxis-bg/60 p-1.5 rounded mt-1 overflow-auto max-h-40">
-            {JSON.stringify(
-              Object.fromEntries(otherKeys.map((k) => [k, details[k]])),
-              null,
-              2,
-            )}
-          </pre>
-        </details>
-      )}
-    </div>
   );
 };
 

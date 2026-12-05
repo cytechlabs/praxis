@@ -57,7 +57,7 @@ const PriorityBadges: React.FC<Pick<Finding, 'priority' | 'exploitation'>> = ({
 };
 
 const CveReference: React.FC<{ finding: Finding }> = ({ finding: f }) => {
-  if (!f.cve_id) return <>{f.finding_key}</>;
+  if (!f.cve_id) return f.finding_key;
   return (
     <Link
       className="text-link hover:text-link-hover"

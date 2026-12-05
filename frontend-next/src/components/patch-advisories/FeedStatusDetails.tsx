@@ -21,7 +21,7 @@ const Detail: React.FC<{ label: string; children: React.ReactNode }> = ({
 );
 
 const Timestamp: React.FC<{ value: string | null; missing: string }> = ({ value, missing }) =>
-  value ? <FormattedTimestamp value={value} /> : <>{missing}</>;
+  value ? <FormattedTimestamp value={value} /> : missing;
 
 const Revision: React.FC<{ value: string | null }> = ({ value }) =>
   value ? (
