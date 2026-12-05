@@ -318,7 +318,7 @@ const RowControls: React.FC<RowControlProps> = ({ row, canWrite, busy, onChoose 
 const ScheduledTime: React.FC<{ row: RebootRow }> = ({ row }) => {
   const formatTimestamp = useFormatTimestamp();
   const shown = row.scheduled_for_at && !['not_required', 'skipped'].includes(row.state);
-  return <>{shown ? formatTimestamp(row.scheduled_for_at) : '-'}</>;
+  return shown ? formatTimestamp(row.scheduled_for_at) : '-';
 };
 
 const ResultCell: React.FC<{ row: RebootRow }> = ({ row }) => (

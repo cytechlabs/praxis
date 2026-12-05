@@ -77,7 +77,7 @@ const PackageCell: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
 
 /** A fix from a corrected statement is struck through rather than required. */
 const RequiredVersion: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => {
-  if (r.evidence?.eligibility !== 'pending_reassessment') return <>{r.required_version ?? '-'}</>;
+  if (r.evidence?.eligibility !== 'pending_reassessment') return r.required_version ?? '-';
   return (
     <>
       <span className="line-through opacity-60">

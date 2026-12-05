@@ -22,8 +22,16 @@ const holdNextPush = () => {
     }),
   );
   return {
-    open: () => act(async () => resolve(true)),
-    fail: () => act(async () => reject(new Error('route failed to load'))),
+    open: () =>
+      act(() => {
+        resolve(true);
+        return Promise.resolve();
+      }),
+    fail: () =>
+      act(() => {
+        reject(new Error('route failed to load'));
+        return Promise.resolve();
+      }),
   };
 };
 
