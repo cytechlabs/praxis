@@ -116,7 +116,8 @@ def callback(client, db, seed_roles, signing_key, monkeypatch):
     jwks_document = {"keys": [jwk]}
 
     class JWKSResponse:
-        def json(self):
+        @staticmethod
+        def json():
             return jwks_document
 
     async def fake_get_async(_url, **_kwargs):

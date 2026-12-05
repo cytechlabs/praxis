@@ -116,7 +116,8 @@ def serve_jwks(monkeypatch, signing_key):
         )
 
         class Response:
-            def json(self):
+            @staticmethod
+            def json():
                 return payload
 
         async def fake_get_async(_url, **_kwargs):
@@ -131,8 +132,10 @@ def serve_jwks(monkeypatch, signing_key):
 
 
 async def _validate(
-    db, provider, token, access_token=None, nonce=NONCE, discovery=DISCOVERY
+    db, provider, token, access_token=None, nonce=NONCE, discovery=None
 ):
+    if discovery is None:
+        discovery = dict(DISCOVERY)
     return await OIDCService(db).validate_id_token(
         token, provider, discovery, nonce, access_token
     )
@@ -424,7 +427,8 @@ async def test_unparseable_jwks_body_is_rejected(
     db, provider, monkeypatch, signing_key
 ):
     class Response:
-        def json(self):
+        @staticmethod
+        def json():
             raise json.JSONDecodeError("Expecting value", "<html>", 0)
 
     async def fake_get_async(_url, **_kwargs):

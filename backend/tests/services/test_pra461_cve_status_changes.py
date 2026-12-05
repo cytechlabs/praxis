@@ -132,6 +132,13 @@ def _user(db, roles, name, *, grants=()):
     return user
 
 
+def _first(matches):
+    """The first of ``matches``, failing the test when there is none."""
+    found = next(iter(matches), None)
+    assert found is not None, "no matching record"
+    return found
+
+
 # -- recording ---------------------------------------------------------------------------
 
 
@@ -149,7 +156,7 @@ def test_each_change_is_recorded_once_however_often_the_host_is_scanned(db, lab)
     assert [(r.id, r.kind, r.occurred_at, r.updated_at) for r in _rows(db, host)] == (
         first
     )
-    fix = next(r for r in _rows(db, host) if r.kind == changes_svc.KIND_VENDOR_FIX)
+    fix = _first(r for r in _rows(db, host) if r.kind == changes_svc.KIND_VENDOR_FIX)
     assert fix.basis == FIXED and fix.detail["fixed_version"] == FIXED
 
 
@@ -174,7 +181,7 @@ def test_no_fix_published_records_only_the_exposure(db, lab):
 def test_a_qualifying_update_is_dated_by_its_listing_and_exposure_time_is_kept(db, lab):
     host, package = _curl(db, lab, "offer")
     compute(db, host)
-    exposure = next(
+    exposure = _first(
         r for r in _rows(db, host) if r.kind == changes_svc.KIND_EXPOSURE
     ).occurred_at
     seen = datetime.utcnow() - timedelta(hours=3)
@@ -193,7 +200,7 @@ def test_a_qualifying_update_is_dated_by_its_listing_and_exposure_time_is_kept(d
 def test_a_returning_finding_is_a_new_occurrence_and_the_original_is_kept(db, lab):
     host, package = _curl(db, lab, "returns")
     compute(db, host)
-    original = next(
+    original = _first(
         r for r in _rows(db, host) if r.kind == changes_svc.KIND_EXPOSURE
     ).occurred_at
     package.installed_version = FIXED
@@ -207,7 +214,7 @@ def test_a_returning_finding_is_a_new_occurrence_and_the_original_is_kept(db, la
     assert exposures[0].occurred_at == original
     assert exposures[1].occurred_at > original
     # The read keeps the original time and reports the repeat beside it.
-    shown = next(
+    shown = _first(
         t
         for t in changes_svc.changes(db, None)["items"][0]["transitions"]
         if t["kind"] == changes_svc.KIND_EXPOSURE
@@ -398,7 +405,7 @@ def test_changes_group_by_cve_with_host_counts_times_and_the_latest_state(
 def test_a_scoped_viewer_sees_counts_and_state_for_their_hosts_only(db, lab, fleet):
     (alpha, _), (bravo, _), (charlie, _) = fleet
     view = changes_svc.changes(db, {alpha.id, bravo.id})
-    exposure = next(
+    exposure = _first(
         t
         for t in view["items"][0]["transitions"]
         if t["kind"] == changes_svc.KIND_EXPOSURE
@@ -474,7 +481,7 @@ def test_an_operator_gets_one_notice_per_event_not_one_per_host(
         changes_svc.EVENT_EXPOSURE,
         changes_svc.EVENT_FIX_PUBLISHED,
     ]
-    exposure = next(n for n in notes if n.type == changes_svc.EVENT_EXPOSURE)
+    exposure = _first(n for n in notes if n.type == changes_svc.EVENT_EXPOSURE)
     title, message = _text(db, admin_user, exposure)
     assert NOT_LISTED in title and "3 hosts" in message
     # Rescans, refreshes and a second dispatch announce nothing more.
@@ -520,11 +527,13 @@ def test_a_notice_is_read_through_the_operators_own_fleet_scope(
     two = _user(db, seed_roles, "scopetwo", grants=[alpha, bravo])
     none = _user(db, seed_roles, "scopenone")
     changes_svc.dispatch_notices(db, now=_later())
-    exposure = next(n for n in _notes(db, two) if n.type == changes_svc.EVENT_EXPOSURE)
+    exposure = _first(
+        n for n in _notes(db, two) if n.type == changes_svc.EVENT_EXPOSURE
+    )
     _, message = _text(db, two, exposure)
     assert "2 hosts" in message and "3" not in message
     assert _notes(db, none) == []
-    admin = next(
+    admin = _first(
         n for n in _notes(db, admin_user) if n.type == changes_svc.EVENT_EXPOSURE
     )
     assert "3 hosts" in _text(db, admin_user, admin)[1]
@@ -534,7 +543,7 @@ def test_a_revoked_or_expired_grant_stops_showing_a_notice(db, lab, fleet, seed_
     (alpha, _), (bravo, _), _ = fleet
     user = _user(db, seed_roles, "revoked", grants=[alpha, bravo])
     changes_svc.dispatch_notices(db, now=_later())
-    note = next(n for n in _notes(db, user) if n.type == changes_svc.EVENT_EXPOSURE)
+    note = _first(n for n in _notes(db, user) if n.type == changes_svc.EVENT_EXPOSURE)
     assert "2 hosts" in _text(db, user, note)[1]
     # One grant is revoked: the count follows the grant at the next read.
     db.query(AccessGrant).filter_by(user_id=user.id, system_id=bravo.id).delete()
@@ -1580,7 +1589,7 @@ def test_a_scoped_viewer_counts_only_their_own_live_hosts_without_history(db, la
     other, _ = _curl(db, lab, "other-scoped")
     compute(db, other)
     both = changes_svc.changes(db, {legacy.id, changed.id})["items"][0]
-    exposure = next(
+    exposure = _first(
         t for t in both["transitions"] if t["kind"] == changes_svc.KIND_EXPOSURE
     )
     assert exposure["hosts"] == 1 and exposure["current_hosts"] == 2
@@ -1604,7 +1613,7 @@ def test_history_stays_historical_while_the_current_count_follows_the_findings(d
     db.flush()
     compute(db, host)
     item = changes_svc.changes(db, None)["items"][0]
-    exposure = next(
+    exposure = _first(
         t for t in item["transitions"] if t["kind"] == changes_svc.KIND_EXPOSURE
     )
     assert exposure["hosts"] == 1 and exposure["current_hosts"] == 1

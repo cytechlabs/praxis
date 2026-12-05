@@ -903,34 +903,22 @@ def _held(
     return RebootSendOutcome(hold=hold)
 
 
-def _send_claimed_row(
+def _check_before_claim(
     db: Session,
     row: PatchUpdateExecutionReboot,
+    system: Optional[System],
     request: RebootSendRequest,
-    *,
-    initial_state: str,
-    send_now: bool,
-) -> RebootSendOutcome:
-    clock = request.clock
-    execution = row.execution
-    execution_id = execution.id
-    # The host is looked up and read before the claim: a reboot that cannot be
-    # authorized or later verified leaves the row unsent.
-    system: Optional[System] = None
-    if row.system_id_snapshot is not None:
-        system = db.query(System).filter(System.id == row.system_id_snapshot).first()
-
-    def authority(now: datetime) -> Optional[Dict[str, Any]]:
-        return patch_reboot_authority.send_hold(
-            db,
-            row.execution,
-            row,
-            now=now,
-            sender_user_id=request.sender_user_id,
-            automatic=request.automatic,
-        )
-
-    hold = authority(clock())
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Judge a waiting row before it is claimed. Returns the hold that keeps it
+    unsent, if any, and the facts a later verification compares against."""
+    hold = patch_reboot_authority.send_hold(
+        db,
+        row.execution,
+        row,
+        now=request.clock(),
+        sender_user_id=request.sender_user_id,
+        automatic=request.automatic,
+    )
     if hold is None and system is not None:
         hold = _refresh_stale_evidence(db, row, system, request)
     baseline: Dict[str, Any] = {
@@ -948,6 +936,102 @@ def _send_claimed_row(
             }
         else:
             baseline = collected
+    return hold, baseline
+
+
+def _transmit_claimed(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    system: Optional[System],
+    cmd: List[str],
+    request: RebootSendRequest,
+    *,
+    initial_state: str,
+    window_at_send: Callable[[datetime], Optional[Dict[str, Any]]],
+    evidence_at_send: Callable[[datetime], Optional[Dict[str, Any]]],
+) -> RebootDispatchResult:
+    """Hand a committed claim to the transport and return what happened. A send
+    refused at the last moment is reported as ``send_refusal``."""
+    clock = request.clock
+    execution_id = row.execution_id
+    if system is None:
+        # Skip the transport call entirely - there is no host.
+        return RebootDispatchResult(
+            exit_signal_kind=EXIT_SIGNAL_TRANSPORT_UNAVAILABLE,
+            error="system_deleted",
+            stderr=(f"system id={row.system_id_snapshot} no longer exists"),
+        )
+
+    def before_send() -> Optional[Dict[str, Any]]:
+        refusal = _send_hold(
+            db,
+            execution_id=execution_id,
+            row=row,
+            initial_state=initial_state,
+            now=clock(),
+            request=request,
+        )
+        if refusal is not None:
+            db.commit()
+            return refusal
+        window = patch_reboot_authority.window_gate(db, row.execution, row)
+        evidence = _evidence_gate(db, row, system)
+        db.commit()
+        # Judged at one instant, with the connection open and nothing left
+        # but the command: time spent connecting counts.
+        moment = clock()
+        return window(moment) or evidence(moment)
+
+    try:
+        # The claim is committed. Nothing is read between this look at the
+        # window and the evidence and the transport.
+        moment = clock()
+        late = window_at_send(moment) or evidence_at_send(moment)
+        with transport_control.controlled(
+            transport_control.REBOOT_SECONDS, before_send
+        ):
+            result = (
+                request.dispatcher(system, cmd)
+                if late is None
+                else RebootDispatchResult(
+                    exit_signal_kind=EXIT_SIGNAL_TRANSPORT_UNAVAILABLE,
+                    error="send_refused",
+                    send_refusal=late,
+                )
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "reboot dispatch_callable raised for row=%d: %s",
+            row.id,
+            type(exc).__name__,
+        )
+        db.rollback()
+        result = RebootDispatchResult(
+            exit_signal_kind=EXIT_SIGNAL_TRANSPORT_ERROR,
+            error="dispatch_callable_error",
+            stderr=str(exc),
+        )
+    return result
+
+
+def _send_claimed_row(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    request: RebootSendRequest,
+    *,
+    initial_state: str,
+    send_now: bool,
+) -> RebootSendOutcome:
+    clock = request.clock
+    execution = row.execution
+    execution_id = execution.id
+    # The host is looked up and read before the claim: a reboot that cannot be
+    # authorized or later verified leaves the row unsent.
+    system: Optional[System] = None
+    if row.system_id_snapshot is not None:
+        system = db.query(System).filter(System.id == row.system_id_snapshot).first()
+
+    hold, baseline = _check_before_claim(db, row, system, request)
     if hold is not None:
         return _held(db, row, hold, now=clock())
 
@@ -1035,64 +1119,16 @@ def _send_claimed_row(
         return RebootSendOutcome()
     db.refresh(row)
 
-    if system is None:
-        # Skip the transport call entirely - there is no host.
-        result = RebootDispatchResult(
-            exit_signal_kind=EXIT_SIGNAL_TRANSPORT_UNAVAILABLE,
-            error="system_deleted",
-            stderr=(f"system id={row.system_id_snapshot} no longer exists"),
-        )
-    else:
-
-        def before_send() -> Optional[Dict[str, Any]]:
-            refusal = _send_hold(
-                db,
-                execution_id=execution_id,
-                row=row,
-                initial_state=initial_state,
-                now=clock(),
-                request=request,
-            )
-            if refusal is not None:
-                db.commit()
-                return refusal
-            window = patch_reboot_authority.window_gate(db, row.execution, row)
-            evidence = _evidence_gate(db, row, system)
-            db.commit()
-            # Judged at one instant, with the connection open and nothing left
-            # but the command: time spent connecting counts.
-            moment = clock()
-            return window(moment) or evidence(moment)
-
-        try:
-            # The claim is committed. Nothing is read between this look at the
-            # window and the evidence and the transport.
-            moment = clock()
-            late = window_at_send(moment) or evidence_at_send(moment)
-            with transport_control.controlled(
-                transport_control.REBOOT_SECONDS, before_send
-            ):
-                result = (
-                    request.dispatcher(system, cmd)
-                    if late is None
-                    else RebootDispatchResult(
-                        exit_signal_kind=EXIT_SIGNAL_TRANSPORT_UNAVAILABLE,
-                        error="send_refused",
-                        send_refusal=late,
-                    )
-                )
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(
-                "reboot dispatch_callable raised for row=%d: %s",
-                row.id,
-                type(exc).__name__,
-            )
-            db.rollback()
-            result = RebootDispatchResult(
-                exit_signal_kind=EXIT_SIGNAL_TRANSPORT_ERROR,
-                error="dispatch_callable_error",
-                stderr=str(exc),
-            )
+    result = _transmit_claimed(
+        db,
+        row,
+        system,
+        cmd,
+        request,
+        initial_state=initial_state,
+        window_at_send=window_at_send,
+        evidence_at_send=evidence_at_send,
+    )
 
     if result.send_refusal is not None:
         # Nothing was sent, so the row goes back to waiting, unless the batch
@@ -1122,18 +1158,11 @@ def _send_claimed_row(
     )
 
 
-def _record_result(
-    db: Session,
-    row: PatchUpdateExecutionReboot,
-    result: RebootDispatchResult,
-    request: RebootSendRequest,
-    *,
-    sent_at: datetime,
-    baseline: Dict[str, Any],
-    command_snapshot: str,
-) -> RebootSendOutcome:
-    from . import direct_update_service
-
+def _normalize_result(
+    row: PatchUpdateExecutionReboot, result: RebootDispatchResult
+) -> Tuple[RebootDispatchResult, bool]:
+    """Map a dispatcher's result onto the stored exit signals. The flag is true
+    when the reboot is known never to have been sent."""
     # A refusal over the credential's escalation method happens before any
     # connection. The row records it as an unopened transport, keeping the
     # structured reason, and does not read as sent, so a reconcile may queue it
@@ -1160,6 +1189,49 @@ def _record_result(
             error="unknown_exit_signal",
             stderr=str(result.exit_signal_kind),
         )
+    return result, unsent
+
+
+def _dispatch_details(
+    result: RebootDispatchResult,
+    request: RebootSendRequest,
+    *,
+    sent_at: datetime,
+    baseline: Dict[str, Any],
+) -> Dict[str, Any]:
+    """The ``dispatch_details`` stored with a send's result."""
+    return {
+        "exit_code": result.exit_code,
+        "stderr": (result.stderr or "")[:4096],
+        "stdout_truncated": bool(result.stdout),
+        "duration_ms": result.duration_ms,
+        "transport_name": result.transport_name,
+        "error": result.error,
+        "dispatched_at": utc_iso(sent_at),
+        "pre_reboot_facts": baseline,
+        # ``command_snapshot`` holds the planned argv; ``effective_argv`` is the
+        # post-sudo-wrap argv sent over SSH, ``None`` when a caller supplied the
+        # transport. The sudo password travels on stdin and is not retained.
+        "effective_argv": (
+            list(result.effective_argv) if result.effective_argv is not None else None
+        ),
+        **request.audit_context,
+    }
+
+
+def _record_result(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    result: RebootDispatchResult,
+    request: RebootSendRequest,
+    *,
+    sent_at: datetime,
+    baseline: Dict[str, Any],
+    command_snapshot: str,
+) -> RebootSendOutcome:
+    from . import direct_update_service
+
+    result, unsent = _normalize_result(row, result)
 
     # A reboot whose result never arrived may be under way. For a direct update
     # or an automatic send it is not declared failed: verification decides from
@@ -1195,23 +1267,9 @@ def _record_result(
         for k, v in (row.decision_details or {}).items()
         if k != DISPATCH_HOLD_DETAIL_KEY
     }
-    row.dispatch_details = {
-        "exit_code": result.exit_code,
-        "stderr": (result.stderr or "")[:4096],
-        "stdout_truncated": bool(result.stdout),
-        "duration_ms": result.duration_ms,
-        "transport_name": result.transport_name,
-        "error": result.error,
-        "dispatched_at": utc_iso(sent_at),
-        "pre_reboot_facts": baseline,
-        # ``command_snapshot`` holds the planned argv; ``effective_argv`` is the
-        # post-sudo-wrap argv sent over SSH, ``None`` when a caller supplied the
-        # transport. The sudo password travels on stdin and is not retained.
-        "effective_argv": (
-            list(result.effective_argv) if result.effective_argv is not None else None
-        ),
-        **request.audit_context,
-    }
+    row.dispatch_details = _dispatch_details(
+        result, request, sent_at=sent_at, baseline=baseline
+    )
     append_history(
         row,
         "dispatch_accepted" if success else "dispatch_failed",
@@ -1256,6 +1314,36 @@ def _record_result(
             error_code=result.error,
         ),
     )
+
+
+def _send_due_rows(
+    db: Session,
+    row_ids: List[int],
+    request: RebootSendRequest,
+    summary: RebootDispatchBatchSummary,
+    *,
+    initial_state: str,
+) -> None:
+    """Send the rows in order, tallying into ``summary``. Stops at the
+    concurrency limit or when a failure pauses the batch."""
+    for row_id in row_ids:
+        outcome = send_reboot(db, row_id, request, initial_state=initial_state)
+        if outcome.hold is not None:
+            summary.pause_reason = outcome.hold["code"]
+            if outcome.hold["code"] == PAUSE_REASON_CONCURRENCY_LIMIT:
+                break
+        if outcome.sent is None:
+            continue
+        summary.dispatched_count += 1
+        if outcome.failed:
+            summary.failed_count += 1
+        else:
+            summary.succeeded_count += 1
+        summary.host_outcomes.append(outcome.sent)
+        if outcome.threshold_pause is not None:
+            summary.pause_reason = PAUSE_REASON_REBOOT_THRESHOLD_EXCEEDED
+            summary.threshold_pause = outcome.threshold_pause
+            break
 
 
 def dispatch_due_reboots(
@@ -1339,25 +1427,13 @@ def dispatch_due_reboots(
         actor_ip=actor_ip,
     )
 
-    for row_id in [row.id for row in due_rows[:bound]]:
-        outcome = send_reboot(db, row_id, request, initial_state=initial_state)
-        if outcome.hold is not None:
-            summary.pause_reason = outcome.hold["code"]
-            if outcome.hold["code"] == PAUSE_REASON_CONCURRENCY_LIMIT:
-                break
-        if outcome.sent is None:
-            continue
-        summary.dispatched_count += 1
-        if outcome.failed:
-            summary.failed_count += 1
-        else:
-            summary.succeeded_count += 1
-        summary.host_outcomes.append(outcome.sent)
-        if outcome.threshold_pause is not None:
-            summary.pause_reason = PAUSE_REASON_REBOOT_THRESHOLD_EXCEEDED
-            summary.threshold_pause = outcome.threshold_pause
-            break
-
+    _send_due_rows(
+        db,
+        [row.id for row in due_rows[:bound]],
+        request,
+        summary,
+        initial_state=initial_state,
+    )
     return summary
 
 
