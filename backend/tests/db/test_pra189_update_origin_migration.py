@@ -33,6 +33,7 @@ def _alembic(url: str, *args: str) -> None:
         capture_output=True,
         text=True,
         timeout=600,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-2000:]
 
@@ -132,12 +133,16 @@ def test_upgrade_keeps_candidates_and_downgrade_drops_only_new_data(scratch_url)
         )
         with engine.begin() as conn:
             conn.execute(insert, {"m": "apt", "o": "https://apt.example.com"})
-        with pytest.raises(IntegrityError):
-            with engine.begin() as conn:
-                conn.execute(insert, {"m": "apt", "o": "https://apt.example.com"})
-        with pytest.raises(IntegrityError):
-            with engine.begin() as conn:
-                conn.execute(insert, {"m": "zypper", "o": "x"})
+        with (
+            pytest.raises(IntegrityError),
+            engine.begin() as conn,
+        ):
+            conn.execute(insert, {"m": "apt", "o": "https://apt.example.com"})
+        with (
+            pytest.raises(IntegrityError),
+            engine.begin() as conn,
+        ):
+            conn.execute(insert, {"m": "zypper", "o": "x"})
 
         _alembic(scratch_url, "downgrade", PREVIOUS)
         assert "origin_repo" not in _columns(engine, "package_updates")

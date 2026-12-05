@@ -824,7 +824,7 @@ def revalidate_row(
         )
     if not blockers and not expected:
         blockers.append({"code": "nothing_expected", "message": "the row fixes no CVE"})
-    blockers.extend(_policy_blockers(db, system, selected, proposal))
+    blockers.extend(_policy_blockers(db, selected, proposal))
     return blockers
 
 
@@ -1014,7 +1014,6 @@ _POLICY_BLOCK_CODES = (
 
 def _policy_blockers(
     db: Session,
-    system: System,
     selected: PatchUpdatePlanSelectedPackage,
     proposal: Dict[str, Any],
 ) -> List[Dict[str, str]]:
@@ -2597,7 +2596,7 @@ def why_waiting(
     elif status == ITEM_HELD:
         resume = "operator"
         next_action = {"code": "resolve_hold", "label": "Resolve the hold"}
-    real = _real_wait(db, item, plan, automatic=automatic, can_see=can_see)
+    real = _real_wait(db, item, automatic=automatic, can_see=can_see)
     if real is not None and status in (ITEM_APPROVED, ITEM_IN_PROGRESS):
         state = real["code"]
         condition = real["message"]
@@ -2636,7 +2635,6 @@ _PERSISTED_WAITS = (
 def _real_wait(
     db: Session,
     item: PatchRemediationItem,
-    plan: Optional[PatchUpdatePlan],
     *,
     automatic: bool,
     can_see: bool,

@@ -191,12 +191,11 @@ def test_trusted_origin_lifecycle_validation_and_audit(authed_client, db):
         authed_client.delete(f"{BASE}/origins/trusted/{row['id']}").status_code == 404
     )
 
-    events = [
-        e
-        for e in db.query(AuditEvent)
+    events = list(
+        db.query(AuditEvent)
         .filter(AuditEvent.action.like("update_origin_trust.%"))
         .order_by(AuditEvent.id)
-    ]
+    )
     assert [e.action for e in events] == [
         "update_origin_trust.created",
         "update_origin_trust.updated",
@@ -294,7 +293,7 @@ def test_candidates_page_beyond_one_hundred_through_the_route(authed_client, db,
     assert len(first["items"]) == 100 and len(second["items"]) == 32
     names = [i["name"] for i in first["items"] + second["items"]]
     assert (
-        len(set((i["system_id"], i["name"]) for i in first["items"] + second["items"]))
+        len({(i["system_id"], i["name"]) for i in first["items"] + second["items"]})
         == 132
     )
     assert authed_client.get(f"{BASE}/candidates?limit=501").status_code == 422

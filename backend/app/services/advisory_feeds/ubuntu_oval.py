@@ -195,7 +195,8 @@ class _OvalParser:
         elif name == "criterion" and attrs.get("test_ref"):
             d.test_refs.append(attrs["test_ref"])
 
-    def _bounded_set(self, mapping: Dict[str, Any], key: str, value: Any) -> None:
+    @staticmethod
+    def _bounded_set(mapping: Dict[str, Any], key: str, value: Any) -> None:
         if len(mapping) >= MAX_OBJECTS:
             raise FeedParseError("OVAL document exceeds the object limit")
         mapping[key] = value

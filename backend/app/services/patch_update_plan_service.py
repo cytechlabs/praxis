@@ -1311,7 +1311,7 @@ def _select_security_only(
         qualification = None
         if advisory.origin == "feed":
             qualification = _feed_candidate_verdict(
-                app_row, evidence.get(app_row.id), installed_pkg
+                evidence.get(app_row.id), installed_pkg
             )
             if qualification["qualifies"]:
                 state = SELECTION_STATE_SELECTED
@@ -1457,7 +1457,6 @@ def _merge_architectures(
 
 
 def _feed_candidate_verdict(
-    app_row: PatchAdvisoryHostApplicability,
     evidence: Optional[Dict[str, Any]],
     package: Optional[Package],
 ) -> Dict[str, Any]:

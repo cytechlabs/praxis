@@ -9,7 +9,7 @@ The other cases use the synthetic builders in the pilot module.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 

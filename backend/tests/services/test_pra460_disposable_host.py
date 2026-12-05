@@ -278,7 +278,7 @@ def test_a_change_made_on_the_host_after_approval_is_refused_before_apt_runs(
     """The hold, the pin and the moved candidate are made over SSH after the plan
     was approved. The inventory knows nothing of them; the dispatcher asks apt
     on the host immediately before the install and must refuse."""
-    host, _package, _plan, item, execution = approved_run(db, seed_distro, admin_user)
+    _, _package, _plan, item, execution = approved_run(db, seed_distro, admin_user)
     change()
     dispatch.dispatch_next_batch(db, execution.id, actor_user_id=admin_user.id)
     run = db.query(PatchUpdateExecutionHost).one()

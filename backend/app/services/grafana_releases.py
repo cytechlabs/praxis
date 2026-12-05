@@ -170,9 +170,12 @@ class _Statement:
                 )
             return None
         last = series(self.end) if self.end is not None else None
-        if self.unreadable_change and release >= self.start:
-            if last is None or here <= last:
-                return "the record changes status at a point that cannot be read"
+        if (
+            self.unreadable_change
+            and release >= self.start
+            and (last is None or here <= last)
+        ):
+            return "the record changes status at a point that cannot be read"
         if (
             self.start[3]
             and here == series(self.start)

@@ -623,7 +623,7 @@ def test_a_settled_never_started_delivery_is_visible_and_retryable_once(
 ):
     from app.services import operator_notice_service as notice_svc
 
-    delivery, row, config, AlertHistory, _ = _stuck_final_attempt(db, started=False)
+    _, row, config, _, _ = _stuck_final_attempt(db, started=False)
     assert notice_svc.deliver_pending_alerts(db)["settled"] == 1
     _login(client, admin_user)
     listed = client.get("/alerts/history?status=dead_letter").json()["history"]

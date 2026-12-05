@@ -310,7 +310,6 @@ def test_rpm_candidate_epoch_is_never_inferred_from_the_installed_package(
     assert _only(_preview(db, admin_user, host)).state == SELECTION_STATE_UNRESOLVABLE
     candidate.available_epoch = 0  # the candidate's own epoch is lower than the fix's
     db.flush()
-    patch_update_plan_service.refresh_plan  # exists; preview is recomputed by a new plan
     host2 = lab.host()
     pkg2 = lab.package(
         host2, "mutt", "2.2.6-1.el9", arch="x86_64", ptype="rpm", epoch=5
@@ -627,7 +626,7 @@ def test_a_finding_whose_target_now_has_a_different_fix_is_pending_reassessment(
 
     def judged():
         evidence = svc.build_host_evidence(db, host.id, [row])[row.id]
-        return evidence, verdict(row, evidence, pkg)
+        return evidence, verdict(evidence, pkg)
 
     # the target still exists with the fix the finding was built from
     evidence, result = judged()

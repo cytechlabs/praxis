@@ -58,24 +58,30 @@ def test_one_operation_runs_per_resource_and_an_id_is_used_once():
     ran = []
     with tracked.operation(KEY, FIRST):
         for second in (SECOND, FIRST):
-            with pytest.raises(tracked.OperationRefused):
-                with tracked.operation(KEY, second):
-                    ran.append(second)
+            with (
+                pytest.raises(tracked.OperationRefused),
+                tracked.operation(KEY, second),
+            ):
+                ran.append(second)
         assert tracked.status(KEY, SECOND)["state"] == "unknown"
         with tracked.operation(OTHER, SECOND):
             ran.append("other resource")
-    with pytest.raises(tracked.OperationRefused, match="already submitted"):
-        with tracked.operation(KEY, FIRST):
-            ran.append("replay")
+    with (
+        pytest.raises(tracked.OperationRefused, match="already submitted"),
+        tracked.operation(KEY, FIRST),
+    ):
+        ran.append("replay")
     with tracked.operation(KEY, SECOND):
         ran.append("next")
     assert ran == ["other resource", "next"]
 
 
 def test_an_answered_error_is_recorded_as_that_answer():
-    with pytest.raises(Answered):
-        with tracked.operation(KEY, FIRST):
-            raise Answered(409, "no update is offered")
+    with (
+        pytest.raises(Answered),
+        tracked.operation(KEY, FIRST),
+    ):
+        raise Answered(409, "no update is offered")
     got = tracked.status(KEY, FIRST)
     assert (got["state"], got["status_code"]) == ("finished", 409)
     assert got["detail"] == "no update is offered" and got["result"] is None
@@ -86,10 +92,12 @@ def test_an_answered_error_is_recorded_as_that_answer():
     [RuntimeError("password=hunter2"), Answered("409", "x"), Answered(409, {"a": 1})],
 )
 def test_any_other_error_is_recorded_without_its_text(error):
-    with pytest.raises(type(error)):
-        with tracked.operation(KEY, FIRST) as outcome:
-            outcome({"state": "passed"})
-            raise error
+    with (
+        pytest.raises(type(error)),
+        tracked.operation(KEY, FIRST) as outcome,
+    ):
+        outcome({"state": "passed"})
+        raise error
     got = tracked.status(KEY, FIRST)
     assert (got["status_code"], got["result"]) == (500, None)
     assert got["detail"] == tracked.UNEXPECTED_FAILURE

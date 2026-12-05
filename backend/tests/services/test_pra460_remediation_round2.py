@@ -547,7 +547,7 @@ def kernel_run(db, lab, admin_user, transport, exit_code=0, name="k"):
 def test_a_kernel_fix_is_not_verified_by_running_kernel_evidence_from_before_the_run(
     db, lab, admin_user, kev, transport
 ):
-    host, package, facts = kernel_run(db, lab, admin_user, transport)
+    host, package, _ = kernel_run(db, lab, admin_user, transport)
     item = db.query(PatchRemediationItem).one()
     settle_with(db, host, package, KERNEL_FIXED)  # package collected after the run
     rem.refresh_item(db, item)

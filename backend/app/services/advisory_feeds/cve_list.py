@@ -554,7 +554,7 @@ def _delta_items(data: bytes) -> DeltaLog:
     An empty log, and deltas that name no record, are valid."""
     try:
         document = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise FeedParseError("CVE delta log is not valid JSON") from exc
     if not isinstance(document, list):
         raise FeedParseError("CVE delta log is not a list of deltas")
@@ -793,7 +793,7 @@ def _record_batches(
         except FeedParseError as exc:
             failure = CveRecordError(f"{cve_id}: {str(exc)[:160]}")
             failure.__cause__ = exc
-        except (ValueError, UnicodeDecodeError) as exc:
+        except ValueError as exc:
             failure = CveRecordError(f"{cve_id}: record is not valid JSON")
             failure.__cause__ = exc
         else:

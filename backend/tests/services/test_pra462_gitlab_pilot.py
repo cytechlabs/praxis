@@ -166,6 +166,9 @@ OFFICIAL = {
     "offered": {"status": "official", "reason": "official"},
 }
 
+# Marks an omitted ``identity``; an explicit None is forwarded as no evidence.
+_OMITTED = object()
+
 
 def findings(
     db,
@@ -173,7 +176,7 @@ def findings(
     offered="17.5.4-ce.0",
     manager="apt",
     edition="ce",
-    identity=OFFICIAL,
+    identity=_OMITTED,
 ):
     return gitlab.vendor_findings(
         db,
@@ -184,7 +187,7 @@ def findings(
         offered_version=offered,
         offered_epoch=0 if manager == "rpm" and offered else None,
         edition_id=edition,
-        identity=identity,
+        identity=OFFICIAL if identity is _OMITTED else identity,
     )
 
 
@@ -192,6 +195,20 @@ def view(db, pkg, upd, host):
     if not origins.list_trusts(db):
         trust(db)
     return discovery.assess_candidate(origins.list_trusts(db), pkg, upd, system=host)
+
+
+def test_the_findings_helper_keeps_an_omitted_identity_apart_from_none(monkeypatch):
+    forwarded = []
+    monkeypatch.setattr(
+        gitlab, "vendor_findings", lambda *_a, **kw: forwarded.append(kw["identity"])
+    )
+    empty = {}
+    findings(None)
+    findings(None, identity=None)
+    findings(None, identity=empty)
+    assert forwarded[0] is OFFICIAL
+    assert forwarded[1] is None
+    assert forwarded[2] is empty
 
 
 # -- mapping ---------------------------------------------------------------

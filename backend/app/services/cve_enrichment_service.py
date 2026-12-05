@@ -805,7 +805,7 @@ def _match_evidence(
 
 
 def _desired_matches(
-    db: Session, system_id: int, now: datetime
+    db: Session, system_id: int
 ) -> Tuple[Dict[Tuple[int, str, str], Dict[str, Any]], bool]:
     packages = db.query(Package).filter(Package.system_id == system_id).all()
     if not packages or db.query(CveRecord.id).first() is None:
@@ -950,7 +950,7 @@ def recompute_host_cve_matches(
     # The host's computations are serialized, so a slower, older evaluation can
     # never commit over a newer one.
     _lock_host_assessment(db, system_id)
-    desired, truncated = _desired_matches(db, system_id, now)
+    desired, truncated = _desired_matches(db, system_id)
     existing = {
         (m.record_id, m.package_name, m.package_arch or ""): m
         for m in db.query(CveHostMatch).filter(CveHostMatch.system_id == system_id)

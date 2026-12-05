@@ -791,9 +791,6 @@ def test_advisory_smart_group_can_be_bound_as_patch_policy_smart_group_source(
 def test_withdrawn_advisory_leaves_the_smart_group_before_any_recompute(
     db, admin_user, seed_distro, static_group, credentials
 ):
-    from datetime import datetime
-
-    from app.db.models import PatchAdvisory
 
     host = _make_host(
         db, seed_distro, static_group, credentials, hostname="adv-withdrawn.example"

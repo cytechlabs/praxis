@@ -490,12 +490,11 @@ def test_the_announcement_reaches_only_operators_of_the_hosts_that_changed(
     from app.db.models import Notification
 
     def verification(user):
-        return [
-            n
-            for n in db.query(Notification).filter_by(
+        return list(
+            db.query(Notification).filter_by(
                 user_id=user.id, type=changes_svc.EVENT_VERIFICATION
             )
-        ]
+        )
 
     assert verification(only_bravo) == []
     (note,) = verification(ac)

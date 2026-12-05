@@ -86,6 +86,7 @@ def sessions():
         capture_output=True,
         text=True,
         timeout=900,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-2000:]
     engine = create_engine(url, pool_size=10)
@@ -394,8 +395,6 @@ def test_concurrent_dispatches_never_exceed_max_parallel_and_count_running_hosts
 
 
 def _rule_in(sessions, ids, name="serial"):
-    from app.db.models import User
-    from app.services import patch_remediation_rules_service as rules
 
     s = sessions()
     admin = s.get(User, ids["admin"])
@@ -423,8 +422,6 @@ def test_two_sessions_cannot_enable_an_unpreviewed_edit_whichever_runs_first(
     holds the lock is slowed down while the other waits; the outcome must be the
     same either way: the rule never ends up enabled with a definition nobody
     previewed."""
-    from app.db.models import PatchRemediationRule, User
-    from app.services import patch_remediation_rules_service as rules
 
     ids = seed(sessions, f"ser-{holder}")
     a, rule_id, token = _rule_in(sessions, ids)
@@ -496,7 +493,6 @@ def test_two_sessions_cannot_enable_an_unpreviewed_edit_whichever_runs_first(
 
 
 def _closed_window(work, admin_id, policy_id):
-    from app.db.models import PatchPolicy
     from tests.services.test_pra460_remediation_rules import window
 
     class _U:
@@ -537,7 +533,6 @@ def _approved_manual(sessions, ids, hosts=None):
 def test_a_deferred_host_is_never_committed_as_running_even_across_a_crash(
     sessions, monkeypatch
 ):
-    from app.db.models import PatchPolicy
 
     ids = seed(sessions, "defer")
     work = sessions()
@@ -600,8 +595,6 @@ def test_a_deferred_host_is_never_committed_as_running_even_across_a_crash(
 def test_a_rule_lost_by_another_session_after_the_live_probe_never_runs_as_manual(
     sessions, monkeypatch, lose
 ):
-    from app.db.models import PatchRemediationItem, PatchRemediationRule, User
-    from app.services import patch_remediation_rules_service as rules
 
     ids = seed(sessions, f"prov-{lose}")
     s, rule_id, token = _rule_in(sessions, ids)
@@ -809,9 +802,7 @@ def test_moving_a_rule_needs_scope_over_where_it_would_go(sessions, target):
 
 def test_a_change_to_a_rule_without_a_stated_scope_is_refused(sessions):
     ids = seed(sessions, "noscope", count=1)
-    rule_id, writer_id = _scoped_rule(
-        sessions, {**ids, "hosts": ids["hosts"]}, "noscope"
-    )
+    rule_id, _ = _scoped_rule(sessions, {**ids, "hosts": ids["hosts"]}, "noscope")
     s = sessions()
     rule = s.get(PatchRemediationRule, rule_id)
     admin = s.get(User, ids["admin"])

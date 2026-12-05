@@ -35,6 +35,7 @@ def _alembic(url: str, *args: str) -> None:
         capture_output=True,
         text=True,
         timeout=600,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-2000:]
 
@@ -122,10 +123,12 @@ def test_only_one_active_item_exists_per_host_package(scratch_url):
             # host row; foreign keys are not enforced for this connection.
             conn.execute(text("SET LOCAL session_replication_role = replica"))
             _insert_item(conn, system_id, "staged")
-        with pytest.raises(IntegrityError):
-            with engine.begin() as conn:
-                conn.execute(text("SET LOCAL session_replication_role = replica"))
-                _insert_item(conn, system_id, "in_progress")
+        with (
+            pytest.raises(IntegrityError),
+            engine.begin() as conn,
+        ):
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
+            _insert_item(conn, system_id, "in_progress")
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL session_replication_role = replica"))
             # A finished item does not block the next episode, and finished

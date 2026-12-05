@@ -1289,7 +1289,6 @@ def _correct_mutt_to_nothing(pub, when="2026-09-10T00:00:00+00:00"):
 def test_correction_without_supported_targets_withdraws_targets_and_findings(
     db, pub, lab, monkeypatch
 ):
-    from app.services.advisory_feeds import sync as fs
 
     host = lab.host("rhel-corrected", "rhel", "9.4")
     _rpm(lab, host, "mutt", "2.2.6-1.el9", epoch=5)
@@ -1298,20 +1297,20 @@ def test_correction_without_supported_targets_withdraws_targets_and_findings(
     assert rows(db, host, "RHSA-2024:2290")[("RHSA-2024:2290", "mutt")].state == (
         "applicable"
     )
-    source = fs.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO)
+    source = feed_sync.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO)
     before = dict(source.cursor or {})
 
     _correct_mutt_to_nothing(pub)
 
     # Atomic: a failure before the commit leaves the old targets, the findings
     # and the cursor exactly as they were.
-    real = fs.enqueue_hosts_for_targets
+    real = feed_sync.enqueue_hosts_for_targets
     monkeypatch.setattr(
-        fs,
+        feed_sync,
         "enqueue_hosts_for_targets",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("died before the commit")),
     )
-    failed = fs.run_sync(
+    failed = feed_sync.run_sync(
         db, SOURCE_KIND_REDHAT_UPDATEINFO, trigger="manual", fetcher=pub.fetcher()
     )
     assert failed.status == "failed"
@@ -1320,11 +1319,14 @@ def test_correction_without_supported_targets_withdraws_targets_and_findings(
         db.query(PatchAdvisory).filter_by(source_advisory_id="RHSA-2024:2290").one()
     )
     assert advisory.withdrawn_at is None and advisory.fixed_packages
-    assert dict(fs.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO).cursor or {}) == before
+    assert (
+        dict(feed_sync.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO).cursor or {})
+        == before
+    )
     assert rows(db, host, "RHSA-2024:2290")
 
-    monkeypatch.setattr(fs, "enqueue_hosts_for_targets", real)
-    ok = fs.run_sync(
+    monkeypatch.setattr(feed_sync, "enqueue_hosts_for_targets", real)
+    ok = feed_sync.run_sync(
         db, SOURCE_KIND_REDHAT_UPDATEINFO, trigger="manual", fetcher=pub.fetcher()
     )
     assert ok.status == "success" and ok.withdrawn == 1
@@ -1334,7 +1336,7 @@ def test_correction_without_supported_targets_withdraws_targets_and_findings(
     )
     assert advisory.withdrawn_at is not None
     assert "no supported target" in advisory.withdrawn_reason
-    cursor = fs.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO).cursor
+    cursor = feed_sync.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO).cursor
     assert cursor["changes_path"] == MUTT  # progress was recorded with the withdrawal
     # The host findings built from the old targets are recomputed away.
     svc.drain_recompute_queue(db)
@@ -1342,15 +1344,15 @@ def test_correction_without_supported_targets_withdraws_targets_and_findings(
 
     # Replay: a repeated refresh and a rewound cursor both converge, with no
     # duplicate withdrawal or resurrected target.
-    again = fs.run_sync(
+    again = feed_sync.run_sync(
         db, SOURCE_KIND_REDHAT_UPDATEINFO, trigger="manual", fetcher=pub.fetcher()
     )
     assert again.withdrawn == 0
-    source = fs.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO)
+    source = feed_sync.get_source(db, SOURCE_KIND_REDHAT_UPDATEINFO)
     source.cursor = {}
     source.validators = {}
     db.commit()
-    replay = fs.run_sync(
+    replay = feed_sync.run_sync(
         db, SOURCE_KIND_REDHAT_UPDATEINFO, trigger="manual", fetcher=pub.fetcher()
     )
     assert replay.status in ("success", "unchanged") and replay.withdrawn == 0
@@ -2149,7 +2151,6 @@ def test_legacy_rows_without_evidence_or_observation_are_not_pending(
 
 
 def test_a_removed_or_replaced_target_is_still_pending(db, pub, lab, authed_client):
-    from app.db.models import PatchAdvisoryFixedPackage
 
     host = lab.host("rhel-superseded", "rhel", "9.4")
     _rpm(lab, host, "mutt", "2.2.6-1.el9", epoch=5)

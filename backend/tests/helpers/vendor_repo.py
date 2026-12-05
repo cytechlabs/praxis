@@ -66,11 +66,9 @@ def signing_key(owner="vendor"):
             "sign",
             "1d" if owner == "expired" else "never",
         )
-        listing = _gpg(home, "--with-colons", "--list-keys").decode()
+        keys = _gpg(home, "--with-colons", "--list-keys").decode()
         fingerprint = next(
-            line.split(":")[9]
-            for line in listing.splitlines()
-            if line.startswith("fpr:")
+            line.split(":")[9] for line in keys.splitlines() if line.startswith("fpr:")
         )
         public = _gpg(home, "--armor", "--export", fingerprint).decode()
         _KEYS[owner] = (home, fingerprint, public)
@@ -288,18 +286,18 @@ class VendorRepository:
             ).encode(),
             mtime=0,
         )
-        listing = f"repodata/{sha(primary)}-primary.xml.gz"
+        primary_path = f"repodata/{sha(primary)}-primary.xml.gz"
         repomd = (
             '<?xml version="1.0"?><repomd '
             'xmlns="http://linux.duke.edu/metadata/repo"><data type="primary">'
             f'<checksum type="sha256">{sha(primary)}</checksum>'
-            f'<location href="{listing}"/><size>{len(primary)}</size></data></repomd>'
+            f'<location href="{primary_path}"/><size>{len(primary)}</size></data></repomd>'
         ).encode()
         if path == "repodata/repomd.xml":
             return repomd
         if path == "repodata/repomd.xml.asc":
             return self._sign("--detach-sign", repomd)
-        if path == listing:
+        if path == primary_path:
             return primary
         return next((body for _k, (where, body) in entries if where == path), None)
 

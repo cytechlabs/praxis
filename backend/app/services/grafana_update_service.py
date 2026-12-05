@@ -59,7 +59,6 @@ not a clean result.
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 import posixpath
 import re
@@ -1623,7 +1622,7 @@ def installed_plugins(
         if parts[0] == "plugin" and len(parts) == 3:
             try:
                 parsed = json.loads(base64.b64decode(parts[2], validate=True))
-            except (binascii.Error, ValueError):
+            except ValueError:
                 parsed = None
             descriptor = parsed if isinstance(parsed, dict) else None
         found.append((parts[1] if len(parts) > 1 else "?", descriptor))

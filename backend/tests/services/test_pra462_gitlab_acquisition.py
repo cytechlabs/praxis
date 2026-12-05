@@ -168,7 +168,7 @@ def test_the_generic_origin_gate_never_treats_it_as_package_manager_history(
 def test_a_same_version_package_with_no_governed_run_stays_unknown(db, make_host):
     import_records(db, "CVE-2099-10001")
     host = make_host()
-    pkg, upd = add_candidate(
+    pkg, _ = add_candidate(
         db,
         host,
         installed=TARGET,

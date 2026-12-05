@@ -1026,6 +1026,8 @@ def test_publication_replaces_live_with_the_work_tree(tmp_path):
 
 
 def test_publication_fails_if_work_missing(tmp_path):
-    with pytest.raises(PublicationError, match="work dir"):
-        with Publication(tmp_path / "live") as publication:
-            publication.build(tmp_path / "missing")
+    with (
+        pytest.raises(PublicationError, match="work dir"),
+        Publication(tmp_path / "live") as publication,
+    ):
+        publication.build(tmp_path / "missing")

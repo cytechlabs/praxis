@@ -271,7 +271,7 @@ def test_an_inventory_refreshed_after_the_deployment_is_not_second_guessed(
 ):
     host = make_host()
     trust(db)
-    pkg, _ = add_candidate(db, host)
+    _, _ = add_candidate(db, host)
     execute(db, admin_user, host, "gl-refresh", GitlabRecorder())
     from datetime import datetime, timedelta
 

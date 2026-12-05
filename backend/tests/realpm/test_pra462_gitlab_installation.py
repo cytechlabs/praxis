@@ -76,7 +76,7 @@ def test_the_real_backups_are_nonempty_regular_and_compatible():
         ln for ln in read("pre.1.out").splitlines() if ln.endswith("_gitlab_backup.tar")
     ]
     assert data, read("pre.1.out")
-    mtime, size, name = data[-1].split(None, 2)
+    _, size, name = data[-1].split(None, 2)
     assert (
         int(size) > 0
         and f"_{upstream(read('installed.old'))}_gitlab_backup.tar" in name
@@ -486,9 +486,6 @@ def test_the_real_listing_just_before_the_upgrade_passes_the_dispatchs_own_valid
 def test_a_governed_upgrade_of_the_real_package_confirms_the_installed_origin_and_supports_a_claim(
     db, admin_user, make_host
 ):
-    from app.services import (
-        gitlab_update_service as assessor,  # pylint: disable=import-outside-toplevel
-    )
     from tests.helpers.third_party import (  # pylint: disable=import-outside-toplevel
         trust,
     )
@@ -523,21 +520,18 @@ def test_a_governed_upgrade_of_the_real_package_confirms_the_installed_origin_an
     verdict = verify_real(db, host)
     assert verdict["state"] == "verified" and verdict["revision_source"] == "live"
     assert verdict["acquisition"] == {"state": "recorded", "repository": REAL_REPO}
-    assert pkg.install_origin_evidence == assessor.ACQUISITION_EVIDENCE
+    assert pkg.install_origin_evidence == gitlab.ACQUISITION_EVIDENCE
 
     offer_real(db, pkg)
     result = vendor_of(db, host)
     assert result["identity"]["installed"]["status"] == "official"
-    assert result["identity"]["installed"]["evidence"] == assessor.ACQUISITION_EVIDENCE
-    assert result["claimed"] is True and result["state"] == assessor.FIX_OFFERED
+    assert result["identity"]["installed"]["evidence"] == gitlab.ACQUISITION_EVIDENCE
+    assert result["claimed"] is True and result["state"] == gitlab.FIX_OFFERED
 
 
 def test_a_package_built_locally_under_the_same_version_string_stays_unknown(
     db, make_host
 ):
-    from app.services import (
-        gitlab_update_service as assessor,  # pylint: disable=import-outside-toplevel
-    )
     from tests.helpers.third_party import (  # pylint: disable=import-outside-toplevel
         trust,
     )
@@ -570,7 +564,7 @@ def test_a_package_built_locally_under_the_same_version_string_stays_unknown(
     assert pkg.install_origin_evidence is None
     result = vendor_of(db, host)
     assert result["identity"]["installed"]["status"] == "unknown"
-    assert result["claimed"] is False and result["state"] == assessor.INSUFFICIENT
+    assert result["claimed"] is False and result["state"] == gitlab.INSUFFICIENT
 
 
 # -- the scan's own inventory command on the real host -------------------------------

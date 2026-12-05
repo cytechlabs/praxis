@@ -478,7 +478,7 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
     execution = _start_and_cancel(authed_client, plan["id"])
 
     # Stage a ``scheduled`` row whose ``scheduled_for_at`` is past.
-    [row] = queue_as_due(db, execution["id"])
+    [_] = queue_as_due(db, execution["id"])
 
     # Mock the transport so no real reboot is issued. The route
     # invokes the default reboot dispatcher; patch

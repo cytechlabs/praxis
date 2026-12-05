@@ -56,7 +56,7 @@ def _grant(db, user, hosts):
 @pytest.fixture
 def run(db, admin_user):
     hosts = make_hosts(db, 2, label="api")
-    execution, rows, window, _ = completed_run(db, admin_user, hosts, label="api")
+    execution, rows, _, _ = completed_run(db, admin_user, hosts, label="api")
     return execution.id, [r.id for r in rows], hosts
 
 

@@ -96,7 +96,7 @@ def test_a_server_without_an_update_still_reports_its_state(
 ):
     import_records(db, "CVE-2099-10002")
     host = make_host()
-    pkg, upd = rpm_candidate(db, host)
+    _, upd = rpm_candidate(db, host)
     db.delete(upd)
     db.commit()
     body = authed_client.get(f"{BASE}/applications/gitlab/hosts").json()
@@ -111,7 +111,7 @@ def test_a_server_of_unknown_provenance_is_unconfirmed_even_without_an_update(
 ):
     import_records(db, "CVE-2099-10002")
     host = make_host()
-    pkg, upd = rpm_candidate(db, host, install_origin=None)
+    _, upd = rpm_candidate(db, host, install_origin=None)
     db.delete(upd)
     db.commit()
     body = authed_client.get(f"{BASE}/applications/gitlab/hosts").json()

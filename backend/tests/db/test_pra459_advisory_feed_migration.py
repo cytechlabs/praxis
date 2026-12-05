@@ -34,6 +34,7 @@ def _alembic(url: str, *args: str, check: bool = True) -> subprocess.CompletedPr
         capture_output=True,
         text=True,
         timeout=600,
+        check=False,
     )
     if check:
         assert result.returncode == 0, result.stderr[-2000:]

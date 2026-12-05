@@ -17,6 +17,7 @@ import threading
 import time
 import tracemalloc
 import types
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -224,7 +225,7 @@ def test_memory_does_not_grow_with_the_trace_graph(tmp_path):
     for number, files in enumerate((500, 8000)):
         tree = tmp_path / f"graph{number}"
         _large_graph(tree, files=files, directories=0, links=0)
-        peaks.append(_peak_bytes(lambda: tree_has_exposing_trace(tree)))
+        peaks.append(_peak_bytes(partial(tree_has_exposing_trace, tree)))
 
     small, large = peaks
     assert large < small + 512 * 1024, peaks

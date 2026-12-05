@@ -17,7 +17,6 @@ from app.db.models import (
     Package,
     PatchRemediationItem,
     PatchRemediationRule,
-    PatchUpdateExecution,
     PatchUpdateExecutionHost,
     PatchUpdatePlan,
     SystemMetadata,
@@ -354,7 +353,7 @@ def test_a_known_exploited_rule_selects_only_listed_cves_with_a_fix(
 
 def test_the_preview_lists_waiting_matches_with_the_reason(db, lab, admin_user, kev):
     make_policy(db, admin_user)
-    host, package = host_with_cve(db, lab, "behind", GLIBC, fixed="2.36-9+deb12u9")
+    host, _ = host_with_cve(db, lab, "behind", GLIBC, fixed="2.36-9+deb12u9")
     package_row = db.query(Package).filter_by(system_id=host.id).one()
     db.query(Package).filter_by(id=package_row.id).update({"is_held": True})
     db.flush()
@@ -372,7 +371,7 @@ def test_repeated_evaluation_and_overlapping_rules_share_one_item(
     db, lab, admin_user, kev
 ):
     make_policy(db, admin_user)
-    host, _ = host_with_cve(db, lab)
+    _, _ = host_with_cve(db, lab)
     first = make_rule(db, admin_user, mode="stage", name="a")
     second = make_rule(
         db, admin_user, mode="stage", name="b", criteria={"min_severity": "high"}
@@ -434,7 +433,7 @@ def test_an_approved_automatic_plan_is_dispatched_and_verified_from_evidence(
     host, package = host_with_cve(db, lab)
     rule = make_rule(db, admin_user)
     rules.evaluate_rules(db, trigger="test")
-    report = run_to_completion(db)
+    run_to_completion(db)
     item = db.query(PatchRemediationItem).one()
     assert len(transport.calls) == 1
     assert "libc6:amd64=2.36-9+deb12u3" in " ".join(transport.calls[0][1])
@@ -498,12 +497,12 @@ def test_a_failed_run_is_failed_not_pending_and_blocks_blind_retry(
     # No new item or dispatch until the host's packages are collected again.
     assert db.query(PatchRemediationItem).count() == 1
     assert len(transport.calls) == calls
-    change = [p for p in rem.build_proposals(db, {host.id})][0]
+    change = list(rem.build_proposals(db, {host.id}))[0]
     assert change["blocking"][0]["code"] == "awaiting_fresh_evidence"
     package.last_audited = datetime.utcnow() + timedelta(seconds=5)
     host.last_audited = package.last_audited
     db.flush()
-    again = [p for p in rem.build_proposals(db, {host.id})][0]
+    again = list(rem.build_proposals(db, {host.id}))[0]
     assert again["state"] == "proposable"
 
 
@@ -688,7 +687,7 @@ def test_a_package_held_after_approval_stops_the_work_before_any_host_runs(
     db, lab, admin_user, kev, transport
 ):
     make_policy(db, admin_user, approval=True)
-    host, package = host_with_cve(db, lab)
+    _, package = host_with_cve(db, lab)
     make_rule(db, admin_user)
     rules.evaluate_rules(db, trigger="test")
     recon.reconcile(db)
@@ -767,7 +766,7 @@ def stuck_execution(db, lab, admin_user, maintainer_user, kev, transport):
 def test_an_interrupted_host_is_not_redispatched_without_fresh_evidence(
     db, lab, admin_user, maintainer_user, kev, transport
 ):
-    host, package, execution, run = stuck_execution(
+    _, package, execution, run = stuck_execution(
         db, lab, admin_user, maintainer_user, kev, transport
     )
     package.last_audited = datetime.utcnow() - timedelta(hours=5)
