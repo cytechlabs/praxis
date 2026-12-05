@@ -155,7 +155,7 @@ describe('UpdatePreviewDialog', () => {
 
   it('stores the confirmation key before sending, so a reload can find it', async () => {
     mockPreview.mockResolvedValue(previewFixture({ disposition: 'immediate' }));
-    const onConfirm = vi.fn(() => new Promise<void>(() => {}));
+    const onConfirm = vi.fn(() => new Promise<void>(() => undefined));
     render(<UpdatePreviewDialog spec={spec} title="Update openssl" onClose={vi.fn()} onConfirm={onConfirm} />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Update now' }));

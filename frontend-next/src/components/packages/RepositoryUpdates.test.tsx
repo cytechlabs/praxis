@@ -104,12 +104,12 @@ function route(
   over: { candidates?: UpdateCandidate[]; trusted?: TrustedOrigin[]; total?: number } = {},
 ) {
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-    const u = String(url);
+    const requested = String(url);
     if (init?.method === 'POST' || init?.method === 'PATCH' || init?.method === 'DELETE') {
       return json(200, trusted);
     }
-    if (u.includes('/candidates')) {
-      const query = new URL(u, 'http://x').searchParams;
+    if (requested.includes('/candidates')) {
+      const query = new URL(requested, 'http://x').searchParams;
       const offset = Number(query.get('offset') ?? 0);
       const limit = Number(query.get('limit') ?? 100);
       if (over.total !== undefined) {
@@ -123,9 +123,9 @@ function route(
       const items = over.candidates ?? [candidate()];
       return json(200, { items, total: items.length, limit, offset });
     }
-    if (u.includes('/origins/observed')) return json(200, [observed]);
-    if (u.includes('/origins/trusted')) return json(200, over.trusted ?? []);
-    if (u.includes('/mappings')) return json(200, [mapping]);
+    if (requested.includes('/origins/observed')) return json(200, [observed]);
+    if (requested.includes('/origins/trusted')) return json(200, over.trusted ?? []);
+    if (requested.includes('/mappings')) return json(200, [mapping]);
     return json(404, {});
   });
 }
@@ -220,7 +220,7 @@ describe('RepositoryUpdates', () => {
         }),
       ],
     });
-    render(<RepositoryUpdates isAdmin={true} />);
+    render(<RepositoryUpdates isAdmin />);
     const row = await screen.findByTestId('candidate-row');
     expect(within(row).getByText('Blocked')).toBeTruthy();
     expect(within(row).getAllByText('the listing is older than 72 hours').length).toBeGreaterThan(0);
@@ -248,12 +248,12 @@ describe('RepositoryUpdates', () => {
     unmount();
 
     route();
-    render(<RepositoryUpdates isAdmin={true} />);
+    render(<RepositoryUpdates isAdmin />);
     fireEvent.click(await screen.findByRole('button', { name: 'Trust repository' }));
     await waitFor(() => {
       const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST');
-      expect(post).toBeTruthy();
-      expect(JSON.parse(post![1].body)).toEqual({
+      if (!post) throw new Error('no POST request yet');
+      expect(JSON.parse(post[1].body)).toEqual({
         label: 'https://repo.example.com/apt',
         package_manager: 'apt',
         origin: 'https://repo.example.com/apt',
@@ -263,12 +263,13 @@ describe('RepositoryUpdates', () => {
 
   it('disables and removes a trusted repository through the API', async () => {
     route({ trusted: [trusted] });
-    render(<RepositoryUpdates isAdmin={true} />);
+    render(<RepositoryUpdates isAdmin />);
     fireEvent.click(await screen.findByRole('button', { name: 'Disable' }));
     await waitFor(() => {
       const patch = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH');
-      expect(patch![0]).toBe('/api/backend/third-party-updates/origins/trusted/9');
-      expect(JSON.parse(patch![1].body)).toEqual({ enabled: false });
+      if (!patch) throw new Error('no PATCH request yet');
+      expect(patch[0]).toBe('/api/backend/third-party-updates/origins/trusted/9');
+      expect(JSON.parse(patch[1].body)).toEqual({ enabled: false });
     });
     fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
     await waitFor(() => {
@@ -303,7 +304,7 @@ describe('RepositoryUpdates', () => {
     render(<RepositoryUpdates isAdmin={false} />);
     expect(await screen.findByText('pkg-1')).toBeTruthy();
     expect(screen.getAllByTestId('candidate-row')).toHaveLength(PAGE_SIZE);
-    expect(screen.getByText(`Page 1 of 3`)).toBeTruthy();
+    expect(screen.getByText('Page 1 of 3')).toBeTruthy();
     const previous = screen.getByRole('button', { name: /Previous/ }) as HTMLButtonElement;
     expect(previous.disabled).toBe(true);
 
@@ -346,12 +347,13 @@ describe('RepositoryUpdates', () => {
 
   it('lets only an administrator accept an installed origin change', async () => {
     route({ trusted: [trusted] });
-    render(<RepositoryUpdates isAdmin={true} />);
+    render(<RepositoryUpdates isAdmin />);
     expect(await screen.findByText('Installed origin must match')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Accept origin change' }));
     await waitFor(() => {
       const patch = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH');
-      expect(JSON.parse(patch![1].body)).toEqual({ allow_installed_origin_change: true });
+      if (!patch) throw new Error('no PATCH request yet');
+      expect(JSON.parse(patch[1].body)).toEqual({ allow_installed_origin_change: true });
     });
   });
 

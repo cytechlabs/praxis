@@ -30,14 +30,7 @@ const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === '
 
 /** A backend whose dispatch outlasts the request and is read from its record. */
 function slowBackend(result: Record<string, unknown>, { running = false } = {}) {
-  let release: () => void = () => {};
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
   let done = false;
-  void held.then(() => {
-    done = true;
-  });
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') return proxyGaveUp();
     if (!url.includes('operation_id=') && !running) return json(200, idle);
@@ -48,7 +41,9 @@ function slowBackend(result: Record<string, unknown>, { running = false } = {}) 
         : { operation_id: 'o', state: 'running' },
     );
   });
-  return () => release();
+  return () => {
+    done = true;
+  };
 }
 
 const show = (over: Partial<React.ComponentProps<typeof DispatchNextControl>> = {}) => {
@@ -56,7 +51,7 @@ const show = (over: Partial<React.ComponentProps<typeof DispatchNextControl>> = 
     executionId: 4,
     dispatchable: true,
     canWrite: true,
-    onSettled: vi.fn(async () => {}),
+    onSettled: vi.fn(() => Promise.resolve()),
     reportError: vi.fn(),
     ...over,
   };
@@ -118,7 +113,7 @@ describe('dispatching a batch that outlasts its request', () => {
 
   it('keeps following under StrictMode, which mounts twice', async () => {
     const finish = slowBackend(outcome(), { running: true });
-    const onSettled = vi.fn(async () => {});
+    const onSettled = vi.fn(() => Promise.resolve());
     render(
       <React.StrictMode>
         <DispatchNextControl
@@ -147,7 +142,7 @@ describe('dispatching a batch that outlasts its request', () => {
   });
 
   it.each([
-    ['the proxy fails', async () => proxyGaveUp(), 'HTTP 500'],
+    ['the proxy fails', vi.fn().mockResolvedValue(proxyGaveUp()), 'HTTP 500'],
     ['the line drops', () => Promise.reject(new TypeError('network error')), 'got no answer'],
   ])(
     'reports unconfirmed and reads the execution again when %s and a restart lost the record',

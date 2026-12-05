@@ -175,7 +175,7 @@ describe('Patch remediation page', () => {
       },
     });
     fetchMock.mockImplementation(
-      ((impl) => async (url: string, init?: RequestInit) => {
+      ((impl) => (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/rules/5/enable')) {
           enabledWith = JSON.parse(String(init?.body)).confirmation;
         }

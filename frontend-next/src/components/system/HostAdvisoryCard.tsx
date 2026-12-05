@@ -12,10 +12,11 @@
  * existing `patch_advisory.applicable_recomputed` audit. No new
  * audit event was added.
  */
-import { Fragment, useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
+import TableColumns from '@/components/patch/TableColumns';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
 import AdvisoryEvidence from '@/components/patch-advisories/AdvisoryEvidence';
 import HostCveMatches from '@/components/patch-advisories/HostCveMatches';
@@ -39,6 +40,245 @@ import {
 interface Props {
   systemId: number;
 }
+
+const COLUMNS = [
+  'Advisory',
+  'Severity',
+  'Class',
+  'Package',
+  'Installed',
+  'Required',
+  'State',
+  'Reason',
+];
+
+const AdvisoryCell: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
+  <td className="px-3 py-1.5">
+    <Link
+      href={`/patch-advisories/${r.advisory_id}`}
+      className="font-mono text-link hover:text-link-hover"
+    >
+      {r.advisory.source_advisory_id}
+    </Link>
+    <KevBadge prioritization={r.prioritization} className="ml-2" />
+  </td>
+);
+
+const PackageCell: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
+  <td className="px-3 py-1.5 font-mono text-content">
+    {r.package_name}
+    {r.package_arch ? (
+      <span className="ml-1 text-xs text-content-subtle">
+        {r.package_arch}
+      </span>
+    ) : null}
+  </td>
+);
+
+/** A fix from a corrected statement is struck through rather than required. */
+const RequiredVersion: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => {
+  if (r.evidence?.eligibility !== 'pending_reassessment') return <>{r.required_version ?? '-'}</>;
+  return (
+    <>
+      <span className="line-through opacity-60">
+        {r.required_version ?? '-'}
+      </span>
+      <span className="ml-1 text-xs text-content-subtle">
+        superseded
+      </span>
+    </>
+  );
+};
+
+const EligibilityBadge: React.FC<{ eligibility: keyof typeof ELIGIBILITY_LABELS }> = ({
+  eligibility,
+}) => (
+  <div className="mt-1">
+    <Badge variant={ELIGIBILITY_TONE[eligibility]}>
+      {ELIGIBILITY_LABELS[eligibility]}
+    </Badge>
+  </div>
+);
+
+const StateCell: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => {
+  const rowState = describeRowState(r.state, r.required_version);
+  return (
+    <td className="px-3 py-1.5">
+      <Badge variant={rowState.tone}>{rowState.label}</Badge>
+      {r.evidence && <EligibilityBadge eligibility={r.evidence.eligibility} />}
+    </td>
+  );
+};
+
+const SummaryRow: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
+  <tr className="hover:bg-surface-overlay/40">
+    <AdvisoryCell row={r} />
+    <td className="px-3 py-1.5 text-content">
+      {SEVERITY_LABELS[r.advisory.severity]}
+    </td>
+    <td className="px-3 py-1.5 text-content">
+      {r.advisory.advisory_class}
+    </td>
+    <PackageCell row={r} />
+    <td className="px-3 py-1.5 font-mono text-content">
+      {r.installed_version ?? '-'}
+    </td>
+    <td className="px-3 py-1.5 font-mono text-content">
+      <RequiredVersion row={r} />
+    </td>
+    <StateCell row={r} />
+    <td className="px-3 py-1.5 text-xs text-content-subtle">
+      {r.reason ?? ''}
+    </td>
+  </tr>
+);
+
+const EvidenceDisclosure: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
+  <details>
+    <summary className="cursor-pointer text-xs text-content-muted hover:text-content">
+      Evidence for {r.advisory.source_advisory_id} /{' '}
+      {r.package_name}
+    </summary>
+    <AdvisoryEvidence
+      className="mt-2"
+      evidence={r.evidence}
+      advisoryRevision={r.advisory_revision}
+    />
+  </details>
+);
+
+const AdvisoryRows: React.FC<{ row: HostAdvisoryRow }> = ({ row: r }) => (
+  <>
+    <SummaryRow row={r} />
+    <tr>
+      <td colSpan={8} className="px-3 pb-2 pt-0">
+        <EvidenceDisclosure row={r} />
+      </td>
+    </tr>
+  </>
+);
+
+const AdvisoryTable: React.FC<{ rows: HostAdvisoryRow[] }> = ({ rows }) => (
+  <div className="overflow-x-auto rounded border border-border">
+    <table className="w-full text-sm">
+      <TableColumns
+        columns={COLUMNS}
+        className="border-b border-border text-left text-content-muted"
+        cellClassName="px-3 py-2"
+      />
+      <tbody className="divide-y divide-border">
+        {rows.map((r) => (
+          <AdvisoryRows key={r.id} row={r} />
+        ))}
+      </tbody>
+    </table>
+  </div>
+);
+
+const HostFactsNotice: React.FC = () => (
+  <div className="mb-3 rounded border border-yellow-900/40 bg-yellow-900/10 p-3 text-sm text-yellow-200">
+    <div className="flex items-center gap-2 font-medium">
+      <AlertTriangle size={14} /> Host facts unavailable
+    </div>
+    <p className="mt-1 text-xs text-yellow-300">
+      The resolver couldn&apos;t determine applicability because the host
+      has no usable distro facts. Once the host reports facts, recompute
+      again to populate this card.
+    </p>
+  </div>
+);
+
+const StateTile: React.FC<{
+  state: ApplicabilityState;
+  count: number;
+  selected: boolean;
+  onSelect: (state: ApplicabilityState | '') => void;
+}> = ({ state: s, count, selected, onSelect }) => (
+  <button
+    onClick={() => onSelect(selected ? '' : s)}
+    className={`rounded-lg border px-3 py-2 text-left text-sm transition-colors ${
+      selected
+        ? 'border-blue-500 bg-blue-900/20'
+        : 'border-border bg-surface-raised/30 hover:bg-white/[0.03]'
+    }`}
+  >
+    <div className="text-xs uppercase tracking-wide text-content-subtle">
+      {APPLICABILITY_STATE_LABELS[s]}
+    </div>
+    <div className="text-2xl font-bold text-content tabular-nums">
+      {count}
+    </div>
+  </button>
+);
+
+const StateTiles: React.FC<{
+  counts: HostAdvisoryCounts | null;
+  stateFilter: ApplicabilityState | '';
+  onSelect: (state: ApplicabilityState | '') => void;
+}> = ({ counts, stateFilter, onSelect }) => (
+  <div className="mb-3 grid grid-cols-2 gap-3 md:grid-cols-4">
+    {APPLICABILITY_STATE_VALUES.map((s) => (
+      <StateTile
+        key={s}
+        state={s}
+        count={counts?.counts?.[s] ?? 0}
+        selected={stateFilter === s}
+        onSelect={onSelect}
+      />
+    ))}
+  </div>
+);
+
+const NoRows: React.FC<{ stateFilter: ApplicabilityState | '' }> = ({ stateFilter }) => (
+  <p className="text-sm text-content-muted">
+    {stateFilter
+      ? `No advisories in state "${APPLICABILITY_STATE_LABELS[stateFilter as ApplicabilityState]}".`
+      : 'No advisory applicability rows have been computed for this host yet.'}
+  </p>
+);
+
+interface BodyProps {
+  systemId: number;
+  loading: boolean;
+  error: string | null;
+  counts: HostAdvisoryCounts | null;
+  rows: HostAdvisoryRow[] | null;
+  stateFilter: ApplicabilityState | '';
+  hostFactsMissing: boolean;
+  onSelect: (state: ApplicabilityState | '') => void;
+}
+
+const AdvisoryCardBody: React.FC<BodyProps> = ({
+  systemId,
+  loading,
+  error,
+  counts,
+  rows,
+  stateFilter,
+  hostFactsMissing,
+  onSelect,
+}) => {
+  if (loading && !counts) {
+    return <div className="text-sm text-content-muted">Loading…</div>;
+  }
+  if (error) {
+    return (
+      <div className="rounded border border-red-900/40 bg-red-900/10 p-3 text-sm text-red-300">
+        {error}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {hostFactsMissing && <HostFactsNotice />}
+      <StateTiles counts={counts} stateFilter={stateFilter} onSelect={onSelect} />
+      {rows && rows.length > 0 ? <AdvisoryTable rows={rows} /> : <NoRows stateFilter={stateFilter} />}
+      <HostPatchFindings systemId={systemId} />
+      <HostCveMatches systemId={systemId} />
+    </div>
+  );
+};
 
 const HostAdvisoryCard = ({ systemId }: Props) => {
   const [counts, setCounts] = useState<HostAdvisoryCounts | null>(null);
@@ -103,166 +343,6 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
     }
   };
 
-  const renderBody = () => {
-    if (loading && !counts) {
-      return <div className="text-sm text-content-muted">Loading…</div>;
-    }
-    if (error) {
-      return (
-        <div className="rounded border border-red-900/40 bg-red-900/10 p-3 text-sm text-red-300">
-          {error}
-        </div>
-      );
-    }
-
-    return (
-      <div>
-        {hostFactsMissing && (
-          <div className="mb-3 rounded border border-yellow-900/40 bg-yellow-900/10 p-3 text-sm text-yellow-200">
-            <div className="flex items-center gap-2 font-medium">
-              <AlertTriangle size={14} /> Host facts unavailable
-            </div>
-            <p className="mt-1 text-xs text-yellow-300">
-              The resolver couldn&apos;t determine applicability because the host
-              has no usable distro facts. Once the host reports facts, recompute
-              again to populate this card.
-            </p>
-          </div>
-        )}
-
-        <div className="mb-3 grid grid-cols-2 gap-3 md:grid-cols-4">
-          {APPLICABILITY_STATE_VALUES.map((s) => (
-            <button
-              key={s}
-              onClick={() => setStateFilter(stateFilter === s ? '' : s)}
-              className={`rounded-lg border px-3 py-2 text-left text-sm transition-colors ${
-                stateFilter === s
-                  ? 'border-blue-500 bg-blue-900/20'
-                  : 'border-border bg-surface-raised/30 hover:bg-white/[0.03]'
-              }`}
-            >
-              <div className="text-xs uppercase tracking-wide text-content-subtle">
-                {APPLICABILITY_STATE_LABELS[s]}
-              </div>
-              <div className="text-2xl font-bold text-content tabular-nums">
-                {counts?.counts?.[s] ?? 0}
-              </div>
-            </button>
-          ))}
-        </div>
-
-        {(rows?.length ?? 0) === 0 ? (
-          <p className="text-sm text-content-muted">
-            {stateFilter
-              ? `No advisories in state "${APPLICABILITY_STATE_LABELS[stateFilter as ApplicabilityState]}".`
-              : 'No advisory applicability rows have been computed for this host yet.'}
-          </p>
-        ) : (
-          <div className="overflow-x-auto rounded border border-border">
-            <table className="w-full text-sm">
-              <thead className="border-b border-border text-left text-content-muted">
-                <tr>
-                  <th className="px-3 py-2">Advisory</th>
-                  <th className="px-3 py-2">Severity</th>
-                  <th className="px-3 py-2">Class</th>
-                  <th className="px-3 py-2">Package</th>
-                  <th className="px-3 py-2">Installed</th>
-                  <th className="px-3 py-2">Required</th>
-                  <th className="px-3 py-2">State</th>
-                  <th className="px-3 py-2">Reason</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {rows!.map((r) => {
-                  const rowState = describeRowState(
-                    r.state,
-                    r.required_version,
-                  );
-                  return (
-                    <Fragment key={r.id}>
-                      <tr className="hover:bg-surface-overlay/40">
-                        <td className="px-3 py-1.5">
-                          <Link
-                            href={`/patch-advisories/${r.advisory_id}`}
-                            className="font-mono text-link hover:text-link-hover"
-                          >
-                            {r.advisory.source_advisory_id}
-                          </Link>
-                          <KevBadge prioritization={r.prioritization} className="ml-2" />
-                        </td>
-                        <td className="px-3 py-1.5 text-content">
-                          {SEVERITY_LABELS[r.advisory.severity]}
-                        </td>
-                        <td className="px-3 py-1.5 text-content">
-                          {r.advisory.advisory_class}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono text-content">
-                          {r.package_name}
-                          {r.package_arch ? (
-                            <span className="ml-1 text-xs text-content-subtle">
-                              {r.package_arch}
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono text-content">
-                          {r.installed_version ?? '-'}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono text-content">
-                          {r.evidence?.eligibility === 'pending_reassessment' ? (
-                            <>
-                              <span className="line-through opacity-60">
-                                {r.required_version ?? '-'}
-                              </span>
-                              <span className="ml-1 text-xs text-content-subtle">
-                                superseded
-                              </span>
-                            </>
-                          ) : (
-                            (r.required_version ?? '-')
-                          )}
-                        </td>
-                        <td className="px-3 py-1.5">
-                          <Badge variant={rowState.tone}>{rowState.label}</Badge>
-                          {r.evidence && (
-                            <div className="mt-1">
-                              <Badge variant={ELIGIBILITY_TONE[r.evidence.eligibility]}>
-                                {ELIGIBILITY_LABELS[r.evidence.eligibility]}
-                              </Badge>
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-3 py-1.5 text-xs text-content-subtle">
-                          {r.reason ?? ''}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td colSpan={8} className="px-3 pb-2 pt-0">
-                          <details>
-                            <summary className="cursor-pointer text-xs text-content-muted hover:text-content">
-                              Evidence for {r.advisory.source_advisory_id} /{' '}
-                              {r.package_name}
-                            </summary>
-                            <AdvisoryEvidence
-                              className="mt-2"
-                              evidence={r.evidence}
-                              advisoryRevision={r.advisory_revision}
-                            />
-                          </details>
-                        </td>
-                      </tr>
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <HostPatchFindings systemId={systemId} />
-        <HostCveMatches systemId={systemId} />
-      </div>
-    );
-  };
-
   return (
     <Card className="mt-4">
       <CardHeader
@@ -286,7 +366,18 @@ const HostAdvisoryCard = ({ systemId }: Props) => {
           </div>
         </div>
       </CardHeader>
-      <CardBody>{renderBody()}</CardBody>
+      <CardBody>
+        <AdvisoryCardBody
+          systemId={systemId}
+          loading={loading}
+          error={error}
+          counts={counts}
+          rows={rows}
+          stateFilter={stateFilter}
+          hostFactsMissing={hostFactsMissing}
+          onSelect={setStateFilter}
+        />
+      </CardBody>
     </Card>
   );
 };

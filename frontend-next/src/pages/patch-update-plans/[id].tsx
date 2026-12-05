@@ -46,20 +46,20 @@ import {
   type SelectedPackage,
 } from '@/services/patchUpdatePlanService';
 import {
-  cancelPatchUpdateExecution,
   getLatestExecutionForPlan,
   listExecutionHostPackages,
-  pausePatchUpdateExecution,
   PatchUpdateExecutionApiError,
-  resumePatchUpdateExecution,
   startPatchUpdateExecution,
   type ExecutionHostPackage,
   type ExecutionHostState,
-  type ExecutionState,
   type PackageOutcome,
   type PatchUpdateExecutionDetail,
 } from '@/services/patchExecutionService';
-import DispatchNextControl, { refusalSummary } from '@/components/patch/DispatchNextControl';
+import { refusalSummary } from '@/components/patch/DispatchNextControl';
+import { EXECUTION_HOST_STATE_BADGE } from '@/components/patch/executionBadges';
+import ExecutionControls from '@/components/patch/ExecutionControls';
+import ExecutionProgressDetails from '@/components/patch/ExecutionProgressDetails';
+import ExecutionStatusLine from '@/components/patch/ExecutionStatusLine';
 import PlanReboots from '@/components/patch/PlanReboots';
 import RollbackPanel from '@/components/patch/RollbackPanel';
 import PlanRollbackSummary from '@/components/patch/PlanRollbackSummary';
@@ -642,38 +642,56 @@ const PreflightRowsPanel: React.FC<{ rows: PreflightSnapshot[] }> = ({ rows }) =
 // reflects the substrate's state machine.
 // ---------------------------------------------------------------------------
 
-const EXECUTION_STATE_BADGE: Record<
-  ExecutionState,
-  'success' | 'warning' | 'danger' | 'info' | 'neutral'
-> = {
-  pending: 'neutral',
-  running: 'info',
-  paused: 'warning',
-  succeeded: 'success',
-  failed: 'danger',
-  canceled: 'neutral',
-};
+const ExecutionHostsHead: React.FC = () => (
+  <thead className="bg-praxis-surface text-praxis-text-muted">
+    <tr>
+      <th className="px-2 py-1 w-6"></th>
+      <th className="px-2 py-1 text-left font-medium">Wave</th>
+      <th className="px-2 py-1 text-left font-medium">Host</th>
+      <th className="px-2 py-1 text-left font-medium">State</th>
+      <th className="px-2 py-1 text-left font-medium">Packages</th>
+      <th className="px-2 py-1 text-left font-medium">Notes</th>
+    </tr>
+  </thead>
+);
 
-const EXECUTION_HOST_STATE_BADGE: Record<
-  ExecutionHostState,
-  'success' | 'warning' | 'danger' | 'info' | 'neutral'
-> = {
-  pending: 'neutral',
-  running: 'info',
-  succeeded: 'success',
-  failed: 'danger',
-  skipped: 'warning',
-  paused: 'warning',
-  canceled: 'neutral',
-};
-
-const ExecutionPanel: React.FC<{
-  plan: PatchUpdatePlanDetail;
-  planRefresh: () => Promise<void>;
+const ExecutionHosts: React.FC<{
+  execution: PatchUpdateExecutionDetail;
   reportError: (label: string, e: unknown) => void;
-}> = ({ plan, planRefresh, reportError }) => {
-  const formatTimestamp = useFormatTimestamp();
-  const { canWrite } = useAuth();
+}> = ({ execution, reportError }) => (
+  <div className="overflow-auto rounded-md border border-praxis-border">
+    <table className="min-w-full text-xs">
+      <ExecutionHostsHead />
+      <tbody>
+        {execution.hosts.map((h) => (
+          <ExecutionHostRow
+            key={h.id}
+            executionId={execution.id}
+            host={h}
+            reportError={reportError}
+          />
+        ))}
+      </tbody>
+    </table>
+  </div>
+);
+
+const NoExecution: React.FC<{ planState: PlanState }> = ({ planState }) => (
+  <div className="text-xs text-praxis-text-muted">
+    {planState === 'approved' || planState === 'scheduled'
+      ? 'No execution started yet for this plan.'
+      : 'Execution becomes available once the plan is approved or scheduled.'}{' '}
+    Execution substrate only - package-manager dispatch is not yet
+    available.
+  </div>
+);
+
+/** The plan's latest execution and the guarded requests that change it. */
+function usePlanExecution(
+  planId: number,
+  planRefresh: () => Promise<void>,
+  reportError: (label: string, e: unknown) => void,
+) {
   const [execution, setExecution] = useState<PatchUpdateExecutionDetail | null>(
     null,
   );
@@ -682,7 +700,7 @@ const ExecutionPanel: React.FC<{
 
   const refreshExecution = useCallback(async () => {
     try {
-      const data = await getLatestExecutionForPlan(plan.id);
+      const data = await getLatestExecutionForPlan(planId);
       setExecution(data);
     } catch (e) {
       if (e instanceof PatchUpdateExecutionApiError && e.status === 404) {
@@ -693,7 +711,7 @@ const ExecutionPanel: React.FC<{
     } finally {
       setLoaded(true);
     }
-  }, [plan.id, reportError]);
+  }, [planId, reportError]);
 
   useEffect(() => {
     refreshExecution();
@@ -712,286 +730,57 @@ const ExecutionPanel: React.FC<{
     }
   };
 
-  const canStart =
-    (plan.state === 'approved' || plan.state === 'scheduled') &&
-    (execution === null || ['succeeded', 'failed', 'canceled'].includes(execution.state));
+  return { execution, loaded, busy, refreshExecution, guarded };
+}
+
+const mayStart = (planState: PlanState, execution: PatchUpdateExecutionDetail | null): boolean =>
+  (planState === 'approved' || planState === 'scheduled') &&
+  (execution === null || ['succeeded', 'failed', 'canceled'].includes(execution.state));
+
+const ExecutionPanel: React.FC<{
+  plan: PatchUpdatePlanDetail;
+  planRefresh: () => Promise<void>;
+  reportError: (label: string, e: unknown) => void;
+}> = ({ plan, planRefresh, reportError }) => {
+  const { canWrite } = useAuth();
+  const { execution, loaded, busy, refreshExecution, guarded } = usePlanExecution(
+    plan.id,
+    planRefresh,
+    reportError,
+  );
+  const canStart = mayStart(plan.state, execution);
 
   return (
     <section className="rounded-md border border-praxis-border bg-praxis-surface p-4 space-y-3">
       <div className="flex items-start justify-between gap-3">
         <h2 className="text-sm font-semibold">Execution</h2>
-        <div className="flex flex-wrap gap-1.5">
-          {canStart && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                guarded('Execution started', () =>
-                  startPatchUpdateExecution({ plan_id: plan.id }),
-                )
-              }
-              className="inline-flex items-center rounded-md bg-praxis-primary px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-            >
-              Start execution
-            </button>
-          )}
-          {execution && (
-            <DispatchNextControl
-              key={execution.id}
-              executionId={execution.id}
-              dispatchable={execution.state === 'running'}
-              canWrite={canWrite}
-              disabled={busy}
-              onSettled={() => Promise.all([refreshExecution(), planRefresh()])}
-              reportError={reportError}
-            />
-          )}
-          {execution && execution.state === 'running' && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                guarded('Execution paused', () =>
-                  pausePatchUpdateExecution(execution.id),
-                )
-              }
-              className="inline-flex items-center rounded-md border border-praxis-border bg-praxis-surface px-2 py-1 text-xs disabled:opacity-50"
-            >
-              Pause
-            </button>
-          )}
-          {execution && execution.state === 'paused' && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                guarded('Execution resumed', () =>
-                  resumePatchUpdateExecution(execution.id),
-                )
-              }
-              className="inline-flex items-center rounded-md border border-praxis-border bg-praxis-surface px-2 py-1 text-xs disabled:opacity-50"
-            >
-              Resume
-            </button>
-          )}
-          {execution && ['pending', 'running', 'paused'].includes(execution.state) && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                guarded('Execution canceled', () =>
-                  cancelPatchUpdateExecution(execution.id),
-                )
-              }
-              className="inline-flex items-center rounded-md border border-red-300 bg-red-50 px-2 py-1 text-xs text-red-800 disabled:opacity-50"
-            >
-              Cancel
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => refreshExecution()}
-            className="inline-flex items-center gap-1 rounded-md border border-praxis-border bg-praxis-surface px-2 py-1 text-xs disabled:opacity-50"
-          >
-            <RefreshCcw size={12} />
-            Refresh
-          </button>
-        </div>
+        <ExecutionControls
+          execution={execution}
+          canStart={canStart}
+          canWrite={canWrite}
+          busy={busy}
+          onStart={() =>
+            guarded('Execution started', () => startPatchUpdateExecution({ plan_id: plan.id }))
+          }
+          guarded={guarded}
+          onSettled={() => Promise.all([refreshExecution(), planRefresh()])}
+          onRefresh={refreshExecution}
+          reportError={reportError}
+        />
       </div>
 
       {!loaded && (
         <div className="text-xs text-praxis-text-muted">Loading execution…</div>
       )}
 
-      {loaded && execution === null && (
-        <div className="text-xs text-praxis-text-muted">
-          {plan.state === 'approved' || plan.state === 'scheduled'
-            ? 'No execution started yet for this plan.'
-            : 'Execution becomes available once the plan is approved or scheduled.'}{' '}
-          Execution substrate only - package-manager dispatch is not yet
-          available.
-        </div>
-      )}
+      {loaded && execution === null && <NoExecution planState={plan.state} />}
 
       {execution && (
         <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <Badge variant={EXECUTION_STATE_BADGE[execution.state]}>
-              {humanizeStatus(execution.state)}
-            </Badge>
-            <span className="text-praxis-text-muted">
-              Started {formatTimestamp(execution.started_at)} · max parallel{' '}
-              {execution.max_parallel_per_wave}
-              {execution.failure_threshold_percent !== null
-                ? ` · failure threshold ${execution.failure_threshold_percent}%`
-                : ''}
-            </span>
-            {/* PRA-178 Slice 4: per-execution exports for the reboot
-                queue and rollback dispatch runs. Gated on the same
-                canWrite predicate Slice 1a uses so read-only / auditor
-                users never see a button that would 403 on click
-                (PRA-178 Slice 4a fix to the P1 review finding). */}
-            {canWrite ? (
-              <>
-                <ExportButton
-                  endpoint={`/api/backend/patch/update-executions/${execution.id}/reboots/export`}
-                  filename={`patch-reboots-execution-${execution.id}`}
-                  label="Export reboots"
-                />
-                <ExportButton
-                  endpoint={`/api/backend/patch/update-executions/${execution.id}/rollback/export`}
-                  filename={`patch-rollback-execution-${execution.id}`}
-                  label="Export rollback"
-                />
-              </>
-            ) : (
-              <span
-                className="text-[11px] text-praxis-text-muted"
-                title="Bulk export requires the admin or maintainer role."
-                data-testid="patch-execution-exports-rbac-required"
-              >
-                Export requires admin or maintainer
-              </span>
-            )}
-            {execution.completed_at && (
-              <span className="text-praxis-text-muted">
-                Completed {formatTimestamp(execution.completed_at)}
-              </span>
-            )}
-            {execution.pause_reason && (
-              <span className="text-amber-700">
-                Paused: {execution.pause_reason}
-              </span>
-            )}
-            {execution.cancel_reason && (
-              <span className="text-red-700">
-                Canceled: {execution.cancel_reason}
-              </span>
-            )}
-          </div>
-          {execution.progress.threshold_pause && (
-            <div className="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
-              <strong>Auto-paused: failure threshold exceeded.</strong>{' '}
-              {execution.progress.threshold_pause.failed_terminal_hosts} of{' '}
-              {execution.progress.threshold_pause.terminal_hosts} terminal hosts
-              failed (
-              {execution.progress.threshold_pause.failure_percent}% &gt;{' '}
-              {execution.progress.threshold_pause.failure_threshold_percent}%
-              threshold). Resume to retry the remaining pending hosts, or cancel
-              the execution.
-            </div>
-          )}
-          {execution.progress.completed_wave_indexes &&
-            execution.progress.completed_wave_indexes.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 text-xs">
-                <span className="text-praxis-text-muted">Completed waves:</span>
-                {execution.progress.completed_wave_indexes.map((w) => (
-                  <Badge key={w} variant="success">
-                    wave {w}
-                  </Badge>
-                ))}
-              </div>
-            )}
-          <div className="flex flex-wrap gap-1.5 text-xs">
-            <span className="text-praxis-text-muted">Hosts:</span>
-            {(Object.keys(execution.progress.host_counts_by_state) as ExecutionHostState[])
-              .filter((s) => execution.progress.host_counts_by_state[s] > 0)
-              .map((s) => (
-                <Badge key={s} variant={EXECUTION_HOST_STATE_BADGE[s]}>
-                  {s}: {execution.progress.host_counts_by_state[s]}
-                </Badge>
-              ))}
-            <span className="text-praxis-text-muted">
-              · {execution.progress.selected_package_count} selected packages
-            </span>
-          </div>
-          {execution.progress.package_outcome_counts &&
-            Object.values(execution.progress.package_outcome_counts).some((n) => n > 0) && (
-              <div className="flex flex-wrap gap-1.5 text-xs">
-                <span className="text-praxis-text-muted">Package outcomes:</span>
-                {(Object.entries(execution.progress.package_outcome_counts) as [
-                  PackageOutcome,
-                  number,
-                ][])
-                  .filter(([, n]) => n > 0)
-                  .map(([outcome, n]) => (
-                    <Badge
-                      key={outcome}
-                      variant={
-                        outcome === 'succeeded'
-                          ? 'success'
-                          : outcome === 'failed'
-                            ? 'danger'
-                            : outcome === 'skipped'
-                              ? 'warning'
-                              : 'neutral'
-                      }
-                    >
-                      {outcome}: {n}
-                    </Badge>
-                  ))}
-              </div>
-            )}
-          {execution.progress.waves.length > 0 && (
-            <div className="overflow-auto rounded-md border border-praxis-border">
-              <table className="min-w-full text-xs">
-                <thead className="bg-praxis-surface text-praxis-text-muted">
-                  <tr>
-                    <th className="px-2 py-1 text-left font-medium">Wave</th>
-                    <th className="px-2 py-1 text-left font-medium">Hosts</th>
-                    <th className="px-2 py-1 text-left font-medium">Selected packages</th>
-                    <th className="px-2 py-1 text-left font-medium">By state</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {execution.progress.waves.map((w) => (
-                    <tr key={w.wave_index} className="border-t border-praxis-border">
-                      <td className="px-2 py-1 font-mono">{w.wave_index}</td>
-                      <td className="px-2 py-1">{w.host_count}</td>
-                      <td className="px-2 py-1">{w.selected_package_count}</td>
-                      <td className="px-2 py-1">
-                        <div className="flex flex-wrap gap-1">
-                          {(Object.keys(w.host_counts_by_state) as ExecutionHostState[])
-                            .filter((s) => w.host_counts_by_state[s] > 0)
-                            .map((s) => (
-                              <Badge key={s} variant={EXECUTION_HOST_STATE_BADGE[s]}>
-                                {s}: {w.host_counts_by_state[s]}
-                              </Badge>
-                            ))}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <ExecutionStatusLine execution={execution} canWrite={canWrite} />
+          <ExecutionProgressDetails progress={execution.progress} />
           {execution.hosts.length > 0 && (
-            <div className="overflow-auto rounded-md border border-praxis-border">
-              <table className="min-w-full text-xs">
-                <thead className="bg-praxis-surface text-praxis-text-muted">
-                  <tr>
-                    <th className="px-2 py-1 w-6"></th>
-                    <th className="px-2 py-1 text-left font-medium">Wave</th>
-                    <th className="px-2 py-1 text-left font-medium">Host</th>
-                    <th className="px-2 py-1 text-left font-medium">State</th>
-                    <th className="px-2 py-1 text-left font-medium">Packages</th>
-                    <th className="px-2 py-1 text-left font-medium">Notes</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {execution.hosts.map((h) => (
-                    <ExecutionHostRow
-                      key={h.id}
-                      executionId={execution.id}
-                      host={h}
-                      reportError={reportError}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ExecutionHosts execution={execution} reportError={reportError} />
           )}
         </div>
       )}

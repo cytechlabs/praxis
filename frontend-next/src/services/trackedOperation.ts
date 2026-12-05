@@ -130,7 +130,7 @@ export async function followOperation<T>(
 
 /** A response the API composed itself, as opposed to a proxy or a dropped line. */
 const answeredByApi = (response: Response | null): boolean =>
-  !!response && (response.headers.get('content-type') ?? '').includes('application/json');
+  response !== null && (response.headers.get('content-type') ?? '').includes('application/json');
 
 /**
  * Sends a long request once and returns its answer, read from the operation

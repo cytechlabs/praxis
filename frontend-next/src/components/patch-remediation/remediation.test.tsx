@@ -230,7 +230,7 @@ describe('WhyWaiting', () => {
 
 describe('FindingDetail activation', () => {
   it('labels a kernel fix that is installed but not running as reboot pending', () => {
-    const f = finding({
+    const rebootPendingFinding = finding({
       remediation: {
         status: 'reboot_pending',
         plan_id: null,
@@ -244,7 +244,7 @@ describe('FindingDetail activation', () => {
         note: 'Fixed package installed - reboot pending. The vulnerable kernel is still running.',
       },
     });
-    render(<FindingDetail finding={f} canReview={false} />);
+    render(<FindingDetail finding={rebootPendingFinding} canReview={false} />);
     expect(screen.getByText('Reboot pending')).toBeTruthy();
     expect(screen.getByTestId('activation').textContent).toContain('Active: no');
     expect(screen.getByTestId('activation').textContent).toContain('reboot pending');

@@ -123,8 +123,11 @@ function row(required: string, rev: string, ev: HostAdvisoryEvidence): HostAdvis
   } as unknown as HostAdvisoryRow;
 }
 
-const advisoryRow = () =>
-  screen.getByRole('link', { name: 'CVE-2024-0727' }).closest('tr')!;
+function advisoryRow(): HTMLTableRowElement {
+  const found = screen.getByRole('link', { name: 'CVE-2024-0727' }).closest('tr');
+  if (!found) throw new Error('the advisory link is not inside a table row');
+  return found;
+}
 
 const counts = {
   system_id: 7,

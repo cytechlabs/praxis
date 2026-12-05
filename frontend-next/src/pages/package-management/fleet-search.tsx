@@ -192,7 +192,7 @@ const FleetSearch = () => {
     });
   };
 
-  const handleBulkUpdate = async () => {
+  const handleBulkUpdate = () => {
     const allItems = getSelectedItems();
     const items = allItems.filter((i) => i.has_update);
     if (items.length === 0) {
@@ -204,10 +204,9 @@ const FleetSearch = () => {
     const systemIds = [...new Set(items.map((i) => i.system_id))];
     const packageNames = [...new Set(items.map((i) => i.name))];
 
+    const skippedNote = skippedUpToDate > 0 ? ` (${skippedUpToDate} already up to date)` : '';
     setPendingUpdate({
-      title:
-        `Update ${packageNames.length} package(s) on ${systemIds.length} system(s)` +
-        (skippedUpToDate > 0 ? ` (${skippedUpToDate} already up to date)` : ''),
+      title: `Update ${packageNames.length} package(s) on ${systemIds.length} system(s)${skippedNote}`,
       spec: { systemIds, packageNames },
     });
   };

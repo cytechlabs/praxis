@@ -55,10 +55,8 @@ function currentLine(item: CveChange): string {
     remediation.length ? `remediation: ${remediation.join(', ')}` : '',
     offers ? `${plural(offers, 'host')} with an update offered` : '',
   ].filter(Boolean);
-  return (
-    `Now: ${parts.join(', ') || 'no hosts'} of ${plural(current.hosts, 'host')}` +
-    (tail.length ? `; ${tail.join('; ')}` : '')
-  );
+  const totals = `Now: ${parts.join(', ') || 'no hosts'} of ${plural(current.hosts, 'host')}`;
+  return tail.length ? `${totals}; ${tail.join('; ')}` : totals;
 }
 
 interface Props {
@@ -170,13 +168,13 @@ const CveChangesPanel: React.FC<Props> = ({ changes: provided, limit = 8 }) => {
                         )}
                       </span>
                     )}
-                    {t.episodes > 1 && (t.occurrence_times?.length ?? 0) > 1 && (
+                    {t.episodes > 1 && t.occurrence_times && t.occurrence_times.length > 1 && (
                       <span
                         className="w-full text-[10px] text-content-subtle"
                         data-testid={`occurrences-${t.kind}`}
                       >
                         Occurred{' '}
-                        {t.occurrence_times!.map((at, i) => (
+                        {t.occurrence_times.map((at, i) => (
                           <React.Fragment key={at + i}>
                             {i > 0 && ', '}
                             <FormattedTimestamp value={at} />

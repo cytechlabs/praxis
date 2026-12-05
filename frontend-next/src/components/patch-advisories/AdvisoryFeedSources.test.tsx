@@ -128,31 +128,31 @@ describe('AdvisoryFeedSources roles', () => {
   it('lets an administrator change settings and sync', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect((c.getByRole('switch') as HTMLInputElement).disabled).toBe(false);
-    expect((c.getByLabelText('Refresh interval') as HTMLSelectElement).disabled).toBe(false);
-    expect(c.getByRole('button', { name: 'Save changes' })).toBeTruthy();
-    expect((c.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(false);
-    expect(c.queryByText(/Only administrators can change/)).toBeNull();
+    const feed = await waitFor(() => card('debian_security'));
+    expect((feed.getByRole('switch') as HTMLInputElement).disabled).toBe(false);
+    expect((feed.getByLabelText('Refresh interval') as HTMLSelectElement).disabled).toBe(false);
+    expect(feed.getByRole('button', { name: 'Save changes' })).toBeTruthy();
+    expect((feed.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect(feed.queryByText(/Only administrators can change/)).toBeNull();
   });
 
   it('lets a maintainer sync but not change settings', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin={false} canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect((c.getByRole('switch') as HTMLInputElement).disabled).toBe(true);
-    expect((c.getByLabelText('Refresh interval') as HTMLSelectElement).disabled).toBe(true);
-    expect(c.queryByRole('button', { name: 'Save changes' })).toBeNull();
-    expect(c.getByText(/Only administrators can change feed settings/)).toBeTruthy();
-    expect((c.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(false);
+    const feed = await waitFor(() => card('debian_security'));
+    expect((feed.getByRole('switch') as HTMLInputElement).disabled).toBe(true);
+    expect((feed.getByLabelText('Refresh interval') as HTMLSelectElement).disabled).toBe(true);
+    expect(feed.queryByRole('button', { name: 'Save changes' })).toBeNull();
+    expect(feed.getByText(/Only administrators can change feed settings/)).toBeTruthy();
+    expect((feed.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('offers neither settings nor sync to a read-only user', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin={false} canSync={false} />);
-    const c = await waitFor(() => card('debian_security'));
-    expect((c.getByRole('switch') as HTMLInputElement).disabled).toBe(true);
-    expect(c.queryByRole('button', { name: /Sync now/ })).toBeNull();
+    const feed = await waitFor(() => card('debian_security'));
+    expect((feed.getByRole('switch') as HTMLInputElement).disabled).toBe(true);
+    expect(feed.queryByRole('button', { name: /Sync now/ })).toBeNull();
   });
 });
 
@@ -172,13 +172,13 @@ describe('AdvisoryFeedSources enrichment sources', () => {
   it('has no release scope and names its records for what they are', async () => {
     setup({ sources: [kev()] });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('cisa_kev'));
-    expect(c.getByText('CISA Known Exploited Vulnerabilities')).toBeTruthy();
-    expect(c.queryByLabelText('Release scope')).toBeNull();
-    expect(c.getByText(/1810 \(6 delisted\)/)).toBeTruthy();
-    expect(c.getByText('Listings')).toBeTruthy();
-    expect(c.getByText('2026.11.30')).toBeTruthy();
-    expect(c.getByText(/Unmatched:/)).toBeTruthy();
+    const feed = await waitFor(() => card('cisa_kev'));
+    expect(feed.getByText('CISA Known Exploited Vulnerabilities')).toBeTruthy();
+    expect(feed.queryByLabelText('Release scope')).toBeNull();
+    expect(feed.getByText(/1810 \(6 delisted\)/)).toBeTruthy();
+    expect(feed.getByText('Listings')).toBeTruthy();
+    expect(feed.getByText('2026.11.30')).toBeTruthy();
+    expect(feed.getByText(/Unmatched:/)).toBeTruthy();
   });
 
   it('saves only the interval for a source without a release scope', async () => {
@@ -191,17 +191,17 @@ describe('AdvisoryFeedSources enrichment sources', () => {
       },
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('cisa_kev'));
-    fireEvent.change(c.getByLabelText('Refresh interval'), { target: { value: '6' } });
-    fireEvent.click(c.getByRole('button', { name: 'Save changes' }));
+    const feed = await waitFor(() => card('cisa_kev'));
+    fireEvent.change(feed.getByLabelText('Refresh interval'), { target: { value: '6' } });
+    fireEvent.click(feed.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(seen).toEqual([{ interval_hours: 6 }]));
   });
 
   it('imports a file without the network and reports what changed', async () => {
     setup({ sources: [kev()] });
-    fetchMock.mockImplementationOnce(async () => json(200, { offline: false, sources: [kev()] }));
+    fetchMock.mockResolvedValueOnce(json(200, { offline: false, sources: [kev()] }));
     render(<AdvisoryFeedSources isAdmin={false} canSync />);
-    const c = await waitFor(() => card('cisa_kev'));
+    const feed = await waitFor(() => card('cisa_kev'));
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === 'POST' && url.endsWith('/cisa_kev/import')) {
         return json(200, {
@@ -221,9 +221,9 @@ describe('AdvisoryFeedSources enrichment sources', () => {
     const file = new File(['{"vulnerabilities":[]}'], 'kev.json', {
       type: 'application/json',
     });
-    fireEvent.change(c.getByLabelText('Import from file'), { target: { files: [file] } });
+    fireEvent.change(feed.getByLabelText('Import from file'), { target: { files: [file] } });
     await waitFor(() =>
-      expect(c.getByRole('status').textContent).toContain(
+      expect(feed.getByRole('status').textContent).toContain(
         'Imported: 4 new, 1 updated, 0 unchanged, 2 delisted.',
       ),
     );
@@ -234,7 +234,7 @@ describe('AdvisoryFeedSources enrichment sources', () => {
   it('shows why an import was refused and offers no import to a read-only user', async () => {
     setup({ sources: [kev()] });
     const { unmount } = render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('cisa_kev'));
+    const feed = await waitFor(() => card('cisa_kev'));
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
       init?.method === 'POST'
         ? json(422, { detail: 'catalog is older than the catalog already applied' })
@@ -242,10 +242,10 @@ describe('AdvisoryFeedSources enrichment sources', () => {
           ? json(200, [])
           : json(200, { offline: false, sources: [kev()] }),
     );
-    fireEvent.change(c.getByLabelText('Import from file'), {
+    fireEvent.change(feed.getByLabelText('Import from file'), {
       target: { files: [new File(['{}'], 'kev.json')] },
     });
-    await waitFor(() => expect(c.getByRole('alert').textContent).toContain('older'));
+    await waitFor(() => expect(feed.getByRole('alert').textContent).toContain('older'));
     unmount();
     cleanup();
     setup({ sources: [kev()] });
@@ -257,9 +257,9 @@ describe('AdvisoryFeedSources enrichment sources', () => {
   it('keeps the release scope for an advisory feed', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect(c.getByLabelText('Release scope')).toBeTruthy();
-    expect(c.queryByLabelText('Import from file')).toBeNull();
+    const feed = await waitFor(() => card('debian_security'));
+    expect(feed.getByLabelText('Release scope')).toBeTruthy();
+    expect(feed.queryByLabelText('Import from file')).toBeNull();
   });
 });
 
@@ -267,10 +267,10 @@ describe('AdvisoryFeedSources display', () => {
   it('shows counts, revision, and recent runs', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect(c.getByText(/321 \(4 withdrawn\)/)).toBeTruthy();
-    expect(c.getByText('rev-abc123')).toBeTruthy();
-    expect(c.getByText('Fresh')).toBeTruthy();
+    const feed = await waitFor(() => card('debian_security'));
+    expect(feed.getByText(/321 \(4 withdrawn\)/)).toBeTruthy();
+    expect(feed.getByText('rev-abc123')).toBeTruthy();
+    expect(feed.getByText('Fresh')).toBeTruthy();
     await waitFor(() => expect(screen.getByText('Recent runs')).toBeTruthy());
     expect(await screen.findByText('Manual')).toBeTruthy();
   });
@@ -282,9 +282,9 @@ describe('AdvisoryFeedSources display', () => {
     expect(OFFLINE_BANNER_TEXT).toBe(
       'Advisory feed offline mode is on: scheduled and manual refreshes are skipped. Import advisories manually; that still works offline.',
     );
-    const c = card('debian_security');
-    expect((c.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect(c.getByText(/Advisory feed offline mode is on, so refreshes are skipped/)).toBeTruthy();
+    const feed = card('debian_security');
+    expect((feed.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(feed.getByText(/Advisory feed offline mode is on, so refreshes are skipped/)).toBeTruthy();
   });
 
   it('does not show the offline banner when offline mode is off', async () => {
@@ -304,10 +304,10 @@ describe('AdvisoryFeedSources display', () => {
       ],
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect((c.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect(c.getByText('Enable this feed to refresh it.')).toBeTruthy();
-    expect(c.getByText('Disabled')).toBeTruthy();
+    const feed = await waitFor(() => card('debian_security'));
+    expect((feed.getByRole('button', { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(feed.getByText('Enable this feed to refresh it.')).toBeTruthy();
+    expect(feed.getByText('Disabled')).toBeTruthy();
   });
 
   it('shows a stale badge with its deadline and stale-since time', async () => {
@@ -327,24 +327,24 @@ describe('AdvisoryFeedSources display', () => {
       ],
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect(c.getByText('Stale')).toBeTruthy();
-    expect(c.getByText('Stale deadline')).toBeTruthy();
-    expect(c.getByText('overdue')).toBeTruthy();
-    expect(c.getByText(/Stale after 72 hours/)).toBeTruthy();
-    expect(c.getByText(/Stale since/)).toBeTruthy();
+    const feed = await waitFor(() => card('debian_security'));
+    expect(feed.getByText('Stale')).toBeTruthy();
+    expect(feed.getByText('Stale deadline')).toBeTruthy();
+    expect(feed.getByText('overdue')).toBeTruthy();
+    expect(feed.getByText(/Stale after 72 hours/)).toBeTruthy();
+    expect(feed.getByText(/Stale since/)).toBeTruthy();
   });
 
   it('shows the last error and bounds a very long one', async () => {
     const long = `upstream failure ${'x'.repeat(2000)}`;
     setup({ sources: [makeSource({ last_error: long, last_status: 'failed' })] });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    const box = c.getByTestId('feed-debian_security-last-error');
+    const feed = await waitFor(() => card('debian_security'));
+    const box = feed.getByTestId('feed-debian_security-last-error');
     expect(box.textContent).toContain('upstream failure');
-    expect(box.textContent!.length).toBeLessThan(400);
+    expect((box.textContent ?? '').length).toBeLessThan(400);
     expect(box.textContent).toContain('...');
-    expect(c.getByText('Failed')).toBeTruthy();
+    expect(feed.getByText('Failed')).toBeTruthy();
   });
 
   it('summarizes coverage entries', async () => {
@@ -352,9 +352,9 @@ describe('AdvisoryFeedSources display', () => {
       sources: [makeSource({ coverage: { releases_seen: ['bookworm', 'trixie'], packages: 1500 } })],
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    expect(c.getByText(/bookworm, trixie/)).toBeTruthy();
-    expect(c.getByText(/1500/)).toBeTruthy();
+    const feed = await waitFor(() => card('debian_security'));
+    expect(feed.getByText(/bookworm, trixie/)).toBeTruthy();
+    expect(feed.getByText(/1500/)).toBeTruthy();
   });
 });
 
@@ -362,10 +362,10 @@ describe('AdvisoryFeedSources sync', () => {
   it('shows "Refresh requested" and reloads the list', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
+    const feed = await waitFor(() => card('debian_security'));
     const before = fetchMock.mock.calls.length;
-    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
-    expect(await c.findByText('Refresh requested')).toBeTruthy();
+    fireEvent.click(feed.getByRole('button', { name: /Sync now/ }));
+    expect(await feed.findByText('Refresh requested')).toBeTruthy();
     expect(calls('POST')[0][0]).toBe(
       '/api/backend/patch/advisories/feeds/debian_security/sync',
     );
@@ -383,20 +383,20 @@ describe('AdvisoryFeedSources sync', () => {
         }),
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
-    expect(await c.findByText('Already running')).toBeTruthy();
-    expect(c.queryByText('Refresh requested')).toBeNull();
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.click(feed.getByRole('button', { name: /Sync now/ }));
+    expect(await feed.findByText('Already running')).toBeTruthy();
+    expect(feed.queryByText('Refresh requested')).toBeNull();
   });
 
   it('shows the server message when sync is refused with 409', async () => {
     setup({ sync: () => json(409, { detail: 'Feed is disabled or offline mode is on' }) });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
-    const alert = await c.findByRole('alert');
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.click(feed.getByRole('button', { name: /Sync now/ }));
+    const alert = await feed.findByRole('alert');
     expect(alert.textContent).toBe('Feed is disabled or offline mode is on');
-    expect(c.queryByText('Refresh requested')).toBeNull();
+    expect(feed.queryByText('Refresh requested')).toBeNull();
   });
 });
 
@@ -404,8 +404,8 @@ describe('AdvisoryFeedSources settings', () => {
   it('sends the enabled toggle as a PUT', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.click(c.getByRole('switch'));
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.click(feed.getByRole('switch'));
     await waitFor(() => expect(calls('PUT')).toHaveLength(1));
     const [url, init] = calls('PUT')[0];
     expect(url).toBe('/api/backend/patch/advisories/feeds/debian_security');
@@ -415,12 +415,12 @@ describe('AdvisoryFeedSources settings', () => {
   it('saves interval and parsed release scope together', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.change(c.getByLabelText('Refresh interval'), { target: { value: '12' } });
-    fireEvent.change(c.getByLabelText('Release scope'), {
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.change(feed.getByLabelText('Refresh interval'), { target: { value: '12' } });
+    fireEvent.change(feed.getByLabelText('Release scope'), {
       target: { value: 'bookworm, trixie  bookworm' },
     });
-    fireEvent.click(c.getByRole('button', { name: 'Save changes' }));
+    fireEvent.click(feed.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(calls('PUT')).toHaveLength(1));
     expect(JSON.parse(calls('PUT')[0][1].body)).toEqual({
       interval_hours: 12,
@@ -443,9 +443,9 @@ describe('AdvisoryFeedSources settings', () => {
       ],
     });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.change(c.getByLabelText('Release scope'), { target: { value: 'bookworm, trixie' } });
-    fireEvent.click(c.getByRole('button', { name: 'Save changes' }));
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.change(feed.getByLabelText('Release scope'), { target: { value: 'bookworm, trixie' } });
+    fireEvent.click(feed.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(calls('PUT')).toHaveLength(1));
     const body = JSON.parse(calls('PUT')[0][1].body);
     expect(body.scope).toEqual({ releases: ['bookworm', 'trixie'] });
@@ -456,23 +456,23 @@ describe('AdvisoryFeedSources settings', () => {
   it('keeps an unsaved edit when the list is refreshed with the same saved settings', async () => {
     const state = setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    const releases = () => c.getByLabelText('Release scope') as HTMLInputElement;
+    const feed = await waitFor(() => card('debian_security'));
+    const releases = () => feed.getByLabelText('Release scope') as HTMLInputElement;
     fireEvent.change(releases(), { target: { value: 'bookworm, trixie' } });
     // the feed is refreshed elsewhere; its saved scope is unchanged
     state.sources = [makeSource({ last_success_at: '2026-11-20T10:00:00Z', last_run_id: 6 })];
-    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
+    fireEvent.click(feed.getByRole('button', { name: /Sync now/ }));
     await waitFor(() => expect(card('debian_security').getByText(/2026-11-20/)).toBeTruthy());
     expect(releases().value).toBe('bookworm, trixie'); // not overwritten
-    expect((c.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((feed.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('follows the saved settings after a save and when they change elsewhere', async () => {
     const state = setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    const releases = () => c.getByLabelText('Release scope') as HTMLInputElement;
-    const saveButton = () => c.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement;
+    const feed = await waitFor(() => card('debian_security'));
+    const releases = () => feed.getByLabelText('Release scope') as HTMLInputElement;
+    const saveButton = () => feed.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement;
     fireEvent.change(releases(), { target: { value: 'bookworm,   trixie' } });
     fireEvent.click(saveButton());
     await waitFor(() => expect(calls('PUT')).toHaveLength(1));
@@ -481,28 +481,28 @@ describe('AdvisoryFeedSources settings', () => {
     expect(saveButton().disabled).toBe(true);
     // changed by someone else: the form follows on the next refresh
     state.sources = [makeSource({ scope: { releases: ['forky'], options: {} }, interval_hours: 48 })];
-    fireEvent.click(c.getByRole('button', { name: /Sync now/ }));
+    fireEvent.click(feed.getByRole('button', { name: /Sync now/ }));
     await waitFor(() => expect(releases().value).toBe('forky'));
-    expect((c.getByLabelText('Refresh interval') as HTMLSelectElement).value).toBe('48');
+    expect((feed.getByLabelText('Refresh interval') as HTMLSelectElement).value).toBe('48');
     expect(saveButton().disabled).toBe(true);
   });
 
   it('flags an invalid release name and blocks saving', async () => {
     setup();
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.change(c.getByLabelText('Release scope'), { target: { value: 'bad!name' } });
-    expect(c.getByText(/Not a valid release name: bad!name/)).toBeTruthy();
-    expect((c.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.change(feed.getByLabelText('Release scope'), { target: { value: 'bad!name' } });
+    expect(feed.getByText(/Not a valid release name: bad!name/)).toBeTruthy();
+    expect((feed.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('shows the server reason when a save is rejected with 422', async () => {
     setup({ put: () => json(422, { detail: 'Release "sid" is not supported' }) });
     render(<AdvisoryFeedSources isAdmin canSync />);
-    const c = await waitFor(() => card('debian_security'));
-    fireEvent.change(c.getByLabelText('Release scope'), { target: { value: 'sid' } });
-    fireEvent.click(c.getByRole('button', { name: 'Save changes' }));
-    expect((await c.findByRole('alert')).textContent).toBe('Release "sid" is not supported');
+    const feed = await waitFor(() => card('debian_security'));
+    fireEvent.change(feed.getByLabelText('Release scope'), { target: { value: 'sid' } });
+    fireEvent.click(feed.getByRole('button', { name: 'Save changes' }));
+    expect((await feed.findByRole('alert')).textContent).toBe('Release "sid" is not supported');
   });
 });
 
@@ -547,7 +547,7 @@ describe('AdvisoryFeedSources follows a requested refresh', () => {
   const ok = (body: unknown) => ({
     ok: true,
     status: 200,
-    json: async () => JSON.parse(JSON.stringify(body)),
+    json: vi.fn().mockResolvedValue(JSON.parse(JSON.stringify(body))),
   });
 
   beforeEach(() => {
