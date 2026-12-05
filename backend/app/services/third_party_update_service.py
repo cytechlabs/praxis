@@ -31,8 +31,9 @@ from __future__ import annotations
 import re
 import shlex
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from sqlalchemy import and_
 from sqlalchemy.orm import Session, object_session
 
 from ..db.models import Package, PackageUpdate, System, UpdateOriginTrust
@@ -1579,13 +1580,47 @@ def evaluate_probe(
 # -- applications on a host ---------------------------------------------------
 
 
-def describe_applications(db: Session, system: System) -> List[Dict[str, Any]]:
+_Inventory = List[Tuple[Package, Optional[PackageUpdate]]]
+
+
+def _read_inventory(
+    db: Session, system_id: int, *, refresh: bool = False
+) -> _Inventory:
+    """Every installed row of the host with its offer, read by one statement.
+    ``refresh`` overwrites rows the session already holds: sessions keep loaded
+    attributes across commits, so without it a change made elsewhere is missed."""
+    query = (
+        db.query(Package, PackageUpdate)
+        .outerjoin(
+            PackageUpdate,
+            and_(
+                PackageUpdate.package_id == Package.id,
+                PackageUpdate.system_id == system_id,
+            ),
+        )
+        .filter(Package.system_id == system_id)
+        .order_by(Package.id, PackageUpdate.id)
+    )
+    if refresh:
+        query = query.populate_existing()
+    rows: Dict[int, Tuple[Package, Optional[PackageUpdate]]] = {}
+    for pkg, upd in query:
+        rows.setdefault(pkg.id, (pkg, upd))
+    return list(rows.values())
+
+
+def describe_applications(
+    db: Session, system: System, *, inventory: Optional[_Inventory] = None
+) -> List[Dict[str, Any]]:
     """Mapped applications on a host: installations of the product, with the
     assessor's view where the mapping has one, and packages the mapping lists as
-    not the product itself, which are excluded from findings."""
-    pkgs = db.query(Package).filter(Package.system_id == system.id).all()
+    not the product itself, which are excluded from findings. A caller that has
+    already read the ``inventory`` has the answer drawn from that read."""
+    if inventory is None:
+        inventory = _read_inventory(db, system.id)
+    offers = {pkg.id: upd for pkg, upd in inventory}
     by_manager: Dict[str, List[Package]] = {}
-    for pkg in pkgs:
+    for pkg, _offer in inventory:
         manager = origins.package_manager_for_type(pkg.package_type)
         if manager is not None:
             by_manager.setdefault(manager, []).append(pkg)
@@ -1600,20 +1635,17 @@ def describe_applications(db: Session, system: System) -> List[Dict[str, Any]]:
                     for cap in mappings.CAPABILITIES
                 }
                 if doc.get("assessor"):
-                    pkg = next(p for p in rows if p.name == item["package"])
-                    upd = (
-                        db.query(PackageUpdate)
-                        .filter(
-                            PackageUpdate.system_id == system.id,
-                            PackageUpdate.package_id == pkg.id,
-                        )
-                        .first()
-                    )
+                    matches = [p for p in rows if p.name == item["package"]]
                     item["role"] = "server"
-                    if assessor is None:
+                    # A detected installation names a package, not a row. With
+                    # several rows of that name (one per architecture) nothing
+                    # says which one it is, so no row's evidence is used.
+                    if assessor is None or len(matches) != 1:
                         item["assessment"] = None
                         item["verification"] = None
                     else:
+                        pkg = matches[0]
+                        upd = offers[pkg.id]
                         qualification = (
                             mappings.qualify_update(
                                 doc,
@@ -1674,8 +1706,15 @@ class VerificationError(Exception):
 
 def _server_package(db: Session, system: System, mapping_id: str) -> Package:
     """The one installed server package of the application on the host."""
+    return _only_server_package(
+        db.query(Package).filter(Package.system_id == system.id), mapping_id
+    )
+
+
+def _only_server_package(rows: Iterable[Package], mapping_id: str) -> Package:
+    """The one row of ``rows`` that is a server package of the application."""
     found = []
-    for candidate in db.query(Package).filter(Package.system_id == system.id):
+    for candidate in rows:
         manager = origins.package_manager_for_type(candidate.package_type)
         match = mappings.find_mapping_for_package(manager, candidate.name)
         if match is not None and match[0]["id"] == mapping_id:
@@ -2027,10 +2066,34 @@ def check_application_host(  # pylint: disable=too-many-locals
         started_at=started,
         artifact=evidence,
     )
+    # The record is committed and stands. The answer is given only while the
+    # inventory, read afresh, still holds exactly what was checked, and is drawn
+    # from that same read.
+    inventory = _read_inventory(db, system.id, refresh=True)
+    current = _only_server_package((row for row, _offer in inventory), doc["id"])
+    offer = next(upd for row, upd in inventory if row.id == current.id)
+    if offer is None:
+        raise VerificationError(
+            "no_offer", "no update is offered for the installed server package"
+        )
+    current_manager = origins.package_manager_for_type(current.package_type)
+    if binding != assessor.host_check_binding(
+        current,
+        offer,
+        manager=current_manager,
+        edition_id=mappings.find_mapping_for_package(current_manager, current.name)[1][
+            "id"
+        ],
+    ):
+        raise VerificationError(
+            "changed",
+            "the installed package or its offer changed while the host was being "
+            "checked; scan the host again",
+        )
     item = next(
         i
-        for i in describe_applications(db, system)
-        if i["mapping_id"] == doc["id"] and i.get("package") == binding["package"]
+        for i in describe_applications(db, system, inventory=inventory)
+        if i["mapping_id"] == doc["id"] and i.get("package") == current.name
     )
     return {"state": state, "checks": checks, "assessment": item.get("assessment")}
 
