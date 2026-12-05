@@ -61,7 +61,8 @@ from ..db.models import (
 from . import package_version_compare as native
 from . import patch_activation
 from . import patch_findings_service as findings
-from . import patch_policy_service, patch_scope
+from . import patch_policy_service, patch_reboot_service, patch_scope
+from . import patch_update_plan_service as plans
 from . import third_party_update_service as candidates
 from . import update_origin_service as origins
 from .audit_event_service import safe_emit
@@ -280,47 +281,182 @@ def policy_scope_problem(
     return None
 
 
+def _entry_block(
+    group: List[Dict[str, Any]], blocked_by_package: Optional[Dict[str, str]]
+) -> Optional[Dict[str, str]]:
+    """Why a CVE stays open, or ``None`` when the change addresses it. A block on
+    the whole package outranks the findings' own, else the first finding's block
+    is reported."""
+    if blocked_by_package:
+        return blocked_by_package
+    blocks = [b for b in map(_block, group) if b]
+    return blocks[0] if blocks else None
+
+
+def _top_priority(group: List[Dict[str, Any]]) -> Any:
+    best = max(
+        group,
+        key=lambda f: (f.get("priority") or {}).get("score") or 0,
+    )
+    return (best.get("priority") or {}).get("score")
+
+
+def _first_severity(group: List[Dict[str, Any]]) -> Optional[str]:
+    return next(
+        (a["severity"] for f in group for a in f["advisories"] if a["severity"]),
+        None,
+    )
+
+
 def _cve_entry(
     group: List[Dict[str, Any]], blocked_by_package: Optional[Dict[str, str]]
 ) -> Dict[str, Any]:
     """One CVE of a package change from its findings (one per architecture)."""
     first = group[0]
-    blocks = [] if blocked_by_package else [b for b in map(_block, group) if b]
-    addressed = not blocks and blocked_by_package is None
-    best = max(
-        group,
-        key=lambda f: (f.get("priority") or {}).get("score") or 0,
-    )
+    block = _entry_block(group, blocked_by_package)
+    priority = _top_priority(group)
+    addressed = block is None
     return {
         "cve_id": first["cve_id"],
         "finding_key": first["finding_key"],
         "finding_ids": [f["id"] for f in group],
         "advisory_ids": sorted({a["id"] for f in group for a in f["advisories"]}),
-        "severity": next(
-            (a["severity"] for f in group for a in f["advisories"] if a["severity"]),
-            None,
-        ),
+        "severity": _first_severity(group),
         "fixed_version": first["package"].get("fixed_version"),
         "known_exploited": first["exploitation"]["status"] == "listed",
-        "priority": (best.get("priority") or {}).get("score"),
+        "priority": priority,
         "expected": EXPECT_FIXED if addressed else EXPECT_REMAINS,
-        "reason": (
-            None
-            if addressed
-            else (
-                blocked_by_package["message"]
-                if blocked_by_package
-                else blocks[0]["message"]
-            )
-        ),
-        "block_code": (
-            None
-            if addressed
-            else (
-                blocked_by_package["code"] if blocked_by_package else blocks[0]["code"]
-            )
-        ),
+        "reason": None if addressed else block["message"],
+        "block_code": None if addressed else block["code"],
     }
+
+
+def _group_cves(
+    group: List[Dict[str, Any]], package_block: Optional[Dict[str, str]]
+) -> List[Dict[str, Any]]:
+    """One entry per CVE of a package's findings. A package-wide block applies
+    only to CVEs whose last evaluation confirmed them."""
+    by_cve: Dict[str, List[Dict[str, Any]]] = {}
+    for f in group:
+        by_cve.setdefault(f["cve_id"] or f["finding_key"], []).append(f)
+    return [
+        _cve_entry(
+            members,
+            (
+                package_block
+                if members[0]["evaluated_verdict"] == findings.VERDICT_CONFIRMED
+                else None
+            ),
+        )
+        for members in by_cve.values()
+    ]
+
+
+def _offered_versions(confirmed: List[Dict[str, Any]]) -> Set[str]:
+    return {
+        f["package"].get("candidate_version")
+        for f in confirmed
+        if _block(f) is None and f["package"].get("candidate_version")
+    }
+
+
+def _mark_architectures_differ(cves: List[Dict[str, Any]]) -> None:
+    for entry in cves:
+        if entry["expected"] == EXPECT_FIXED:
+            entry.update(
+                expected=EXPECT_REMAINS,
+                block_code=BLOCK_ARCHITECTURES_DIFFER,
+                reason="the architectures are offered different revisions",
+            )
+
+
+def _distinct_cve_blocks(cves: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """The CVEs' block codes, each once, with the first message seen for it."""
+    blocking: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    for entry in cves:
+        if entry["block_code"] and entry["block_code"] not in seen:
+            seen.add(entry["block_code"])
+            blocking.append(
+                {"code": entry["block_code"], "message": entry["reason"] or ""}
+            )
+    return blocking
+
+
+def _host_policy_block(
+    host_policy: Dict[str, Any], package_name: str
+) -> Optional[Dict[str, str]]:
+    """Why the host's effective patch policy keeps a change from being proposed."""
+    if host_policy.get("id") is None:
+        return {
+            "code": BLOCK_NO_POLICY,
+            "message": (
+                "no effective patch policy applies to this host"
+                if host_policy.get("error") != "conflict"
+                else "more than one patch policy applies to this host at the "
+                "same tier"
+            ),
+        }
+    if not host_policy.get("enabled"):
+        return {
+            "code": BLOCK_POLICY_DISABLED,
+            "message": "the effective patch policy is disabled",
+        }
+    scope_problem = policy_scope_problem(
+        host_policy.get("scope_kind"),
+        host_policy.get("scope_packages"),
+        package_name,
+    )
+    if scope_problem is not None:
+        return {"code": BLOCK_POLICY_SCOPE, "message": scope_problem}
+    return None
+
+
+def _proposal_state(
+    confirmed: List[Dict[str, Any]],
+    item: Optional[PatchRemediationItem],
+    cves: List[Dict[str, Any]],
+    addressed: List[Dict[str, Any]],
+    host_policy: Dict[str, Any],
+    package_name: str,
+) -> Tuple[str, List[Dict[str, str]]]:
+    """``(state, blocking)`` of a package change; the first condition that applies
+    decides: no vendor lineage, work in progress, nothing addressed, policy."""
+    if not confirmed:
+        return PROPOSAL_REVIEW_ONLY, [
+            {
+                "code": BLOCK_REVIEW_ONLY,
+                "message": "a potentially vulnerable finding is review-only and "
+                "never selects a package",
+            }
+        ]
+    if item is not None:
+        return PROPOSAL_IN_PROGRESS, [
+            {
+                "code": BLOCK_IN_PROGRESS,
+                "message": f"remediation item {item.id} already covers this "
+                f"package ({item.status})",
+            }
+        ]
+    if not addressed:
+        return PROPOSAL_BLOCKED, _distinct_cve_blocks(cves)
+    block = _host_policy_block(host_policy, package_name)
+    if block is not None:
+        return PROPOSAL_BLOCKED, [block]
+    return PROPOSAL_PROPOSABLE, []
+
+
+def _awaits_fresh_evidence(
+    prior: Optional[PatchRemediationItem], finding: Dict[str, Any]
+) -> bool:
+    """Whether the host's packages have not been collected since an earlier
+    unsuccessful attempt finished."""
+    fresh_after = prior.completed_at if prior is not None else None
+    if fresh_after is None:
+        return False
+    inv = finding["evidence"]["installed"].get("observed_at")
+    observed = datetime.fromisoformat(inv.rstrip("Z")) if inv else None
+    return observed is None or observed <= fresh_after
 
 
 def _build_group(
@@ -348,115 +484,30 @@ def _build_group(
             "code": BLOCK_HELD_PACKAGE,
             "message": "the package is held on this host",
         }
-    by_cve: Dict[str, List[Dict[str, Any]]] = {}
-    for f in group:
-        by_cve.setdefault(f["cve_id"] or f["finding_key"], []).append(f)
-    cves = [
-        _cve_entry(
-            members,
-            (
-                package_block
-                if members[0]["evaluated_verdict"] == findings.VERDICT_CONFIRMED
-                else None
-            ),
-        )
-        for members in by_cve.values()
-    ]
+    cves = _group_cves(group, package_block)
     # Several architectures of one package must be offered the same revision: a
     # package is updated by name and the plan row carries one version.
-    offered_versions = {
-        f["package"].get("candidate_version")
-        for f in confirmed
-        if _block(f) is None and f["package"].get("candidate_version")
-    }
+    offered_versions = _offered_versions(confirmed)
     if len(offered_versions) > 1:
-        for entry in cves:
-            if entry["expected"] == EXPECT_FIXED:
-                entry.update(
-                    expected=EXPECT_REMAINS,
-                    block_code=BLOCK_ARCHITECTURES_DIFFER,
-                    reason="the architectures are offered different revisions",
-                )
+        _mark_architectures_differ(cves)
     addressed = [c for c in cves if c["expected"] == EXPECT_FIXED]
     first = group[0]
     host_policy = policy_cache.get(system_id)
     if host_policy is None:
         host_policy = policy_cache[system_id] = _policy_view(db, system_id)
     item = None if ignore_items else items.get(key)
-    state = PROPOSAL_PROPOSABLE
-    blocking: List[Dict[str, str]] = []
-    if not confirmed:
-        state = PROPOSAL_REVIEW_ONLY
-        blocking.append(
-            {
-                "code": BLOCK_REVIEW_ONLY,
-                "message": "a potentially vulnerable finding is review-only and "
-                "never selects a package",
-            }
-        )
-    elif item is not None:
-        state = PROPOSAL_IN_PROGRESS
-        blocking.append(
-            {
-                "code": BLOCK_IN_PROGRESS,
-                "message": f"remediation item {item.id} already covers this "
-                f"package ({item.status})",
-            }
-        )
-    elif not addressed:
-        state = PROPOSAL_BLOCKED
-        seen: Set[str] = set()
-        for entry in cves:
-            if entry["block_code"] and entry["block_code"] not in seen:
-                seen.add(entry["block_code"])
-                blocking.append(
-                    {"code": entry["block_code"], "message": entry["reason"] or ""}
-                )
-    elif host_policy.get("id") is None:
+    state, blocking = _proposal_state(
+        confirmed, item, cves, addressed, host_policy, package_name
+    )
+    if state == PROPOSAL_PROPOSABLE and _awaits_fresh_evidence(closed.get(key), first):
         state = PROPOSAL_BLOCKED
         blocking.append(
             {
-                "code": BLOCK_NO_POLICY,
-                "message": (
-                    "no effective patch policy applies to this host"
-                    if host_policy.get("error") != "conflict"
-                    else "more than one patch policy applies to this host at the "
-                    "same tier"
-                ),
+                "code": BLOCK_EVIDENCE_AFTER_FAILURE,
+                "message": "the previous attempt did not fix this package; "
+                "the host's packages have not been collected since",
             }
         )
-    elif not host_policy.get("enabled"):
-        state = PROPOSAL_BLOCKED
-        blocking.append(
-            {
-                "code": BLOCK_POLICY_DISABLED,
-                "message": "the effective patch policy is disabled",
-            }
-        )
-    else:
-        scope_problem = policy_scope_problem(
-            host_policy.get("scope_kind"),
-            host_policy.get("scope_packages"),
-            package_name,
-        )
-        if scope_problem is not None:
-            state = PROPOSAL_BLOCKED
-            blocking.append({"code": BLOCK_POLICY_SCOPE, "message": scope_problem})
-    if state == PROPOSAL_PROPOSABLE:
-        prior = closed.get(key)
-        fresh_after = prior.completed_at if prior is not None else None
-        if fresh_after is not None:
-            inv = first["evidence"]["installed"].get("observed_at")
-            observed = datetime.fromisoformat(inv.rstrip("Z")) if inv else None
-            if observed is None or observed <= fresh_after:
-                state = PROPOSAL_BLOCKED
-                blocking.append(
-                    {
-                        "code": BLOCK_EVIDENCE_AFTER_FAILURE,
-                        "message": "the previous attempt did not fix this package; "
-                        "the host's packages have not been collected since",
-                    }
-                )
     candidate = sorted(offered_versions)[0] if len(offered_versions) == 1 else None
     return {
         "system_id": system_id,
@@ -663,6 +714,99 @@ def build_proposals(
 # -- frozen plan rows -------------------------------------------------------------
 
 
+def _fixable_cves(proposal: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [c for c in proposal["cves"] if c["expected"] == EXPECT_FIXED]
+
+
+def _selection_usable(
+    proposal: Optional[Dict[str, Any]],
+    addressed: List[Dict[str, Any]],
+    wanted: Set[str],
+) -> bool:
+    """Whether a requested package may still be selected: it has a change that
+    addresses a CVE, and one of the requested CVEs when any were named."""
+    return (
+        proposal is not None
+        and proposal["state"] in (PROPOSAL_PROPOSABLE, PROPOSAL_IN_PROGRESS)
+        and bool(addressed)
+        and (not wanted or any(c["cve_id"] in wanted for c in addressed))
+    )
+
+
+def _unresolvable_row(
+    name: str,
+    proposal: Optional[Dict[str, Any]],
+    installed: Optional[str],
+    details: Dict[str, Any],
+) -> Dict[str, Any]:
+    reasons = (
+        "; ".join(b["message"] for b in proposal["blocking"])
+        if proposal is not None and proposal["blocking"]
+        else "no confirmed finding on this package is addressed by an update"
+    )
+    details["message"] = f"{name!r} is not selected: {reasons}"
+    return {
+        "package_name": name,
+        "installed_version_snapshot": installed,
+        "available_version_snapshot": None,
+        "selection_reason": plans.SELECTION_REASON_NO_AVAILABLE_UPDATE,
+        "state": plans.SELECTION_STATE_UNRESOLVABLE,
+        "details": details,
+        **plans.advisory_snapshot(None),
+    }
+
+
+def _advisory_summary(advisory: Optional[PatchAdvisory]) -> Optional[Dict[str, Any]]:
+    if not advisory:
+        return None
+    return {
+        "id": advisory.id,
+        "source_kind": advisory.source_kind,
+        "source_advisory_id": advisory.source_advisory_id,
+        "advisory_class": advisory.advisory_class,
+        "severity": advisory.severity,
+    }
+
+
+def _selected_row(
+    db: Session,
+    name: str,
+    proposal: Dict[str, Any],
+    addressed: List[Dict[str, Any]],
+    installed: Optional[str],
+    details: Dict[str, Any],
+) -> Dict[str, Any]:
+    advisory_ids = sorted({a for c in addressed for a in c["advisory_ids"]})
+    primary = (
+        db.query(PatchAdvisory)
+        .filter(PatchAdvisory.id.in_(advisory_ids))
+        .order_by(PatchAdvisory.id.asc())
+        .first()
+    )
+    details["advisory_origin"] = primary.origin if primary else None
+    details["advisory"] = _advisory_summary(primary)
+    details["remediation"]["cves"] = [
+        {
+            "cve_id": c["cve_id"],
+            "finding_key": c["finding_key"],
+            "advisory_ids": c["advisory_ids"],
+            "fixed_version": c["fixed_version"],
+            "expected": c["expected"],
+            "reason": c["reason"],
+        }
+        for c in proposal["cves"]
+    ]
+    return {
+        "package_name": name,
+        "installed_version_snapshot": installed,
+        "available_version_snapshot": proposal["candidate_version"],
+        "selection_reason": plans.SELECTION_REASON_POLICY_SECURITY_ADVISORY,
+        "state": plans.SELECTION_STATE_SELECTED,
+        "details": details,
+        **plans.advisory_snapshot(primary),
+    }
+
+
 def selection_rows(
     db: Session,
     system_id: int,
@@ -675,8 +819,6 @@ def selection_rows(
     Rows are rebuilt from current evidence for exactly the packages the request
     named, so a refresh replays the same request but never admits a package that
     no longer qualifies: that row is kept as ``unresolvable`` with the reason."""
-    from . import patch_update_plan_service as plans
-
     proposals = {
         p["package_name"]: p
         for p in build_proposals(db, {system_id}, ignore_items=True)
@@ -685,11 +827,7 @@ def selection_rows(
     for name in sorted(entry.get("packages") or {}):
         wanted = set((entry["packages"][name] or {}).get("cves") or [])
         proposal = proposals.get(name)
-        addressed = (
-            [c for c in proposal["cves"] if c["expected"] == EXPECT_FIXED]
-            if proposal is not None
-            else []
-        )
+        addressed = _fixable_cves(proposal) if proposal is not None else []
         installed = proposal["installed_version"] if proposal else None
         details: Dict[str, Any] = {
             "scope_kind": "remediation",
@@ -699,73 +837,61 @@ def selection_rows(
                 "requested_cves": sorted(wanted),
             },
         }
-        usable = (
-            proposal is not None
-            and proposal["state"] in (PROPOSAL_PROPOSABLE, PROPOSAL_IN_PROGRESS)
-            and bool(addressed)
-            and (not wanted or any(c["cve_id"] in wanted for c in addressed))
-        )
-        if not usable:
-            reasons = (
-                "; ".join(b["message"] for b in proposal["blocking"])
-                if proposal is not None and proposal["blocking"]
-                else "no confirmed finding on this package is addressed by an update"
-            )
-            details["message"] = f"{name!r} is not selected: {reasons}"
+        if _selection_usable(proposal, addressed, wanted):
             rows.append(
-                {
-                    "package_name": name,
-                    "installed_version_snapshot": installed,
-                    "available_version_snapshot": None,
-                    "selection_reason": plans.SELECTION_REASON_NO_AVAILABLE_UPDATE,
-                    "state": plans.SELECTION_STATE_UNRESOLVABLE,
-                    "details": details,
-                    **plans._advisory_snapshot(None),
-                }
+                _selected_row(db, name, proposal, addressed, installed, details)
             )
-            continue
-        advisory_ids = sorted({a for c in addressed for a in c["advisory_ids"]})
-        primary = (
-            db.query(PatchAdvisory)
-            .filter(PatchAdvisory.id.in_(advisory_ids))
-            .order_by(PatchAdvisory.id.asc())
-            .first()
-        )
-        details["advisory_origin"] = primary.origin if primary else None
-        details["advisory"] = (
-            {
-                "id": primary.id,
-                "source_kind": primary.source_kind,
-                "source_advisory_id": primary.source_advisory_id,
-                "advisory_class": primary.advisory_class,
-                "severity": primary.severity,
-            }
-            if primary
-            else None
-        )
-        details["remediation"]["cves"] = [
-            {
-                "cve_id": c["cve_id"],
-                "finding_key": c["finding_key"],
-                "advisory_ids": c["advisory_ids"],
-                "fixed_version": c["fixed_version"],
-                "expected": c["expected"],
-                "reason": c["reason"],
-            }
-            for c in proposal["cves"]
-        ]
-        rows.append(
-            {
-                "package_name": name,
-                "installed_version_snapshot": installed,
-                "available_version_snapshot": proposal["candidate_version"],
-                "selection_reason": plans.SELECTION_REASON_POLICY_SECURITY_ADVISORY,
-                "state": plans.SELECTION_STATE_SELECTED,
-                "details": details,
-                **plans._advisory_snapshot(primary),
-            }
-        )
+        else:
+            rows.append(_unresolvable_row(name, proposal, installed, details))
     return rows
+
+
+def _unaddressed_blockers(
+    expected: Set[str], proposal: Dict[str, Any]
+) -> List[Dict[str, str]]:
+    """One blocker for each CVE the row expects to fix that the change as it is
+    now no longer addresses, in CVE order."""
+    current = {c["cve_id"]: c for c in _fixable_cves(proposal)}
+    blockers: List[Dict[str, str]] = []
+    for cve in sorted(expected - set(current)):
+        entry = next((c for c in proposal["cves"] if c["cve_id"] == cve), None)
+        blockers.append(
+            {
+                "code": (entry or {}).get("block_code") or "no_longer_addressed",
+                "message": (
+                    f"{cve} is no longer addressed by the update: "
+                    + ((entry or {}).get("reason") or "the finding is gone")
+                ),
+            }
+        )
+    return blockers
+
+
+def _approved_change_blockers(
+    selected: PatchUpdatePlanSelectedPackage,
+    proposal: Dict[str, Any],
+    expected: Set[str],
+) -> List[Dict[str, str]]:
+    """How the change as it is now differs from the approved row. A changed
+    candidate and an empty expectation are reported only when nothing earlier
+    already blocks."""
+    blockers = _unaddressed_blockers(expected, proposal)
+    if (
+        not blockers
+        and selected.available_version_snapshot
+        and proposal["candidate_version"] != selected.available_version_snapshot
+    ):
+        blockers.append(
+            {
+                "code": "candidate_changed",
+                "message": "the candidate the host's repositories offer is "
+                f"{proposal['candidate_version']}, not the approved "
+                f"{selected.available_version_snapshot}",
+            }
+        )
+    if not blockers and not expected:
+        blockers.append({"code": "nothing_expected", "message": "the row fixes no CVE"})
+    return blockers
 
 
 def revalidate_row(
@@ -786,7 +912,6 @@ def revalidate_row(
         for p in build_proposals(db, {system.id}, ignore_items=True)
     }
     proposal = proposals.get(selected.package_name)
-    blockers: List[Dict[str, str]] = []
     if proposal is None:
         return [
             {
@@ -795,41 +920,152 @@ def revalidate_row(
                 "nothing left to remediate",
             }
         ]
-    current = {
-        c["cve_id"]: c for c in proposal["cves"] if c["expected"] == EXPECT_FIXED
-    }
-    for cve in sorted(expected - set(current)):
-        entry = next((c for c in proposal["cves"] if c["cve_id"] == cve), None)
-        blockers.append(
-            {
-                "code": (entry or {}).get("block_code") or "no_longer_addressed",
-                "message": (
-                    f"{cve} is no longer addressed by the update: "
-                    + ((entry or {}).get("reason") or "the finding is gone")
-                ),
-            }
-        )
-    if (
-        not blockers
-        and selected.available_version_snapshot
-        and proposal["candidate_version"] != selected.available_version_snapshot
-    ):
-        blockers.append(
-            {
-                "code": "candidate_changed",
-                "message": "the candidate the host's repositories offer is "
-                f"{proposal['candidate_version']}, not the approved "
-                f"{selected.available_version_snapshot}",
-            }
-        )
-    if not blockers and not expected:
-        blockers.append({"code": "nothing_expected", "message": "the row fixes no CVE"})
+    blockers = _approved_change_blockers(selected, proposal, expected)
     blockers.extend(_policy_blockers(db, selected, proposal))
     return blockers
 
 
 def _identity_blocker(code: str, message: str) -> Dict[str, str]:
     return {"code": code, "message": message}
+
+
+def _architecture_set_blockers(
+    current: Dict[Any, Dict[str, Any]], by_arch: Dict[Any, Dict[str, Any]]
+) -> List[Dict[str, str]]:
+    """Architectures that appeared since approval, then those that went away."""
+    blockers: List[Dict[str, str]] = []
+    for arch in sorted(set(current) - set(by_arch), key=str):
+        blockers.append(
+            _identity_blocker(
+                candidates.BLOCK_IDENTITY_ADDED,
+                f"the inventory now offers an update for {arch or 'an unnamed architecture'} that was not approved",
+            )
+        )
+    for arch in sorted(set(by_arch) - set(current), key=str):
+        blockers.append(
+            _identity_blocker(
+                candidates.BLOCK_IDENTITY_MISSING,
+                f"the approved update for {arch or 'an unnamed architecture'} is no longer offered",
+            )
+        )
+    return blockers
+
+
+def _listing_blocker(view: Dict[str, Any], label: str) -> Optional[Dict[str, str]]:
+    if view["metadata"]["state"] == candidates.METADATA_FRESH:
+        return None
+    return _identity_blocker(
+        {
+            candidates.METADATA_UNVERIFIED: candidates.BLOCK_UNVERIFIED,
+            candidates.METADATA_MISSING: candidates.BLOCK_MISSING,
+        }.get(view["metadata"]["state"], candidates.BLOCK_STALE),
+        f"the listing for {label} is not current: "
+        f"{view['metadata']['detail'] or view['metadata']['state']}",
+    )
+
+
+def _offer_changed(
+    view: Dict[str, Any], snapshot: Dict[str, Any], version: str
+) -> bool:
+    return (
+        view["offered_version"] != version
+        or snapshot.get("offered_version") != version
+        or view["offered_epoch"] != snapshot.get("offered_epoch")
+        or view["offered_architecture"] != snapshot.get("offered_architecture")
+    )
+
+
+def _revision_blockers(
+    view: Dict[str, Any], snapshot: Dict[str, Any], version: str, label: str
+) -> List[Dict[str, str]]:
+    """How one architecture's installed and offered revisions now differ from the
+    approved identity, and whether the offer is still newer."""
+    blockers: List[Dict[str, str]] = []
+    if view["installed_version"] != snapshot.get("installed_version") or view[
+        "installed_epoch"
+    ] != snapshot.get("installed_epoch"):
+        blockers.append(
+            _identity_blocker(
+                candidates.BLOCK_INSTALLED_CHANGED,
+                f"the installed revision or epoch of {label} changed since approval",
+            )
+        )
+    if _offer_changed(view, snapshot, version):
+        blockers.append(
+            _identity_blocker(
+                candidates.BLOCK_CHANGED,
+                f"the candidate offered for {label} is not the approved "
+                f"revision {version}",
+            )
+        )
+    order = candidates.native_order_blocker(
+        view["package_manager"],
+        view["installed_version"],
+        view["installed_epoch"],
+        view["offered_version"],
+        view["offered_epoch"],
+    )
+    if order is not None:
+        blockers.append(order)
+    return blockers
+
+
+def _view_blockers(
+    view: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    version: str,
+    label: str,
+    *,
+    package_held: bool,
+) -> List[Dict[str, str]]:
+    """Blockers for one approved architecture against its current inventory view.
+    A per-architecture hold is reported only when no package-wide hold was."""
+    blockers: List[Dict[str, str]] = []
+    if view["held"] and not package_held:
+        blockers.append(_identity_blocker(candidates.BLOCK_HELD, f"{label} is held"))
+    listing = _listing_blocker(view, label)
+    if listing is not None:
+        blockers.append(listing)
+    blockers.extend(_revision_blockers(view, snapshot, version, label))
+    return blockers
+
+
+def _approved_specs(
+    package_name: str,
+    version: str,
+    current: Dict[Any, Dict[str, Any]],
+    by_arch: Dict[Any, Dict[str, Any]],
+    *,
+    package_held: bool,
+) -> Tuple[List[Dict[str, str]], List[Tuple[str, str]]]:
+    """``(blockers, specs)`` over the approved architectures still offered."""
+    blockers: List[Dict[str, str]] = []
+    specs: List[Tuple[str, str]] = []
+    for arch, snapshot in sorted(by_arch.items(), key=lambda kv: str(kv[0])):
+        view = current.get(arch)
+        if view is None:
+            continue
+        label = arch or "unnamed"
+        blockers.extend(
+            _view_blockers(view, snapshot, version, label, package_held=package_held)
+        )
+        spec = candidates.install_spec(
+            snapshot.get("package_manager") or view["package_manager"] or "",
+            package_name,
+            version,
+            snapshot,
+        )
+        if spec is None:
+            blockers.append(
+                _identity_blocker(
+                    candidates.BLOCK_IDENTITY,
+                    f"the architecture or epoch of {label} is not recorded; "
+                    "scan the host again",
+                )
+            )
+        else:
+            specs.append(spec)
+    return blockers, specs
 
 
 def revalidate_identities(
@@ -847,7 +1083,6 @@ def revalidate_identities(
     details = selected.details or {}
     version = selected.available_version_snapshot
     approved = details.get("candidates") or []
-    blockers: List[Dict[str, str]] = []
     if not approved or not version:
         return (
             [
@@ -863,20 +1098,7 @@ def revalidate_identities(
     )
     current = {v["architecture"]: v for v in views}
     by_arch = {a.get("package_architecture"): a for a in approved}
-    for arch in sorted(set(current) - set(by_arch), key=str):
-        blockers.append(
-            _identity_blocker(
-                candidates.BLOCK_IDENTITY_ADDED,
-                f"the inventory now offers an update for {arch or 'an unnamed architecture'} that was not approved",
-            )
-        )
-    for arch in sorted(set(by_arch) - set(current), key=str):
-        blockers.append(
-            _identity_blocker(
-                candidates.BLOCK_IDENTITY_MISSING,
-                f"the approved update for {arch or 'an unnamed architecture'} is no longer offered",
-            )
-        )
+    blockers = _architecture_set_blockers(current, by_arch)
     held = (
         db.query(Package.id)
         .filter(
@@ -890,74 +1112,14 @@ def revalidate_identities(
         blockers.append(
             _identity_blocker(candidates.BLOCK_HELD, "the package is held on this host")
         )
-    specs: List[Tuple[str, str]] = []
-    for arch, snapshot in sorted(by_arch.items(), key=lambda kv: str(kv[0])):
-        view = current.get(arch)
-        if view is None:
-            continue
-        label = arch or "unnamed"
-        if view["held"] and held is None:
-            blockers.append(
-                _identity_blocker(candidates.BLOCK_HELD, f"{label} is held")
-            )
-        if view["metadata"]["state"] != candidates.METADATA_FRESH:
-            blockers.append(
-                _identity_blocker(
-                    {
-                        candidates.METADATA_UNVERIFIED: candidates.BLOCK_UNVERIFIED,
-                        candidates.METADATA_MISSING: candidates.BLOCK_MISSING,
-                    }.get(view["metadata"]["state"], candidates.BLOCK_STALE),
-                    f"the listing for {label} is not current: "
-                    f"{view['metadata']['detail'] or view['metadata']['state']}",
-                )
-            )
-        if view["installed_version"] != snapshot.get("installed_version") or view[
-            "installed_epoch"
-        ] != snapshot.get("installed_epoch"):
-            blockers.append(
-                _identity_blocker(
-                    candidates.BLOCK_INSTALLED_CHANGED,
-                    f"the installed revision or epoch of {label} changed since approval",
-                )
-            )
-        if (
-            view["offered_version"] != version
-            or snapshot.get("offered_version") != version
-            or view["offered_epoch"] != snapshot.get("offered_epoch")
-            or view["offered_architecture"] != snapshot.get("offered_architecture")
-        ):
-            blockers.append(
-                _identity_blocker(
-                    candidates.BLOCK_CHANGED,
-                    f"the candidate offered for {label} is not the approved "
-                    f"revision {version}",
-                )
-            )
-        order = candidates.native_order_blocker(
-            view["package_manager"],
-            view["installed_version"],
-            view["installed_epoch"],
-            view["offered_version"],
-            view["offered_epoch"],
-        )
-        if order is not None:
-            blockers.append(order)
-        spec = candidates.install_spec(
-            snapshot.get("package_manager") or view["package_manager"] or "",
-            selected.package_name,
-            version,
-            snapshot,
-        )
-        if spec is None:
-            blockers.append(
-                _identity_blocker(
-                    candidates.BLOCK_IDENTITY,
-                    f"the architecture or epoch of {label} is not recorded; "
-                    "scan the host again",
-                )
-            )
-        else:
-            specs.append(spec)
+    arch_blockers, specs = _approved_specs(
+        selected.package_name,
+        version,
+        current,
+        by_arch,
+        package_held=held is not None,
+    )
+    blockers.extend(arch_blockers)
     unique: List[Dict[str, str]] = []
     for blocker in blockers:
         if blocker not in unique:
@@ -1290,6 +1452,125 @@ def stage_proposals(
     return result
 
 
+def _new_item(
+    proposal: Dict[str, Any],
+    *,
+    policy_id: int,
+    origin: str,
+    actor: Optional[Any],
+    actor_id: Optional[int],
+    rule: Optional[Any],
+    rule_ids: List[int],
+    rationale: Optional[Dict[str, Any]],
+) -> PatchRemediationItem:
+    """The staged item that claims one proposal's host and package."""
+    return PatchRemediationItem(
+        system_id=proposal["system_id"],
+        package_name=proposal["package_name"],
+        status=ITEM_STAGED,
+        origin=origin,
+        rule_ids=rule_ids,
+        actor_user_id=actor_id,
+        actor_username=getattr(actor, "username", None),
+        installed_version=proposal["installed_version"],
+        candidate_version=proposal["candidate_version"],
+        cves=_cve_rows(proposal),
+        rationale={
+            **(rationale or {}),
+            # Only this host's own triggering CVEs, never the rule-wide
+            # set across hosts.
+            **(
+                {"matched_cves": sorted(proposal["triggers"])}
+                if rule is not None and proposal.get("triggers") is not None
+                else {}
+            ),
+            "origin": origin,
+            "rule_ids": rule_ids,
+            "policy_id": policy_id,
+            "candidate_version": proposal["candidate_version"],
+            "evidence": proposal["evidence"],
+        },
+        last_evaluated_at=datetime.utcnow(),
+    )
+
+
+def _reserve(db: Session, item: PatchRemediationItem) -> bool:
+    """Claim the item's host and package inside a savepoint; ``False`` when
+    another writer holds the claim, leaving the outer transaction usable."""
+    try:
+        with db.begin_nested():
+            db.add(item)
+            db.flush()
+    except IntegrityError:
+        return False
+    return True
+
+
+def _requested_hosts(
+    reserved: List[Tuple[Dict[str, Any], PatchRemediationItem]],
+) -> Dict[str, Any]:
+    """The plan request: per host, each reserved package and the CVEs it fixes."""
+    hosts: Dict[str, Any] = {}
+    for p, _item in reserved:
+        hosts.setdefault(str(p["system_id"]), {"packages": {}})["packages"][
+            p["package_name"]
+        ] = {"cves": [c["cve_id"] for c in _fixable_cves(p)]}
+    return hosts
+
+
+def _bind_to_plan(
+    db: Session,
+    plan: PatchUpdatePlan,
+    reserved: List[Tuple[Dict[str, Any], PatchRemediationItem]],
+) -> None:
+    plan_hosts = {
+        h.system_id: h
+        for h in db.query(PatchUpdatePlanHost).filter(
+            PatchUpdatePlanHost.plan_id == plan.id
+        )
+    }
+    for p, item in reserved:
+        _bind_item(db, item, plan, plan_hosts.get(p["system_id"]))
+
+
+def _skip_lost(
+    db: Session,
+    lost: List[Tuple[Dict[str, Any], Optional[PatchRemediationItem]]],
+    rule: Optional[Any],
+) -> List[Dict[str, Any]]:
+    """Skip entries for claims another writer won, recording the rule behind the
+    winning item."""
+    skipped: List[Dict[str, Any]] = []
+    for p, existing in lost:
+        if existing is not None and rule is not None:
+            attach_rule(db, existing, rule.id)
+        skipped.append(_skip(p, BLOCK_IN_PROGRESS, existing.id if existing else None))
+    return skipped
+
+
+def _announce_staged(
+    reserved: List[Tuple[Dict[str, Any], PatchRemediationItem]],
+    plan: Optional[PatchUpdatePlan],
+    *,
+    actor: Optional[Any],
+    actor_id: Optional[int],
+    actor_ip: Optional[str],
+) -> List[PatchRemediationItem]:
+    """Audit each committed item as staged and return the items."""
+    items: List[PatchRemediationItem] = []
+    for _p, item in reserved:
+        items.append(item)
+        _emit(
+            AUDIT_STAGED,
+            item,
+            actor_user_id=actor_id,
+            actor_username=getattr(actor, "username", None),
+            actor_ip=actor_ip,
+            context={"plan_state": plan.state if plan is not None else None},
+        )
+    return items
+
+
 def _stage_policy_group(
     db: Session,
     policy_id: int,
@@ -1306,8 +1587,6 @@ def _stage_policy_group(
     reboot_window_id: Optional[int],
     scheduled_start_at: Optional[datetime],
 ) -> Dict[str, Any]:
-    from . import patch_update_plan_service as plans
-
     rule_ids = [rule.id] if rule is not None else []
     actor_id = getattr(actor, "id", None)
     out: Dict[str, Any] = {"plan": None, "items": [], "skipped": []}
@@ -1316,54 +1595,24 @@ def _stage_policy_group(
     emits: List[Any] = []
     try:
         for p in group:
-            item = PatchRemediationItem(
-                system_id=p["system_id"],
-                package_name=p["package_name"],
-                status=ITEM_STAGED,
+            item = _new_item(
+                p,
+                policy_id=policy_id,
                 origin=origin,
+                actor=actor,
+                actor_id=actor_id,
+                rule=rule,
                 rule_ids=rule_ids,
-                actor_user_id=actor_id,
-                actor_username=getattr(actor, "username", None),
-                installed_version=p["installed_version"],
-                candidate_version=p["candidate_version"],
-                cves=_cve_rows(p),
-                rationale={
-                    **(rationale or {}),
-                    # Only this host's own triggering CVEs, never the rule-wide
-                    # set across hosts.
-                    **(
-                        {"matched_cves": sorted(p["triggers"])}
-                        if rule is not None and p.get("triggers") is not None
-                        else {}
-                    ),
-                    "origin": origin,
-                    "rule_ids": rule_ids,
-                    "policy_id": policy_id,
-                    "candidate_version": p["candidate_version"],
-                    "evidence": p["evidence"],
-                },
-                last_evaluated_at=datetime.utcnow(),
+                rationale=rationale,
             )
-            try:
-                with db.begin_nested():
-                    db.add(item)
-                    db.flush()
-            except IntegrityError:
+            if _reserve(db, item):
+                reserved.append((p, item))
+            else:
                 lost.append((p, active_item(db, p["system_id"], p["package_name"])))
-                continue
-            reserved.append((p, item))
         plan = None
         if reserved:
             label = f"rule {rule.name}" if rule is not None else "operator selection"
-            hosts: Dict[str, Any] = {}
-            for p, _item in reserved:
-                hosts.setdefault(str(p["system_id"]), {"packages": {}})["packages"][
-                    p["package_name"]
-                ] = {
-                    "cves": [
-                        c["cve_id"] for c in p["cves"] if c["expected"] == EXPECT_FIXED
-                    ]
-                }
+            hosts = _requested_hosts(reserved)
             plan = plans.create_plan(
                 db,
                 actor_user_id=actor_id,
@@ -1384,38 +1633,36 @@ def _stage_policy_group(
                 },
                 after_commit=emits,
             )
-            plan_hosts = {
-                h.system_id: h
-                for h in db.query(PatchUpdatePlanHost).filter(
-                    PatchUpdatePlanHost.plan_id == plan.id
-                )
-            }
-            for p, item in reserved:
-                _bind_item(db, item, plan, plan_hosts.get(p["system_id"]))
+            _bind_to_plan(db, plan, reserved)
         db.commit()
     except Exception:
         db.rollback()
         raise
     for emit in emits:
         emit()
-    for p, existing in lost:
-        if existing is not None and rule is not None:
-            attach_rule(db, existing, rule.id)
-        out["skipped"].append(
-            _skip(p, BLOCK_IN_PROGRESS, existing.id if existing else None)
-        )
+    out["skipped"] = _skip_lost(db, lost, rule)
     out["plan"] = plan if reserved else None
-    for _p, item in reserved:
-        out["items"].append(item)
-        _emit(
-            AUDIT_STAGED,
-            item,
-            actor_user_id=actor_id,
-            actor_username=getattr(actor, "username", None),
-            actor_ip=actor_ip,
-            context={"plan_state": plan.state if plan is not None else None},
-        )
+    out["items"] = _announce_staged(
+        reserved, plan, actor=actor, actor_id=actor_id, actor_ip=actor_ip
+    )
     return out
+
+
+def _frozen_row(
+    db: Session, plan_host_id: Optional[int], package_name: str
+) -> Optional[PatchUpdatePlanSelectedPackage]:
+    """The selection row a plan host froze for a package. ``None`` for the plan
+    host means there is none, and nothing is queried; every id is queried."""
+    if plan_host_id is None:
+        return None
+    return (
+        db.query(PatchUpdatePlanSelectedPackage)
+        .filter(
+            PatchUpdatePlanSelectedPackage.plan_host_id == plan_host_id,
+            PatchUpdatePlanSelectedPackage.package_name == package_name,
+        )
+        .first()
+    )
 
 
 def _bind_item(
@@ -1429,16 +1676,7 @@ def _bind_item(
     with the reason instead of waiting for work that cannot run."""
     item.plan_id = plan.id
     item.plan_host_id = host.id if host is not None else None
-    selected = (
-        db.query(PatchUpdatePlanSelectedPackage)
-        .filter(
-            PatchUpdatePlanSelectedPackage.plan_host_id == host.id,
-            PatchUpdatePlanSelectedPackage.package_name == item.package_name,
-        )
-        .first()
-        if host is not None
-        else None
-    )
+    selected = _frozen_row(db, host.id if host is not None else None, item.package_name)
     if selected is None or selected.state != "selected":
         item.status = ITEM_HELD
         item.waiting = {
@@ -1455,6 +1693,47 @@ def _bind_item(
             + ", ".join(str(r.get("code")) for r in (plan.block_reasons or [])),
             "resume": "operator",
         }
+
+
+def _hold_lost_binding(
+    item: PatchRemediationItem, selected: Optional[PatchUpdatePlanSelectedPackage]
+) -> None:
+    item.status = ITEM_HELD
+    item.waiting = {
+        "code": "binding_lost",
+        "message": "the refreshed plan no longer selects this package"
+        + (
+            ": " + str((selected.details or {}).get("message"))
+            if selected is not None and (selected.details or {}).get("message")
+            else ""
+        ),
+        "resume": "operator",
+    }
+
+
+def _adopt_refreshed_row(
+    item: PatchRemediationItem, selected: PatchUpdatePlanSelectedPackage
+) -> None:
+    """Take the identities the refreshed row froze and release a binding hold."""
+    item.installed_version = selected.installed_version_snapshot
+    item.candidate_version = selected.available_version_snapshot
+    frozen = ((selected.details or {}).get("remediation") or {}).get("cves")
+    if frozen:
+        earlier = {c.get("cve_id"): c for c in item.cves or []}
+        item.cves = [
+            {
+                **earlier.get(c["cve_id"], {}),
+                **c,
+                "outcome": (
+                    OUTCOME_PENDING if c.get("expected") == EXPECT_FIXED else None
+                ),
+            }
+            for c in frozen
+        ]
+    if (item.waiting or {}).get("code") == "binding_lost":
+        item.waiting = None
+    if item.status == ITEM_HELD:
+        item.status = ITEM_STAGED
 
 
 def rebind_after_refresh(db: Session, plan: PatchUpdatePlan) -> None:
@@ -1483,48 +1762,13 @@ def rebind_after_refresh(db: Session, plan: PatchUpdatePlan) -> None:
     for item in items:
         host = hosts.get(item.system_id)
         item.plan_host_id = host.id if host is not None else None
-        selected = (
-            db.query(PatchUpdatePlanSelectedPackage)
-            .filter(
-                PatchUpdatePlanSelectedPackage.plan_host_id == host.id,
-                PatchUpdatePlanSelectedPackage.package_name == item.package_name,
-            )
-            .first()
-            if host is not None
-            else None
+        selected = _frozen_row(
+            db, host.id if host is not None else None, item.package_name
         )
         if selected is None or selected.state != "selected":
-            item.status = ITEM_HELD
-            item.waiting = {
-                "code": "binding_lost",
-                "message": "the refreshed plan no longer selects this package"
-                + (
-                    ": " + str((selected.details or {}).get("message"))
-                    if selected is not None and (selected.details or {}).get("message")
-                    else ""
-                ),
-                "resume": "operator",
-            }
-            continue
-        item.installed_version = selected.installed_version_snapshot
-        item.candidate_version = selected.available_version_snapshot
-        frozen = ((selected.details or {}).get("remediation") or {}).get("cves")
-        if frozen:
-            earlier = {c.get("cve_id"): c for c in item.cves or []}
-            item.cves = [
-                {
-                    **earlier.get(c["cve_id"], {}),
-                    **c,
-                    "outcome": (
-                        OUTCOME_PENDING if c.get("expected") == EXPECT_FIXED else None
-                    ),
-                }
-                for c in frozen
-            ]
-        if (item.waiting or {}).get("code") == "binding_lost":
-            item.waiting = None
-        if item.status == ITEM_HELD:
-            item.status = ITEM_STAGED
+            _hold_lost_binding(item, selected)
+        else:
+            _adopt_refreshed_row(item, selected)
     db.flush()
 
 
@@ -1588,6 +1832,79 @@ def _native_order(
         return None, "a version cannot be read by the package manager"
 
 
+def _arch_package(
+    db: Session, system_id: int, package_name: str, arch: Optional[str]
+) -> Optional[Package]:
+    """The host's inventory row for that exact architecture."""
+    query = db.query(Package).filter(
+        Package.system_id == system_id, Package.name == package_name
+    )
+    query = query.filter(
+        Package.architecture == arch
+        if arch is not None
+        else Package.architecture.is_(None)
+    )
+    return query.first()
+
+
+def _identity_entry(
+    db: Session,
+    system_id: int,
+    package_name: str,
+    ident: Dict[str, Any],
+    since: datetime,
+) -> Dict[str, Any]:
+    """One approved identity judged against the inventory collected after
+    ``since``."""
+    arch = ident.get("package_architecture")
+    manager = ident.get("package_manager")
+    scheme = _scheme_for_manager(manager)
+    package = _arch_package(db, system_id, package_name, arch)
+    entry: Dict[str, Any] = {
+        "architecture": arch,
+        "state": EVIDENCE_UNKNOWN,
+        "manager": manager,
+        "required": {
+            "version": ident.get("offered_version"),
+            "epoch": ident.get("offered_epoch"),
+        },
+    }
+    if package is None:
+        entry["reason"] = "the package is not in the host's inventory"
+    elif package.last_audited is None or package.last_audited <= since:
+        entry["reason"] = "the host's packages have not been collected since the run"
+    elif scheme is None:
+        entry["reason"] = "the package manager has no native ordering here"
+    else:
+        entry["installed"] = {
+            "version": package.installed_version,
+            "epoch": package.epoch,
+        }
+        order, why = _native_order(
+            scheme,
+            manager,
+            package.installed_version,
+            package.epoch,
+            ident.get("offered_version"),
+            ident.get("offered_epoch"),
+        )
+        if order is None:
+            entry["reason"] = why
+        else:
+            entry["state"] = EVIDENCE_MET if order >= 0 else EVIDENCE_UNMET
+    return entry
+
+
+def _combined_state(states: List[str]) -> str:
+    """``met`` only when every state is, ``unmet`` only when all are known and
+    one is not met, otherwise ``unknown``."""
+    if states and all(x == EVIDENCE_MET for x in states):
+        return EVIDENCE_MET
+    if states and EVIDENCE_UNKNOWN not in states:
+        return EVIDENCE_UNMET
+    return EVIDENCE_UNKNOWN
+
+
 def identity_evidence(
     db: Session,
     system_id: int,
@@ -1618,59 +1935,11 @@ def identity_evidence(
         return result
     states: List[str] = []
     for ident in identities:
-        arch = ident.get("package_architecture")
-        manager = ident.get("package_manager")
-        scheme = _scheme_for_manager(manager)
-        query = db.query(Package).filter(
-            Package.system_id == system_id, Package.name == package_name
-        )
-        query = query.filter(
-            Package.architecture == arch
-            if arch is not None
-            else Package.architecture.is_(None)
-        )
-        package = query.first()
-        entry: Dict[str, Any] = {
-            "architecture": arch,
-            "state": EVIDENCE_UNKNOWN,
-            "manager": manager,
-            "required": {
-                "version": ident.get("offered_version"),
-                "epoch": ident.get("offered_epoch"),
-            },
-        }
-        if package is None:
-            entry["reason"] = "the package is not in the host's inventory"
-        elif package.last_audited is None or package.last_audited <= since:
-            entry["reason"] = (
-                "the host's packages have not been collected since the run"
-            )
-        elif scheme is None:
-            entry["reason"] = "the package manager has no native ordering here"
-        else:
-            entry["installed"] = {
-                "version": package.installed_version,
-                "epoch": package.epoch,
-            }
-            order, why = _native_order(
-                scheme,
-                manager,
-                package.installed_version,
-                package.epoch,
-                ident.get("offered_version"),
-                ident.get("offered_epoch"),
-            )
-            if order is None:
-                entry["reason"] = why
-            else:
-                entry["state"] = EVIDENCE_MET if order >= 0 else EVIDENCE_UNMET
+        entry = _identity_entry(db, system_id, package_name, ident, since)
         states.append(entry["state"])
         result["architectures"].append(entry)
-    if states and all(x == EVIDENCE_MET for x in states):
-        result["state"] = EVIDENCE_MET
-    elif states and EVIDENCE_UNKNOWN not in states:
-        result["state"] = EVIDENCE_UNMET
-    else:
+    result["state"] = _combined_state(states)
+    if result["state"] == EVIDENCE_UNKNOWN:
         result["reason"] = next(
             (
                 a["reason"]
@@ -1680,6 +1949,28 @@ def identity_evidence(
             None,
         )
     return result
+
+
+def _entry_threshold(
+    entry: Dict[str, Any], fixed_version: str
+) -> Tuple[str, Optional[str]]:
+    """``(state, reason)`` of one architecture's installed identity against a
+    fixed version; the reason is given only for ``unknown``."""
+    installed = entry.get("installed")
+    scheme = _scheme_for_manager(entry.get("manager"))
+    if installed is None or scheme is None:
+        return EVIDENCE_UNKNOWN, entry.get("reason")
+    order, why = _native_order(
+        scheme,
+        entry.get("manager"),
+        installed["version"],
+        installed.get("epoch"),
+        fixed_version,
+        (entry.get("required") or {}).get("epoch"),
+    )
+    if order is None:
+        return EVIDENCE_UNKNOWN, why
+    return (EVIDENCE_MET if order >= 0 else EVIDENCE_UNMET), None
 
 
 def threshold_evidence(
@@ -1702,30 +1993,108 @@ def threshold_evidence(
         return out
     states: List[str] = []
     for entry in entries:
-        installed = entry.get("installed")
-        scheme = _scheme_for_manager(entry.get("manager"))
-        if installed is None or scheme is None:
-            states.append(EVIDENCE_UNKNOWN)
-            out["reason"] = out["reason"] or entry.get("reason")
-            continue
-        order, why = _native_order(
-            scheme,
-            entry.get("manager"),
-            installed["version"],
-            installed.get("epoch"),
-            fixed_version,
-            (entry.get("required") or {}).get("epoch"),
-        )
-        if order is None:
-            states.append(EVIDENCE_UNKNOWN)
+        state, why = _entry_threshold(entry, fixed_version)
+        states.append(state)
+        if state == EVIDENCE_UNKNOWN:
             out["reason"] = out["reason"] or why
-        else:
-            states.append(EVIDENCE_MET if order >= 0 else EVIDENCE_UNMET)
-    if states and all(x == EVIDENCE_MET for x in states):
-        out["state"] = EVIDENCE_MET
-    elif states and EVIDENCE_UNKNOWN not in states:
-        out["state"] = EVIDENCE_UNMET
+    out["state"] = _combined_state(states)
     return out
+
+
+def _pending(reason: str) -> Dict[str, Any]:
+    return {"outcome": OUTCOME_PENDING, "pending_reason": reason}
+
+
+def _partial_install_outcome(
+    package_name: str, found: Dict[str, Any]
+) -> Dict[str, Any]:
+    """A failed run whose later inventory shows the CVE's own fixed version
+    installed on every approved architecture: a partial install reached it. A
+    kernel is fixed only once the running kernel is shown to be the fixed one,
+    from evidence collected after the run."""
+    kernel = (found.get("activation") or {}).get("kernel")
+    if patch_activation.is_kernel_package(package_name) and (
+        kernel is None or kernel.get("state") != patch_activation.ACTIVE
+    ):
+        pending = (
+            kernel is not None
+            and kernel.get("state") == patch_activation.REBOOT_PENDING
+        )
+        return {
+            "outcome": OUTCOME_REBOOT_PENDING if pending else OUTCOME_PENDING,
+            "pending_reason": (
+                "the fixed kernel is installed but an older one is "
+                "still running; a reboot is pending"
+                if pending
+                else "the fixed kernel is installed but the running "
+                "kernel could not be shown to be it: "
+                + str((kernel or {}).get("reason") or "no evidence")
+            ),
+        }
+    return {
+        "outcome": OUTCOME_VERIFIED_FIXED,
+        "note": (
+            "installed by an attempt that did not complete; the "
+            "installed revision meets this CVE's fixed version"
+        ),
+    }
+
+
+def _fixed_finding_outcome(
+    item: PatchRemediationItem, found: Dict[str, Any], status: str
+) -> Dict[str, Any]:
+    """The result when the threshold is met and the finding reads fixed."""
+    if status == findings.REMEDIATION_REBOOT_PENDING:
+        return {"outcome": OUTCOME_REBOOT_PENDING}
+    if status == findings.REMEDIATION_VERIFIED_FIXED:
+        return {"outcome": OUTCOME_VERIFIED_FIXED}
+    if status == findings.REMEDIATION_FAILED:
+        return _partial_install_outcome(item.package_name, found)
+    return _pending(
+        found["remediation"].get("reason")
+        or "the run could not be tied to this finding yet"
+    )
+
+
+def _open_finding_outcome(status: str) -> Dict[str, Any]:
+    """The result when the threshold is met but the finding is not yet fixed."""
+    if status == findings.REMEDIATION_STILL_AFFECTED:
+        return {"outcome": OUTCOME_STILL_AFFECTED}
+    if status == findings.REMEDIATION_FAILED:
+        return {"outcome": OUTCOME_FAILED}
+    return _pending(
+        "the installed revision meets this CVE's fixed version but the "
+        "current evaluation does not yet agree"
+    )
+
+
+def _expected_outcome(
+    item: PatchRemediationItem,
+    found: Optional[Dict[str, Any]],
+    own: Dict[str, Any],
+    evidence: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """The row fields that record the result of a CVE expected to be fixed, from
+    its current finding and its own threshold evidence."""
+    if found is None:
+        return _pending("no current finding for this CVE, so a fix cannot be shown")
+    if own["state"] == EVIDENCE_UNKNOWN:
+        return _pending(
+            own["reason"]
+            or (evidence or {}).get("reason")
+            or "the installed identities have not been confirmed after the run"
+        )
+    if own["state"] == EVIDENCE_UNMET:
+        if found["verdict"] == findings.VERDICT_FIXED:
+            return _pending(
+                "the finding reads fixed but an installed identity is below "
+                "this CVE's fixed version"
+            )
+        return {"outcome": OUTCOME_STILL_AFFECTED}
+    status = found["remediation"]["status"]
+    if found["verdict"] == findings.VERDICT_FIXED:
+        return _fixed_finding_outcome(item, found, status)
+    return _open_finding_outcome(status)
 
 
 def _per_cve_outcomes(
@@ -1750,81 +2119,7 @@ def _per_cve_outcomes(
         found = by_key.get(c.get("finding_key") or "")
         own = threshold_evidence(evidence or {}, c.get("fixed_version"))
         row["threshold"] = own["state"]
-        if found is None:
-            row["outcome"] = OUTCOME_PENDING
-            row["pending_reason"] = (
-                "no current finding for this CVE, so a fix cannot be shown"
-            )
-        elif own["state"] == EVIDENCE_UNKNOWN:
-            row["outcome"] = OUTCOME_PENDING
-            row["pending_reason"] = (
-                own["reason"]
-                or (evidence or {}).get("reason")
-                or "the installed identities have not been confirmed after the run"
-            )
-        elif own["state"] == EVIDENCE_UNMET:
-            if found["verdict"] == findings.VERDICT_FIXED:
-                row["outcome"] = OUTCOME_PENDING
-                row["pending_reason"] = (
-                    "the finding reads fixed but an installed identity is below "
-                    "this CVE's fixed version"
-                )
-            else:
-                row["outcome"] = OUTCOME_STILL_AFFECTED
-        else:
-            status = found["remediation"]["status"]
-            if found["verdict"] == findings.VERDICT_FIXED:
-                if status == findings.REMEDIATION_REBOOT_PENDING:
-                    row["outcome"] = OUTCOME_REBOOT_PENDING
-                elif status == findings.REMEDIATION_VERIFIED_FIXED:
-                    row["outcome"] = OUTCOME_VERIFIED_FIXED
-                elif status == findings.REMEDIATION_FAILED:
-                    # The run reported failure, but inventory collected after it
-                    # shows this CVE's own fixed version installed on every
-                    # approved architecture: a partial install reached it. A
-                    # kernel is fixed only once the running kernel is shown to be
-                    # the fixed one, from evidence collected after the run.
-                    kernel = (found.get("activation") or {}).get("kernel")
-                    if patch_activation.is_kernel_package(item.package_name) and (
-                        kernel is None or kernel.get("state") != patch_activation.ACTIVE
-                    ):
-                        pending = (
-                            kernel is not None
-                            and kernel.get("state") == patch_activation.REBOOT_PENDING
-                        )
-                        row["outcome"] = (
-                            OUTCOME_REBOOT_PENDING if pending else OUTCOME_PENDING
-                        )
-                        row["pending_reason"] = (
-                            "the fixed kernel is installed but an older one is "
-                            "still running; a reboot is pending"
-                            if pending
-                            else "the fixed kernel is installed but the running "
-                            "kernel could not be shown to be it: "
-                            + str((kernel or {}).get("reason") or "no evidence")
-                        )
-                    else:
-                        row["outcome"] = OUTCOME_VERIFIED_FIXED
-                        row["note"] = (
-                            "installed by an attempt that did not complete; the "
-                            "installed revision meets this CVE's fixed version"
-                        )
-                else:
-                    row["outcome"] = OUTCOME_PENDING
-                    row["pending_reason"] = (
-                        found["remediation"].get("reason")
-                        or "the run could not be tied to this finding yet"
-                    )
-            elif status == findings.REMEDIATION_STILL_AFFECTED:
-                row["outcome"] = OUTCOME_STILL_AFFECTED
-            elif status == findings.REMEDIATION_FAILED:
-                row["outcome"] = OUTCOME_FAILED
-            else:
-                row["outcome"] = OUTCOME_PENDING
-                row["pending_reason"] = (
-                    "the installed revision meets this CVE's fixed version but the "
-                    "current evaluation does not yet agree"
-                )
+        row.update(_expected_outcome(item, found, own, evidence))
         tally[row["outcome"]] = tally.get(row["outcome"], 0) + 1
         rows.append(row)
     return rows, tally
@@ -2043,6 +2338,137 @@ def _run_wait(
     return None
 
 
+def _item_plan(
+    db: Session, item: PatchRemediationItem
+) -> Tuple[Optional[PatchUpdatePlan], Optional[PatchUpdatePlanHost]]:
+    plan = (
+        db.query(PatchUpdatePlan).filter(PatchUpdatePlan.id == item.plan_id).first()
+        if item.plan_id
+        else None
+    )
+    host = (
+        db.query(PatchUpdatePlanHost)
+        .filter(PatchUpdatePlanHost.id == item.plan_host_id)
+        .first()
+        if item.plan_host_id
+        else None
+    )
+    return plan, host
+
+
+def _latest_run(db: Session, plan_host_id: int) -> Optional[PatchUpdateExecutionHost]:
+    return (
+        db.query(PatchUpdateExecutionHost)
+        .filter(PatchUpdateExecutionHost.plan_host_id == plan_host_id)
+        .order_by(PatchUpdateExecutionHost.id.desc())
+        .first()
+    )
+
+
+def _stopped_reason(
+    run: PatchUpdateExecutionHost, execution: Optional[PatchUpdateExecution]
+) -> str:
+    """Why a paused or canceled run stopped, as its execution recorded it."""
+    return (
+        (execution.pause_reason if execution else None)
+        if run.state == "paused"
+        else (execution.cancel_reason if execution else None)
+    ) or f"the execution is {run.state} on this host"
+
+
+def _verified_status(
+    db: Session,
+    item: PatchRemediationItem,
+    run: PatchUpdateExecutionHost,
+    selected: PatchUpdatePlanSelectedPackage,
+    now: datetime,
+) -> Tuple[str, Optional[str]]:
+    """``(status, why)`` of an item whose run finished, from verification."""
+    verification = verify_item(
+        db,
+        item,
+        now=now,
+        identities=(selected.details or {}).get("candidates") or [],
+        since=run.completed_at,
+        selected_id=selected.id,
+        run=run,
+    )
+    tally = verification["outcomes"]
+    if tally and set(tally) == {OUTCOME_VERIFIED_FIXED}:
+        return ITEM_VERIFIED_FIXED, None
+    if tally.get(OUTCOME_STILL_AFFECTED):
+        return ITEM_STILL_AFFECTED, "the package is still affected after the update"
+    return ITEM_VERIFYING, (
+        "Fixed package installed - reboot pending"
+        if tally.get(OUTCOME_REBOOT_PENDING)
+        else "waiting for fresh package evidence collected after the run"
+    )
+
+
+def _run_status(
+    db: Session,
+    item: PatchRemediationItem,
+    run: PatchUpdateExecutionHost,
+    selected: PatchUpdatePlanSelectedPackage,
+    now: datetime,
+) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
+    """``(status, why, run_wait)`` of an item from its latest run. Links the item
+    to the execution, and records completion and verification for a run that
+    ended."""
+    item.execution_id = run.execution_id
+    execution = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == run.execution_id)
+        .first()
+    )
+    if run.state in ("pending", "running"):
+        return ITEM_IN_PROGRESS, None, _run_wait(db, run, now)
+    if run.state in ("paused", "canceled"):
+        return ITEM_HELD, _stopped_reason(run, execution), None
+    if run.state == "skipped":
+        why = findings._reason_text(run.skip_reasons) or ("skipped by the execution")
+        return ITEM_HELD, why, None
+    if run.state == "failed":
+        why = str((run.error_details or {}).get("code") or "failed")
+        item.completed_at = run.completed_at or now
+        return ITEM_FAILED, why, None
+    item.completed_at = run.completed_at or now
+    status, why = _verified_status(db, item, run, selected, now)
+    return status, why, None
+
+
+def _next_waiting(
+    item: PatchRemediationItem,
+    recorded: Optional[Dict[str, Any]],
+    status: str,
+    why: Optional[str],
+    run_wait: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """The waiting reason that goes with ``status``. A hold keeps a recorded
+    code, and a run in progress keeps the unattended gate's own reason."""
+    if status == ITEM_HELD and why:
+        return {
+            **(recorded or {}),
+            "code": (recorded or {}).get("code") or "held",
+            "message": why,
+            "resume": "operator",
+        }
+    if status in (ITEM_VERIFYING, ITEM_IN_PROGRESS):
+        return run_wait or (
+            item.waiting
+            if status == ITEM_IN_PROGRESS
+            and (item.waiting or {}).get("code") in GATE_WAIT_CODES
+            else {
+                "code": status,
+                "message": why or "the run is in progress",
+                "resume": "automatic",
+            }
+        )
+    if status in (ITEM_STAGED, ITEM_AWAITING_APPROVAL, ITEM_APPROVED):
+        return item.waiting
+    return {"code": status, "message": why, "resume": "none"} if why else None
+
+
 def refresh_item(
     db: Session,
     item: PatchRemediationItem,
@@ -2056,32 +2482,16 @@ def refresh_item(
     transition is audited with the links needed to follow it."""
     now = now or datetime.utcnow()
     previous = item.status
-    plan = (
-        db.query(PatchUpdatePlan).filter(PatchUpdatePlan.id == item.plan_id).first()
-        if item.plan_id
-        else None
-    )
-    host = (
-        db.query(PatchUpdatePlanHost)
-        .filter(PatchUpdatePlanHost.id == item.plan_host_id)
-        .first()
-        if item.plan_host_id
-        else None
-    )
+    plan, host = _item_plan(db, item)
     status, why = (
         _plan_status(plan, host)
         if plan is not None
         else (ITEM_CANCELED, "the plan no longer exists")
     )
-    waiting = item.waiting
+    recorded = item.waiting
     run_wait: Optional[Dict[str, Any]] = None
     selected = (
-        db.query(PatchUpdatePlanSelectedPackage)
-        .filter(
-            PatchUpdatePlanSelectedPackage.plan_host_id == item.plan_host_id,
-            PatchUpdatePlanSelectedPackage.package_name == item.package_name,
-        )
-        .first()
+        _frozen_row(db, item.plan_host_id, item.package_name)
         if item.plan_host_id
         else None
     )
@@ -2092,84 +2502,10 @@ def refresh_item(
     run = None
     # A plan or host that is on hold never reports a finished run as a fix.
     if host is not None and status not in (ITEM_CANCELED, ITEM_SUPERSEDED, ITEM_HELD):
-        run = (
-            db.query(PatchUpdateExecutionHost)
-            .filter(PatchUpdateExecutionHost.plan_host_id == host.id)
-            .order_by(PatchUpdateExecutionHost.id.desc())
-            .first()
-        )
+        run = _latest_run(db, host.id)
     if run is not None:
-        item.execution_id = run.execution_id
-        execution = (
-            db.query(PatchUpdateExecution)
-            .filter(PatchUpdateExecution.id == run.execution_id)
-            .first()
-        )
-        if run.state in ("pending", "running"):
-            status, why = ITEM_IN_PROGRESS, None
-            run_wait = _run_wait(db, run, now)
-        elif run.state in ("paused", "canceled"):
-            status = ITEM_HELD
-            why = (
-                (execution.pause_reason if execution else None)
-                if run.state == "paused"
-                else (execution.cancel_reason if execution else None)
-            ) or f"the execution is {run.state} on this host"
-        elif run.state == "skipped":
-            status, why = ITEM_HELD, findings._reason_text(run.skip_reasons) or (
-                "skipped by the execution"
-            )
-        elif run.state == "failed":
-            status = ITEM_FAILED
-            why = str((run.error_details or {}).get("code") or "failed")
-            item.completed_at = run.completed_at or now
-        else:
-            item.completed_at = run.completed_at or now
-            verification = verify_item(
-                db,
-                item,
-                now=now,
-                identities=(selected.details or {}).get("candidates") or [],
-                since=run.completed_at,
-                selected_id=selected.id,
-                run=run,
-            )
-            tally = verification["outcomes"]
-            if tally and set(tally) == {OUTCOME_VERIFIED_FIXED}:
-                status, why = ITEM_VERIFIED_FIXED, None
-            elif tally.get(OUTCOME_STILL_AFFECTED):
-                status = ITEM_STILL_AFFECTED
-                why = "the package is still affected after the update"
-            else:
-                status = ITEM_VERIFYING
-                why = (
-                    "Fixed package installed - reboot pending"
-                    if tally.get(OUTCOME_REBOOT_PENDING)
-                    else "waiting for fresh package evidence collected after the run"
-                )
-    if status == ITEM_HELD and why:
-        waiting = {
-            **(waiting or {}),
-            "code": (waiting or {}).get("code") or "held",
-            "message": why,
-            "resume": "operator",
-        }
-    elif status in (ITEM_VERIFYING, ITEM_IN_PROGRESS):
-        waiting = run_wait or (
-            item.waiting
-            if status == ITEM_IN_PROGRESS
-            and (item.waiting or {}).get("code") in GATE_WAIT_CODES
-            else {
-                "code": status,
-                "message": why or "the run is in progress",
-                "resume": "automatic",
-            }
-        )
-    elif status in (ITEM_STAGED, ITEM_AWAITING_APPROVAL, ITEM_APPROVED):
-        waiting = item.waiting
-    else:
-        waiting = {"code": status, "message": why, "resume": "none"} if why else None
-    item.waiting = waiting
+        status, why, run_wait = _run_status(db, item, run, selected, now)
+    item.waiting = _next_waiting(item, recorded, status, why, run_wait)
     item.status = status
     item.last_evaluated_at = now
     if status not in REMEDIATION_ACTIVE_STATUSES and item.completed_at is None:
@@ -2236,8 +2572,6 @@ def window_decision(
     ``closed`` (with the next opening), or ``unusable``/``disabled``/``missing``
     (never treated as open). Windows are evaluated in UTC; a schedule that
     declares another timezone is unusable rather than silently shifted."""
-    from . import patch_reboot_service
-
     now = now or datetime.utcnow()
     base: Dict[str, Any] = {"window_id": window_id, "timezone": WINDOW_TZ}
     if window_id is None:
@@ -2266,7 +2600,7 @@ def window_decision(
             "usable": False,
             "message": "the maintenance window is disabled",
         }
-    schedule = patch_reboot_service._parse_window_schedule(window.schedule)
+    schedule = patch_reboot_service.parse_window_schedule(window.schedule)
     declared = (schedule or {}).get("timezone") if schedule else None
     if declared and str(declared).upper() not in ("UTC", "Z", "ETC/UTC"):
         return {
@@ -2364,116 +2698,94 @@ def _wave_dependency(
     }
 
 
-def why_waiting(
-    db: Session,
-    finding: Dict[str, Any],
-    *,
-    scope: Optional[Set[int]],
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """The blocking condition, rollout position and next permitted action for one
-    host finding, from the backend's current policy and execution decision.
-
-    Plan and approval links are given only when the whole plan is inside the
-    viewer's fleet scope. Eligibility (a window the policy allows) is kept apart
-    from a scheduled execution time, which is shown only when work is actually
-    scheduled."""
-    now = now or datetime.utcnow()
-    system_id = finding["system_id"]
-    name = finding["package"]["name"]
-    item = active_item(db, system_id, name) or (
+def _latest_item(
+    db: Session, system_id: int, package_name: str
+) -> Optional[PatchRemediationItem]:
+    """The active item for a host and package, else the most recent one."""
+    return active_item(db, system_id, package_name) or (
         db.query(PatchRemediationItem)
         .filter(
             PatchRemediationItem.system_id == system_id,
-            PatchRemediationItem.package_name == name,
+            PatchRemediationItem.package_name == package_name,
         )
         .order_by(PatchRemediationItem.id.desc())
         .first()
     )
-    out: Dict[str, Any] = {
-        "finding_id": finding["id"],
-        "system_id": system_id,
-        "package": name,
-        "evaluated_at": _iso(now),
-        "item": None,
-        "plan": None,
-        "approval": None,
-        "ring": None,
-        "canary": None,
-        "window": None,
-        "scheduled_execution": None,
-        "policy": _policy_view(db, system_id),
+
+
+def _waiting_answer(
+    state: str, condition: str, resume: str, code: str, label: str
+) -> Dict[str, Any]:
+    return {
+        "state": state,
+        "blocking_condition": condition,
+        "resume": resume,
+        "next_action": {"code": code, "label": label},
     }
-    blocked = _block(finding)
-    if item is None or item.status not in REMEDIATION_ACTIVE_STATUSES:
-        if finding["verdict"] == findings.VERDICT_FIXED:
-            return {
-                **out,
-                "state": "not_waiting",
-                "blocking_condition": "the finding is fixed",
-                "resume": "none",
-                "next_action": {"code": "none", "label": "Nothing to do"},
-            }
-        if blocked is not None:
-            return {
-                **out,
-                "state": blocked["code"],
-                "blocking_condition": blocked["message"],
-                "resume": (
-                    "automatic"
-                    if blocked["code"]
-                    in (
-                        BLOCK_INSUFFICIENT_CANDIDATE,
-                        BLOCK_FIX_UNAVAILABLE,
-                        BLOCK_STALE_EVIDENCE,
-                        BLOCK_PENDING_REASSESSMENT,
-                    )
-                    else "operator"
-                ),
-                "next_action": {
-                    BLOCK_REVIEW_ONLY: {
-                        "code": "review_finding",
-                        "label": "Review the evidence",
-                    },
-                    BLOCK_STALE_EVIDENCE: {
-                        "code": "recheck_inventory",
-                        "label": "Recheck the host inventory",
-                    },
-                    BLOCK_UNASSESSED: {
-                        "code": "assess_host",
-                        "label": "Assess the host",
-                    },
-                }.get(
-                    blocked["code"],
-                    {
-                        "code": "wait_for_evidence",
-                        "label": "Wait for a vendor fix or repository update",
-                    },
-                ),
-            }
-        held = _held_packages(db, {(system_id, name)})
-        if held:
-            return {
-                **out,
-                "state": BLOCK_HELD_PACKAGE,
-                "blocking_condition": "the package is held on this host",
-                "resume": "operator",
-                "next_action": {
-                    "code": "release_hold",
-                    "label": "Release the package hold",
-                },
-            }
-        return {
-            **out,
-            "state": "ready",
-            "blocking_condition": "an update is available and no remediation is "
-            "planned yet",
-            "resume": "operator",
-            "next_action": {
-                "code": "create_plan",
-                "label": "Create a governed update plan",
-            },
-        }
+
+
+def _blocked_answer(blocked: Dict[str, str]) -> Dict[str, Any]:
+    """The answer for a finding no update addresses and no item covers."""
+    code = blocked["code"]
+    resume = (
+        "automatic"
+        if code
+        in (
+            BLOCK_INSUFFICIENT_CANDIDATE,
+            BLOCK_FIX_UNAVAILABLE,
+            BLOCK_STALE_EVIDENCE,
+            BLOCK_PENDING_REASSESSMENT,
+        )
+        else "operator"
+    )
+    action = {
+        BLOCK_REVIEW_ONLY: ("review_finding", "Review the evidence"),
+        BLOCK_STALE_EVIDENCE: ("recheck_inventory", "Recheck the host inventory"),
+        BLOCK_UNASSESSED: ("assess_host", "Assess the host"),
+    }.get(code, ("wait_for_evidence", "Wait for a vendor fix or repository update"))
+    return _waiting_answer(code, blocked["message"], resume, *action)
+
+
+def _unplanned_answer(
+    db: Session,
+    finding: Dict[str, Any],
+    blocked: Optional[Dict[str, str]],
+    system_id: int,
+    package_name: str,
+) -> Dict[str, Any]:
+    """The answer for a finding with no active item: fixed, blocked, held, or
+    ready to plan, in that order."""
+    if finding["verdict"] == findings.VERDICT_FIXED:
+        return _waiting_answer(
+            "not_waiting", "the finding is fixed", "none", "none", "Nothing to do"
+        )
+    if blocked is not None:
+        return _blocked_answer(blocked)
+    if _held_packages(db, {(system_id, package_name)}):
+        return _waiting_answer(
+            BLOCK_HELD_PACKAGE,
+            "the package is held on this host",
+            "operator",
+            "release_hold",
+            "Release the package hold",
+        )
+    return _waiting_answer(
+        "ready",
+        "an update is available and no remediation is planned yet",
+        "operator",
+        "create_plan",
+        "Create a governed update plan",
+    )
+
+
+def _add_rollout(
+    db: Session,
+    out: Dict[str, Any],
+    item: PatchRemediationItem,
+    scope: Optional[Set[int]],
+) -> Tuple[Optional[PatchUpdatePlan], bool]:
+    """Fill in the item, plan, approval and ring position. Returns the item's
+    plan and whether the viewer may see it."""
     plan = db.query(PatchUpdatePlan).filter(PatchUpdatePlan.id == item.plan_id).first()
     can_see = plan is not None and patch_scope.plan_visible_to_scope(db, plan.id, scope)
     out["item"] = {
@@ -2504,8 +2816,18 @@ def why_waiting(
             "wave_index": host.wave_index,
         }
         out["canary"] = _wave_dependency(db, plan, host)
-    policy = out["policy"]
-    window_id = (plan.maintenance_window_id if plan else None) or policy.get(
+    return plan, can_see
+
+
+def _add_timing(
+    db: Session,
+    out: Dict[str, Any],
+    plan: Optional[PatchUpdatePlan],
+    now: datetime,
+) -> Dict[str, Any]:
+    """Fill in the maintenance window and any scheduled start; returns the
+    window decision."""
+    window_id = (plan.maintenance_window_id if plan else None) or out["policy"].get(
         "maintenance_window_id"
     )
     window = window_decision(db, window_id, now=now)
@@ -2515,16 +2837,65 @@ def why_waiting(
             "scheduled_start_at": _iso(plan.scheduled_start_at),
             "timezone": WINDOW_TZ,
         }
-    automatic = item_is_automatic(db, item)
-    status = item.status
-    state = status
-    condition = (item.waiting or {}).get("message") or status.replace("_", " ")
-    resume = (item.waiting or {}).get("resume") or "operator"
-    next_action = {"code": "wait", "label": "Wait"}
-    if status == ITEM_STAGED:
-        condition = "the plan is a draft awaiting review"
-        resume = "operator"
-        next_action = {
+    return window
+
+
+def _window_guidance(window: Dict[str, Any], automatic: bool) -> Dict[str, Any]:
+    """Where approved work stands against its maintenance window."""
+    if not window["usable"]:
+        return _waiting_answer(
+            "window_unusable",
+            window["message"],
+            "operator",
+            "fix_window",
+            "Repair or replace the maintenance window",
+        )
+    resume = "automatic" if automatic else "operator"
+    if window["state"] == "closed":
+        return _waiting_answer(
+            "awaiting_window",
+            "waiting for the maintenance window to open at "
+            f"{window['next_open_at']} ({window['timezone']})",
+            resume,
+            "start_execution" if not automatic else "wait",
+            "Start the execution" if not automatic else "Wait for the window",
+        )
+    return _waiting_answer(
+        "ready_to_dispatch",
+        (
+            "approved; dispatch starts automatically"
+            if automatic
+            else "approved and ready for an operator to start"
+        ),
+        resume,
+        "wait" if automatic else "start_execution",
+        "Wait for dispatch" if automatic else "Start the execution",
+    )
+
+
+def _approved_guidance(
+    window: Dict[str, Any],
+    plan: Optional[PatchUpdatePlan],
+    automatic: bool,
+    now: datetime,
+) -> Dict[str, Any]:
+    """Window position of approved work; a future scheduled start replaces the
+    state and condition."""
+    guidance = _window_guidance(window, automatic)
+    if plan is not None and plan.scheduled_start_at and (plan.scheduled_start_at > now):
+        guidance.update(
+            state="scheduled",
+            blocking_condition="scheduled to start at "
+            f"{_iso(plan.scheduled_start_at)} ({WINDOW_TZ})",
+        )
+    return guidance
+
+
+def _staged_guidance(policy: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "blocking_condition": "the plan is a draft awaiting review",
+        "resume": "operator",
+        "next_action": {
             "code": (
                 "request_approval" if policy.get("requires_approval") else "approve"
             ),
@@ -2533,82 +2904,117 @@ def why_waiting(
                 if policy.get("requires_approval")
                 else "Approve the plan"
             ),
+        },
+    }
+
+
+def _status_guidance(
+    status: str,
+    *,
+    policy: Dict[str, Any],
+    window: Dict[str, Any],
+    plan: Optional[PatchUpdatePlan],
+    automatic: bool,
+    now: datetime,
+) -> Dict[str, Any]:
+    """The answer fields that the item's status replaces."""
+    if status == ITEM_STAGED:
+        return _staged_guidance(policy)
+    if status == ITEM_AWAITING_APPROVAL:
+        return {
+            "blocking_condition": "the frozen plan is waiting for the required "
+            "approvals",
+            "resume": "automatic" if automatic else "operator",
+            "next_action": {"code": "approve", "label": "Approve or reject the plan"},
         }
-    elif status == ITEM_AWAITING_APPROVAL:
-        condition = "the frozen plan is waiting for the required approvals"
-        resume = "automatic" if automatic else "operator"
-        next_action = {"code": "approve", "label": "Approve or reject the plan"}
-    elif status == ITEM_APPROVED:
-        win = window
-        if not win["usable"]:
-            condition = win["message"]
-            resume = "operator"
-            next_action = {
-                "code": "fix_window",
-                "label": "Repair or replace the maintenance window",
-            }
-            state = "window_unusable"
-        elif win["state"] == "closed":
-            condition = (
-                "waiting for the maintenance window to open at "
-                f"{win['next_open_at']} ({win['timezone']})"
-            )
-            resume = "automatic" if automatic else "operator"
-            next_action = {
-                "code": "start_execution" if not automatic else "wait",
-                "label": (
-                    "Start the execution" if not automatic else "Wait for the window"
-                ),
-            }
-            state = "awaiting_window"
-        else:
-            condition = (
-                "approved; dispatch starts automatically"
-                if automatic
-                else "approved and ready for an operator to start"
-            )
-            resume = "automatic" if automatic else "operator"
-            next_action = {
-                "code": "wait" if automatic else "start_execution",
-                "label": "Wait for dispatch" if automatic else "Start the execution",
-            }
-            state = "ready_to_dispatch"
-        if (
-            plan is not None
-            and plan.scheduled_start_at
-            and (plan.scheduled_start_at > now)
-        ):
-            condition = (
-                "scheduled to start at "
-                f"{_iso(plan.scheduled_start_at)} ({WINDOW_TZ})"
-            )
-            state = "scheduled"
-    elif status == ITEM_IN_PROGRESS:
-        condition = "the update is running"
-        resume = "automatic"
-        next_action = {"code": "wait", "label": "Wait for the run to finish"}
-    elif status == ITEM_VERIFYING:
-        resume = "automatic"
-        next_action = {
-            "code": "recheck_inventory",
-            "label": "Recheck the host inventory",
-        }
-    elif status == ITEM_HELD:
-        resume = "operator"
-        next_action = {"code": "resolve_hold", "label": "Resolve the hold"}
+    if status == ITEM_APPROVED:
+        return _approved_guidance(window, plan, automatic, now)
+    fixed = {
+        ITEM_IN_PROGRESS: {
+            "blocking_condition": "the update is running",
+            "resume": "automatic",
+            "next_action": {"code": "wait", "label": "Wait for the run to finish"},
+        },
+        ITEM_VERIFYING: {
+            "resume": "automatic",
+            "next_action": {
+                "code": "recheck_inventory",
+                "label": "Recheck the host inventory",
+            },
+        },
+        ITEM_HELD: {
+            "resume": "operator",
+            "next_action": {"code": "resolve_hold", "label": "Resolve the hold"},
+        },
+    }
+    return fixed.get(status, {})
+
+
+def why_waiting(
+    db: Session,
+    finding: Dict[str, Any],
+    *,
+    scope: Optional[Set[int]],
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """The blocking condition, rollout position and next permitted action for one
+    host finding, from the backend's current policy and execution decision.
+
+    Plan and approval links are given only when the whole plan is inside the
+    viewer's fleet scope. Eligibility (a window the policy allows) is kept apart
+    from a scheduled execution time, which is shown only when work is actually
+    scheduled."""
+    now = now or datetime.utcnow()
+    system_id = finding["system_id"]
+    name = finding["package"]["name"]
+    item = _latest_item(db, system_id, name)
+    out: Dict[str, Any] = {
+        "finding_id": finding["id"],
+        "system_id": system_id,
+        "package": name,
+        "evaluated_at": _iso(now),
+        "item": None,
+        "plan": None,
+        "approval": None,
+        "ring": None,
+        "canary": None,
+        "window": None,
+        "scheduled_execution": None,
+        "policy": _policy_view(db, system_id),
+    }
+    blocked = _block(finding)
+    if item is None or item.status not in REMEDIATION_ACTIVE_STATUSES:
+        return {**out, **_unplanned_answer(db, finding, blocked, system_id, name)}
+    plan, can_see = _add_rollout(db, out, item, scope)
+    window = _add_timing(db, out, plan, now)
+    automatic = item_is_automatic(db, item)
+    status = item.status
+    answer = _waiting_answer(
+        status,
+        (item.waiting or {}).get("message") or status.replace("_", " "),
+        (item.waiting or {}).get("resume") or "operator",
+        "wait",
+        "Wait",
+    )
+    answer.update(
+        _status_guidance(
+            status,
+            policy=out["policy"],
+            window=window,
+            plan=plan,
+            automatic=automatic,
+            now=now,
+        )
+    )
     real = _real_wait(db, item, automatic=automatic, can_see=can_see)
     if real is not None and status in (ITEM_APPROVED, ITEM_IN_PROGRESS):
-        state = real["code"]
-        condition = real["message"]
-        resume = real["resume"]
-        next_action = real["next_action"]
-    return {
-        **out,
-        "state": state,
-        "blocking_condition": condition,
-        "resume": resume,
-        "next_action": next_action,
-    }
+        answer.update(
+            state=real["code"],
+            blocking_condition=real["message"],
+            resume=real["resume"],
+            next_action=real["next_action"],
+        )
+    return {**out, **answer}
 
 
 _WAIT_ACTIONS = {
@@ -2632,6 +3038,58 @@ _PERSISTED_WAITS = (
 )
 
 
+def _wait_entry(code: str, message: str, resume: str) -> Dict[str, Any]:
+    action = _WAIT_ACTIONS.get(code, ("wait", "Wait"))
+    return {
+        "code": code,
+        "message": message,
+        "resume": resume,
+        "next_action": {"code": action[0], "label": action[1]},
+    }
+
+
+def _running_wait(
+    waiting: Dict[str, Any], *, can_see: bool
+) -> Optional[Dict[str, Any]]:
+    """The recorded condition holding back work that is in progress."""
+    code = waiting.get("code")
+    if code == "interrupted":
+        return _wait_entry(code, waiting.get("message") or "", "automatic")
+    if code == "awaiting_canary":
+        message = (
+            waiting.get("message")
+            if can_see
+            else "this host waits for earlier waves to finish"
+        )
+        return _wait_entry(code, message or "", "automatic")
+    if code in GATE_WAIT_CODES:
+        return _wait_entry(
+            code, waiting.get("message") or "", waiting.get("resume") or "operator"
+        )
+    return None
+
+
+def _dispatch_wait(
+    db: Session, item: PatchRemediationItem, waiting: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """The condition holding back approved unattended work: authority, then
+    connectivity, both read live, then what the last backend pass recorded."""
+    from . import patch_remediation_rules_service as rules
+
+    for rule in item_rules(db, item):
+        problem = rules.authority_problem(db, rule)
+        if problem is not None:
+            return _wait_entry("rule_authority", problem, "operator")
+    system = db.query(System).filter(System.id == item.system_id).first()
+    online, why = host_online(db, system) if system else (False, "the host is gone")
+    if not online:
+        return _wait_entry("host_offline", why, "automatic")
+    code = waiting.get("code")
+    if code in _PERSISTED_WAITS:
+        return _wait_entry(code, waiting.get("message") or "", "operator")
+    return None
+
+
 def _real_wait(
     db: Session,
     item: PatchRemediationItem,
@@ -2646,45 +3104,8 @@ def _real_wait(
     last backend pass recorded. Counts of other hosts are shown only to a viewer
     who may see the whole plan."""
     waiting = item.waiting or {}
-    code = waiting.get("code")
-
-    def build(code: str, message: str, resume: str) -> Dict[str, Any]:
-        action = _WAIT_ACTIONS.get(code, ("wait", "Wait"))
-        return {
-            "code": code,
-            "message": message,
-            "resume": resume,
-            "next_action": {"code": action[0], "label": action[1]},
-        }
-
     if item.status == ITEM_IN_PROGRESS:
-        if code == "interrupted":
-            return build(code, waiting.get("message") or "", "automatic")
-        if code == "awaiting_canary":
-            message = (
-                waiting.get("message")
-                if can_see
-                else "this host waits for earlier waves to finish"
-            )
-            return build(code, message or "", "automatic")
-        if code in GATE_WAIT_CODES:
-            return build(
-                code, waiting.get("message") or "", waiting.get("resume") or "operator"
-            )
-        return None
+        return _running_wait(waiting, can_see=can_see)
     if item.status != ITEM_APPROVED or not automatic:
         return None
-    from . import patch_remediation_rules_service as rules
-
-    for rule in item_rules(db, item):
-        problem = rules.authority_problem(db, rule)
-        if problem is not None:
-            return build("rule_authority", problem, "operator")
-    system = db.query(System).filter(System.id == item.system_id).first()
-    online, why = host_online(db, system) if system else (False, "the host is gone")
-    if not online:
-        return build("host_offline", why, "automatic")
-    if code in _PERSISTED_WAITS:
-        message = waiting.get("message") or ""
-        return build(code, message, "operator")
-    return None
+    return _dispatch_wait(db, item, waiting)

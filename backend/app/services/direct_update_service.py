@@ -68,7 +68,7 @@ from ..db.models import (
 )
 from . import audit_event_service
 from . import direct_update_builds as builds
-from . import notification_events
+from . import direct_update_runner, notification_events
 from . import patch_execution_dispatch_service as dispatch
 from . import patch_execution_service as executions
 from . import (
@@ -76,13 +76,14 @@ from . import (
     patch_reboot_batch,
     patch_reboot_dispatch_service,
     patch_reboot_service,
+    patch_reboot_verify_service,
 )
 from . import patch_remediation_rules_service as authority
 from . import patch_remediation_service as remediation
 from . import patch_update_plan_service as plans
 from . import reboot_evidence_service, transport_control
 from .content_profile_service import ContentProfileService
-from .package_service import PackageService
+from .package_service import PackageService, _host_worklock
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +371,140 @@ def _request_digest(request: Dict[str, Any]) -> str:
 # -- selection --------------------------------------------------------------------
 
 
+def _installed_packages(db: Session, system_id: int) -> Dict[str, Package]:
+    """One stored package per name, preferring a held row."""
+    installed: Dict[str, Package] = {}
+    for pkg in (
+        db.query(Package).filter(Package.system_id == system_id).order_by(Package.id)
+    ):
+        held = installed.get(pkg.name)
+        if held is None or (pkg.is_held and not held.is_held):
+            installed[pkg.name] = pkg
+    return installed
+
+
+def _pending_updates(
+    db: Session, system_id: int
+) -> Tuple[Dict[str, List[PackageUpdate]], Dict[int, Package]]:
+    """The stored pending updates by package name, and their packages by id."""
+    updates: Dict[str, List[PackageUpdate]] = {}
+    packages: Dict[int, Package] = {}
+    for upd, pkg in (
+        db.query(PackageUpdate, Package)
+        .join(Package, Package.id == PackageUpdate.package_id)
+        .filter(PackageUpdate.system_id == system_id, Package.system_id == system_id)
+        .order_by(PackageUpdate.id)
+    ):
+        updates.setdefault(pkg.name, []).append(upd)
+        packages[pkg.id] = pkg
+    return updates, packages
+
+
+def _requested_names(
+    package_names: Optional[Sequence[str]],
+    updates: Dict[str, List[PackageUpdate]],
+    security_only: bool,
+) -> List[str]:
+    if package_names:
+        return list(package_names)
+    return sorted(
+        name
+        for name, offered in updates.items()
+        if not security_only or any(u.update_type == "security" for u in offered)
+    )
+
+
+def _new_package_row(
+    name: str,
+    pkg: Optional[Package],
+    offered: List[PackageUpdate],
+    packages: Dict[int, Package],
+) -> Dict[str, Any]:
+    """A selectable row for what ``offered`` would install."""
+    found = builds.from_updates((u, packages[u.package_id]) for u in offered)
+    return {
+        "name": name,
+        "installed_version": builds.installed_revision(pkg) if pkg else None,
+        "target_version": (
+            builds.offered_revision(offered[0], packages[offered[0].package_id])
+            if offered
+            else None
+        ),
+        "update_type": offered[0].update_type if offered else None,
+        "builds": found,
+        "state": PACKAGE_SELECTED,
+        "message": None,
+        "advisory": None,
+    }
+
+
+def _offer_refusal(
+    policy: Dict[str, Any],
+    pkg: Optional[Package],
+    pending: List[PackageUpdate],
+    offered: List[PackageUpdate],
+    security_only: bool,
+) -> Optional[Tuple[str, str]]:
+    """``(state, message)`` when the package is held or nothing is offered."""
+    if pkg is not None and pkg.is_held:
+        return PACKAGE_HELD, "the package is held"
+    if offered:
+        return None
+    if security_only and pending:
+        limit = (
+            "the effective patch policy covers security updates only"
+            if policy.get("scope_kind") == "security_only"
+            else "only security updates were requested"
+        )
+        return (
+            PACKAGE_BLOCKED,
+            f"{limit}, and the pending update is not classified as one",
+        )
+    return (
+        PACKAGE_UNAVAILABLE,
+        "no pending update is recorded for this package; scan the host first",
+    )
+
+
+def _eligibility_refusal(
+    scope_problem: Optional[str],
+    active: Any,
+    found: List[Dict[str, Any]],
+    unclassified_sibling: bool,
+) -> Optional[Tuple[str, str]]:
+    """``(state, message)`` when an offered update may not be selected."""
+    if scope_problem is not None:
+        return PACKAGE_BLOCKED, scope_problem
+    if active is not None:
+        return (
+            PACKAGE_IN_PROGRESS,
+            "CVE remediation work for this package is already in progress",
+        )
+    if builds.unusable(found) is not None:
+        return PACKAGE_BLOCKED, builds.unusable(found)
+    if builds.revisions_differ(found) is not None:
+        return PACKAGE_BLOCKED, builds.revisions_differ(found)
+    if unclassified_sibling:
+        return (
+            PACKAGE_BLOCKED,
+            "the pending update of another installed architecture of this package "
+            "is not classified as security",
+        )
+    return None
+
+
+def _apply_advisory(
+    row: Dict[str, Any],
+    shared: Optional[List[Dict[str, Any]]],
+    version: Optional[str],
+) -> None:
+    """Attach the advisory a security-only row is selected under, or block it."""
+    advisory, reason = _selecting_advisory(shared, version)
+    if advisory is None:
+        row.update(state=PACKAGE_BLOCKED, message=reason)
+    row["advisory"] = advisory
+
+
 def _package_rows(
     db: Session,
     system_id: int,
@@ -383,32 +518,9 @@ def _package_rows(
     A security-only update is a pending update classified as security that a
     security-only patch plan would also select from an active applicable
     advisory."""
-    installed: Dict[str, Package] = {}
-    for pkg in (
-        db.query(Package).filter(Package.system_id == system_id).order_by(Package.id)
-    ):
-        held = installed.get(pkg.name)
-        if held is None or (pkg.is_held and not held.is_held):
-            installed[pkg.name] = pkg
-    updates: Dict[str, List[PackageUpdate]] = {}
-    packages: Dict[int, Package] = {}
-    for upd, pkg in (
-        db.query(PackageUpdate, Package)
-        .join(Package, Package.id == PackageUpdate.package_id)
-        .filter(PackageUpdate.system_id == system_id, Package.system_id == system_id)
-        .order_by(PackageUpdate.id)
-    ):
-        updates.setdefault(pkg.name, []).append(upd)
-        packages[pkg.id] = pkg
-
-    if package_names:
-        names = list(package_names)
-    else:
-        names = sorted(
-            name
-            for name, offered in updates.items()
-            if not security_only or any(u.update_type == "security" for u in offered)
-        )
+    installed = _installed_packages(db, system_id)
+    updates, packages = _pending_updates(db, system_id)
+    names = _requested_names(package_names, updates, security_only)
 
     advisories = plans.security_selection(db, system_id) if security_only else {}
     rows: List[Dict[str, Any]] = []
@@ -418,68 +530,21 @@ def _package_rows(
         offered = pending
         if security_only:
             offered = [u for u in offered if u.update_type == "security"]
-        found = builds.from_updates((u, packages[u.package_id]) for u in offered)
+        row = _new_package_row(name, pkg, offered, packages)
         other_builds = {u.package_id for u in pending} - {u.package_id for u in offered}
-        row: Dict[str, Any] = {
-            "name": name,
-            "installed_version": builds.installed_revision(pkg) if pkg else None,
-            "target_version": (
-                builds.offered_revision(offered[0], packages[offered[0].package_id])
-                if offered
-                else None
-            ),
-            "update_type": offered[0].update_type if offered else None,
-            "builds": found,
-            "state": PACKAGE_SELECTED,
-            "message": None,
-            "advisory": None,
-        }
         scope_problem = remediation.policy_scope_problem(
             policy.get("scope_kind"), policy.get("scope_packages"), name
         )
         active = remediation.active_item(db, system_id, name)
-        if pkg is not None and pkg.is_held:
-            row.update(state=PACKAGE_HELD, message="the package is held")
-        elif not offered and security_only and updates.get(name):
-            limit = (
-                "the effective patch policy covers security updates only"
-                if policy.get("scope_kind") == "security_only"
-                else "only security updates were requested"
-            )
-            row.update(
-                state=PACKAGE_BLOCKED,
-                message=f"{limit}, and the pending update is not classified as one",
-            )
-        elif not offered:
-            row.update(
-                state=PACKAGE_UNAVAILABLE,
-                message="no pending update is recorded for this package; scan "
-                "the host first",
-            )
-        elif scope_problem is not None:
-            row.update(state=PACKAGE_BLOCKED, message=scope_problem)
-        elif active is not None:
-            row.update(
-                state=PACKAGE_IN_PROGRESS,
-                message="CVE remediation work for this package is already in progress",
-            )
-        elif builds.unusable(found) is not None:
-            row.update(state=PACKAGE_BLOCKED, message=builds.unusable(found))
-        elif builds.revisions_differ(found) is not None:
-            row.update(state=PACKAGE_BLOCKED, message=builds.revisions_differ(found))
-        elif security_only and other_builds:
-            row.update(
-                state=PACKAGE_BLOCKED,
-                message="the pending update of another installed architecture of "
-                "this package is not classified as security",
-            )
+        refusal = _offer_refusal(
+            policy, pkg, pending, offered, security_only
+        ) or _eligibility_refusal(
+            scope_problem, active, row["builds"], bool(security_only and other_builds)
+        )
+        if refusal is not None:
+            row.update(state=refusal[0], message=refusal[1])
         elif security_only:
-            advisory, reason = _selecting_advisory(
-                advisories.get(name), offered[0].available_version
-            )
-            if advisory is None:
-                row.update(state=PACKAGE_BLOCKED, message=reason)
-            row["advisory"] = advisory
+            _apply_advisory(row, advisories.get(name), offered[0].available_version)
         rows.append(row)
     return rows
 
@@ -517,7 +582,7 @@ def _selection_advisory(
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """The details and snapshot columns a plan row keeps for its advisory."""
     if advisory is None:
-        return {}, plans._advisory_snapshot(None)  # pylint: disable=protected-access
+        return {}, plans.advisory_snapshot(None)
     identity = {
         k: v for k, v in advisory.items() if k not in ("origin", "required_version")
     }
@@ -534,6 +599,73 @@ def _selection_advisory(
         "advisory_severity_snapshot": identity.get("severity"),
     }
     return details, snapshot
+
+
+def _still_confirmed(
+    row: Dict[str, Any],
+    revision: str,
+    confirmed_builds: Optional[List[Dict[str, Any]]],
+) -> bool:
+    """Whether a package is still selectable at exactly what was confirmed."""
+    return (
+        row["state"] == PACKAGE_SELECTED
+        and row["target_version"] == revision
+        and builds.identity(row["builds"]) == builds.identity(confirmed_builds)
+    )
+
+
+def _selection_reason(usable: bool, entry: Dict[str, Any]) -> str:
+    if not usable:
+        return plans.SELECTION_REASON_NO_AVAILABLE_UPDATE
+    if entry.get("security_only"):
+        return plans.SELECTION_REASON_POLICY_SECURITY_ADVISORY
+    return plans.SELECTION_REASON_POLICY_FULL
+
+
+def _selection_row(
+    name: str,
+    row: Dict[str, Any],
+    entry: Dict[str, Any],
+    revision: str,
+    usable: bool,
+) -> Dict[str, Any]:
+    """One plan selection row for a frozen package."""
+    advisory_details, advisory_columns = _selection_advisory(
+        row["advisory"] if usable else None
+    )
+    details: Dict[str, Any] = {
+        "scope_kind": SCOPE_KIND,
+        "update_type": row["update_type"],
+        "builds": row["builds"] if usable else [],
+        **advisory_details,
+    }
+    if not usable:
+        details["message"] = row["message"] or (
+            "the offered revision changed while the request was being planned"
+        )
+    reason = _selection_reason(usable, entry)
+    # The plan columns keep the listed form the shared plan checks compare;
+    # the confirmed revision is in the row's builds.
+    rpm = any(b["rpm"] for b in row["builds"])
+    return {
+        "package_name": name,
+        "installed_version_snapshot": (
+            builds.listed(row["installed_version"], rpm)
+            if row["installed_version"]
+            else None
+        ),
+        "available_version_snapshot": (
+            builds.listed(revision, rpm) if usable else None
+        ),
+        "selection_reason": reason,
+        "state": (
+            plans.SELECTION_STATE_SELECTED
+            if usable
+            else plans.SELECTION_STATE_UNRESOLVABLE
+        ),
+        "details": details,
+        **advisory_columns,
+    }
 
 
 def selection_rows(
@@ -561,55 +693,8 @@ def selection_rows(
     rows: List[Dict[str, Any]] = []
     for name in sorted(wanted):
         row = current[name]
-        usable = (
-            row["state"] == PACKAGE_SELECTED
-            and row["target_version"] == wanted[name]
-            and builds.identity(row["builds"])
-            == builds.identity(confirmed_builds.get(name))
-        )
-        advisory_details, advisory_columns = _selection_advisory(
-            row["advisory"] if usable else None
-        )
-        details: Dict[str, Any] = {
-            "scope_kind": SCOPE_KIND,
-            "update_type": row["update_type"],
-            "builds": row["builds"] if usable else [],
-            **advisory_details,
-        }
-        if not usable:
-            details["message"] = row["message"] or (
-                "the offered revision changed while the request was being planned"
-            )
-        if not usable:
-            reason = plans.SELECTION_REASON_NO_AVAILABLE_UPDATE
-        elif entry.get("security_only"):
-            reason = plans.SELECTION_REASON_POLICY_SECURITY_ADVISORY
-        else:
-            reason = plans.SELECTION_REASON_POLICY_FULL
-        # The plan columns keep the listed form the shared plan checks compare;
-        # the confirmed revision is in the row's builds.
-        rpm = any(b["rpm"] for b in row["builds"])
-        rows.append(
-            {
-                "package_name": name,
-                "installed_version_snapshot": (
-                    builds.listed(row["installed_version"], rpm)
-                    if row["installed_version"]
-                    else None
-                ),
-                "available_version_snapshot": (
-                    builds.listed(wanted[name], rpm) if usable else None
-                ),
-                "selection_reason": reason,
-                "state": (
-                    plans.SELECTION_STATE_SELECTED
-                    if usable
-                    else plans.SELECTION_STATE_UNRESOLVABLE
-                ),
-                "details": details,
-                **advisory_columns,
-            }
-        )
+        usable = _still_confirmed(row, wanted[name], confirmed_builds.get(name))
+        rows.append(_selection_row(name, row, entry, wanted[name], usable))
     return rows
 
 
@@ -760,8 +845,7 @@ def window_definition(
     )
     if window is None:
         return {"id": window_id, "missing": True}
-    # pylint: disable-next=protected-access
-    schedule = patch_reboot_service._parse_window_schedule(window.schedule)
+    schedule = patch_reboot_service.parse_window_schedule(window.schedule)
     return {
         "id": window.id,
         "enabled": bool(window.enabled),
@@ -792,14 +876,10 @@ def _evidence_snapshot(db: Session, system_id: int) -> Dict[str, Any]:
     }
 
 
-def _host_preview(
-    db: Session,
-    system: System,
-    request: Dict[str, Any],
-    open_work: Dict[Tuple[int, str], int],
-    now: datetime,
+def _blank_preview(
+    db: Session, system: System, request: Dict[str, Any]
 ) -> Dict[str, Any]:
-    out: Dict[str, Any] = {
+    return {
         "system_id": system.id,
         "hostname": system.hostname,
         "disposition": BLOCKED,
@@ -819,54 +899,55 @@ def _host_preview(
         "operation_id": None,
     }
 
-    def blocked(code: str, message: str) -> Dict[str, Any]:
-        out.update(disposition=BLOCKED, code=code, message=message)
-        return out
 
-    if package_family(db, system.id) == plans.PACKAGE_MANAGER_FAMILY_UNKNOWN:
-        return blocked(
-            CODE_UNSUPPORTED,
-            "package updates are supported on the deb and EL families only",
+def _blocked_preview(out: Dict[str, Any], code: str, message: str) -> Dict[str, Any]:
+    out.update(disposition=BLOCKED, code=code, message=message)
+    return out
+
+
+def _governing_policy(
+    db: Session, system_id: int
+) -> Tuple[Optional[PatchPolicy], Optional[str], Optional[Tuple[str, str]]]:
+    """``(policy, resolution, refusal)``: the effective policy of a supported
+    host, or the ``(code, message)`` that blocks it."""
+    if package_family(db, system_id) == plans.PACKAGE_MANAGER_FAMILY_UNKNOWN:
+        return (
+            None,
+            None,
+            (
+                CODE_UNSUPPORTED,
+                "package updates are supported on the deb and EL families only",
+            ),
         )
     try:
         policy, resolution = patch_policy_service.resolve_effective_policy(
-            db, system.id
+            db, system_id
         )
     except patch_policy_service.EffectivePolicyConflict:
-        return blocked(
-            CODE_POLICY_CONFLICT,
-            "more than one patch policy applies to this host at the same tier",
+        return (
+            None,
+            None,
+            (
+                CODE_POLICY_CONFLICT,
+                "more than one patch policy applies to this host at the same tier",
+            ),
         )
     if policy is None:
-        return blocked(
-            CODE_NO_POLICY,
-            "no patch policy applies to this host. Package updates run as governed "
-            "patch plans: bind a patch policy to the host or mark one as the fleet "
-            "default, then submit again.",
+        return (
+            None,
+            None,
+            (
+                CODE_NO_POLICY,
+                "no patch policy applies to this host. Package updates run as "
+                "governed patch plans: bind a patch policy to the host or mark one "
+                "as the fleet default, then submit again.",
+            ),
         )
-    window_id = policy.maintenance_window_id
-    window = remediation.window_decision(db, window_id, now=now)
-    out["policy"] = {
-        "id": policy.id,
-        "slug": policy.slug,
-        "name": policy.name,
-        "resolution": resolution,
-        "rollout_cadence": policy.rollout_cadence,
-        "failure_policy": policy.failure_policy,
-        "scope_kind": policy.scope_kind,
-        "required_approvals": policy.required_approvals,
-        **{field: getattr(policy, field) for field in _GOVERNANCE_FIELDS},
-    }
-    security_only = request["security_only"] or policy.scope_kind == "security_only"
-    out["security_only"] = security_only
-    out["failure_threshold_percent"] = failure_threshold(policy.failure_policy)
-    out["window_definitions"] = {
-        "maintenance": window_definition(db, window_id),
-        "reboot": window_definition(db, policy.reboot_window_id),
-    }
-    out["approval_required"] = bool(policy.requires_approval)
-    out["maintenance_window"] = window
-    out["reboot_window"] = _window_view(db, policy.reboot_window_id)
+    return policy, resolution, None
+
+
+def _reboot_behavior(policy: PatchPolicy) -> Dict[str, Any]:
+    """What a policy does about reboots, as shown before confirmation."""
     reboot: Dict[str, Any] = {
         "policy": policy.reboot_policy,
         **_EVIDENCE_BEHAVIOR[policy.reboot_policy],
@@ -884,22 +965,66 @@ def _host_preview(
                 "window. An operator sends due reboots while that window is open "
                 "and verifies them."
             )
-    out["reboot"] = reboot
-    if not policy.enabled:
-        return blocked(CODE_POLICY_DISABLED, "the effective patch policy is disabled")
+    return reboot
 
+
+def _preview_governance(
+    db: Session,
+    out: Dict[str, Any],
+    policy: PatchPolicy,
+    resolution: Optional[str],
+    now: datetime,
+) -> Dict[str, Any]:
+    """Fill in the governance a policy applies to a host preview, and return the
+    maintenance window decision."""
+    window_id = policy.maintenance_window_id
+    window = remediation.window_decision(db, window_id, now=now)
+    out["policy"] = {
+        "id": policy.id,
+        "slug": policy.slug,
+        "name": policy.name,
+        "resolution": resolution,
+        "rollout_cadence": policy.rollout_cadence,
+        "failure_policy": policy.failure_policy,
+        "scope_kind": policy.scope_kind,
+        "required_approvals": policy.required_approvals,
+        **{field: getattr(policy, field) for field in _GOVERNANCE_FIELDS},
+    }
+    out["security_only"] = out["security_only"] or policy.scope_kind == "security_only"
+    out["failure_threshold_percent"] = failure_threshold(policy.failure_policy)
+    out["window_definitions"] = {
+        "maintenance": window_definition(db, window_id),
+        "reboot": window_definition(db, policy.reboot_window_id),
+    }
+    out["approval_required"] = bool(policy.requires_approval)
+    out["maintenance_window"] = window
+    out["reboot_window"] = _window_view(db, policy.reboot_window_id)
+    out["reboot"] = _reboot_behavior(policy)
+    return window
+
+
+def _preview_packages(
+    db: Session,
+    out: Dict[str, Any],
+    policy: PatchPolicy,
+    package_names: Optional[Sequence[str]],
+    open_work: Dict[Tuple[int, str], int],
+) -> List[Dict[str, Any]]:
+    """Fill in the package rows of a host preview, marking those covered by open
+    work or refused as plan candidates."""
+    system_id = out["system_id"]
     rows = _package_rows(
         db,
-        system.id,
+        system_id,
         {
             "scope_kind": policy.scope_kind,
             "scope_packages": list(policy.scope_packages or []),
         },
-        request["package_names"],
-        security_only,
+        package_names,
+        out["security_only"],
     )
     for row in rows:
-        operation_id = open_work.get((system.id, row["name"]))
+        operation_id = open_work.get((system_id, row["name"]))
         if operation_id is not None and row["state"] == PACKAGE_SELECTED:
             row.update(
                 state=PACKAGE_IN_PROGRESS,
@@ -908,36 +1033,45 @@ def _host_preview(
             )
             out["operation_id"] = operation_id
     refusals = plans.candidate_refusals(
-        db, system.id, [r["name"] for r in rows if r["state"] == PACKAGE_SELECTED]
+        db, system_id, [r["name"] for r in rows if r["state"] == PACKAGE_SELECTED]
     )
     for row in rows:
         if row["name"] in refusals:
             row.update(state=PACKAGE_BLOCKED, message=refusals[row["name"]])
     out["packages"] = rows
+    return rows
 
-    selected = [r for r in rows if r["state"] == PACKAGE_SELECTED]
-    if not selected:
-        if any(r["state"] == PACKAGE_IN_PROGRESS for r in rows):
-            out.update(
-                disposition=IN_PROGRESS,
-                code=IN_PROGRESS,
-                message="an update for these packages is already in progress",
-            )
-            return out
-        if all(r["state"] == PACKAGE_HELD for r in rows) and rows:
-            out.update(
-                disposition=NO_CHANGES, message="All requested packages are held"
-            )
-            return out
-        if not request["package_names"] and not rows:
-            what = "security updates" if security_only else "updates"
-            out.update(disposition=NO_CHANGES, message=f"No {what} to apply")
-            return out
-        reasons = "; ".join(f"{r['name']}: {r['message']}" for r in rows[:10])
-        return blocked(
-            CODE_NO_SELECTABLE, f"no requested package can be updated: {reasons}"
+
+def _nothing_selected(
+    out: Dict[str, Any], package_names: Optional[Sequence[str]]
+) -> Dict[str, Any]:
+    """The disposition of a host preview with no selectable package."""
+    rows = out["packages"]
+    if any(r["state"] == PACKAGE_IN_PROGRESS for r in rows):
+        out.update(
+            disposition=IN_PROGRESS,
+            code=IN_PROGRESS,
+            message="an update for these packages is already in progress",
         )
+        return out
+    if all(r["state"] == PACKAGE_HELD for r in rows) and rows:
+        out.update(disposition=NO_CHANGES, message="All requested packages are held")
+        return out
+    if not package_names and not rows:
+        what = "security updates" if out["security_only"] else "updates"
+        out.update(disposition=NO_CHANGES, message=f"No {what} to apply")
+        return out
+    reasons = "; ".join(f"{r['name']}: {r['message']}" for r in rows[:10])
+    return _blocked_preview(
+        out, CODE_NO_SELECTABLE, f"no requested package can be updated: {reasons}"
+    )
 
+
+def _planned_host(
+    db: Session, system: System, policy: PatchPolicy
+) -> Tuple[int, Optional[Tuple[str, str]]]:
+    """``(wave index, refusal)``: where the patch policy would plan a host, or
+    the ``(code, message)`` explaining why it cannot."""
     ordered: List[Any] = []
     if policy.rollout_cadence == "staged":
         ordered = patch_policy_service.list_policy_rings(db, policy.id)
@@ -957,14 +1091,19 @@ def _host_preview(
     reasons = list(plan_level) + list(host_row.get("block_reasons") or [])
     if host_row["state"] == plans.PLAN_HOST_STATE_BLOCKED or plan_level:
         codes = ", ".join(str(r.get("code")) for r in reasons)
-        return blocked(
+        return 0, (
             str(reasons[0].get("code")) if reasons else BLOCKED,
             f"the patch policy cannot plan this host: {codes}",
         )
-    out["wave_index"] = host_row["wave_index"]
+    return host_row["wave_index"], None
 
+
+def _runnable_preview(
+    out: Dict[str, Any], policy: PatchPolicy, window: Dict[str, Any]
+) -> Dict[str, Any]:
+    """When a plannable host's work would run under its window and approvals."""
     if not window["usable"]:
-        return blocked("window_" + window["state"], window["message"])
+        return _blocked_preview(out, "window_" + window["state"], window["message"])
     if policy.requires_approval:
         out.update(
             disposition=NEEDS_APPROVAL,
@@ -979,6 +1118,34 @@ def _host_preview(
     else:
         out.update(disposition=RUN_NOW, message="Runs immediately on confirmation")
     return out
+
+
+def _host_preview(
+    db: Session,
+    system: System,
+    request: Dict[str, Any],
+    open_work: Dict[Tuple[int, str], int],
+    now: datetime,
+) -> Dict[str, Any]:
+    out = _blank_preview(db, system, request)
+    policy, resolution, refusal = _governing_policy(db, system.id)
+    if refusal is not None:
+        return _blocked_preview(out, *refusal)
+    window = _preview_governance(db, out, policy, resolution, now)
+    if not policy.enabled:
+        return _blocked_preview(
+            out, CODE_POLICY_DISABLED, "the effective patch policy is disabled"
+        )
+
+    rows = _preview_packages(db, out, policy, request["package_names"], open_work)
+    if not any(r["state"] == PACKAGE_SELECTED for r in rows):
+        return _nothing_selected(out, request["package_names"])
+
+    wave_index, refusal = _planned_host(db, system, policy)
+    if refusal is not None:
+        return _blocked_preview(out, *refusal)
+    out["wave_index"] = wave_index
+    return _runnable_preview(out, policy, window)
 
 
 def _scope_digest(request: Dict[str, Any], hosts: List[Dict[str, Any]]) -> str:
@@ -1266,10 +1433,53 @@ def _accept_joined(
 def schedule_work(db: Session, plan_ids: Sequence[int]) -> None:  # noqa: ARG001
     """Hand plans to the background runner. ``db`` is the caller's session,
     which the runner never shares."""
-    from . import direct_update_runner
-
     for plan_id in plan_ids:
         direct_update_runner.schedule(plan_id)
+
+
+def _plan_selection(
+    db: Session, plan_id: int, system_id: int
+) -> Dict[str, PatchUpdatePlanSelectedPackage]:
+    """The rows a generated plan holds for one host, by package name."""
+    return {
+        sp.package_name: sp
+        for sp in db.query(PatchUpdatePlanSelectedPackage)
+        .join(
+            PatchUpdatePlanHost,
+            PatchUpdatePlanHost.id == PatchUpdatePlanSelectedPackage.plan_host_id,
+        )
+        .filter(
+            PatchUpdatePlanHost.plan_id == plan_id,
+            PatchUpdatePlanHost.system_id == system_id,
+        )
+    }
+
+
+def _block_unplanned_packages(
+    host: Dict[str, Any], rows: Dict[str, PatchUpdatePlanSelectedPackage]
+) -> None:
+    """Block the confirmed packages the generated plan did not select."""
+    for package in host["packages"]:
+        row = rows.get(package["name"])
+        if package["state"] != PACKAGE_SELECTED or (
+            row is not None and row.state == plans.SELECTION_STATE_SELECTED
+        ):
+            continue
+        package.update(
+            state=PACKAGE_BLOCKED,
+            message=((row.details or {}).get("message") if row else None)
+            or "the generated plan did not select this package",
+        )
+
+
+def _block_refused_host(host: Dict[str, Any]) -> None:
+    reasons = "; ".join(f"{p['name']}: {p['message']}" for p in host["packages"][:10])
+    host.update(
+        disposition=BLOCKED,
+        code=CODE_NO_SELECTABLE,
+        message=f"no requested package can be updated: {reasons}",
+    )
+    del host["plan_id"]
 
 
 def _carry_plan_refusals(db: Session, hosts: List[Dict[str, Any]]) -> Set[int]:
@@ -1280,44 +1490,16 @@ def _carry_plan_refusals(db: Session, hosts: List[Dict[str, Any]]) -> Set[int]:
     runnable: Set[int] = set()
     refused: List[Dict[str, Any]] = []
     for host in planned:
-        rows = {
-            sp.package_name: sp
-            for sp in db.query(PatchUpdatePlanSelectedPackage)
-            .join(
-                PatchUpdatePlanHost,
-                PatchUpdatePlanHost.id == PatchUpdatePlanSelectedPackage.plan_host_id,
-            )
-            .filter(
-                PatchUpdatePlanHost.plan_id == host["plan_id"],
-                PatchUpdatePlanHost.system_id == host["system_id"],
-            )
-        }
-        for package in host["packages"]:
-            row = rows.get(package["name"])
-            if package["state"] != PACKAGE_SELECTED or (
-                row is not None and row.state == plans.SELECTION_STATE_SELECTED
-            ):
-                continue
-            package.update(
-                state=PACKAGE_BLOCKED,
-                message=((row.details or {}).get("message") if row else None)
-                or "the generated plan did not select this package",
-            )
+        _block_unplanned_packages(
+            host, _plan_selection(db, host["plan_id"], host["system_id"])
+        )
         if any(p["state"] == PACKAGE_SELECTED for p in host["packages"]):
             runnable.add(host["plan_id"])
         else:
             refused.append(host)
     empty = {h["plan_id"] for h in planned} - runnable
     for host in refused:
-        reasons = "; ".join(
-            f"{p['name']}: {p['message']}" for p in host["packages"][:10]
-        )
-        host.update(
-            disposition=BLOCKED,
-            code=CODE_NO_SELECTABLE,
-            message=f"no requested package can be updated: {reasons}",
-        )
-        del host["plan_id"]
+        _block_refused_host(host)
     return empty
 
 
@@ -1706,8 +1888,6 @@ def reconcile(
     start what approval or a window was holding, continue running executions,
     and settle hosts an interruption left unresolved. With ``schedule`` the plan
     work is handed over instead of being done in this pass."""
-    from . import patch_reboot_verify_service
-
     clock = clock or datetime.utcnow
     report = {"examined": 0, "settled_hosts": 0, "audit_delivered": flush_audit(db)}
     # A verification that stopped part way is made available again.
@@ -1939,10 +2119,8 @@ def _unresolved_message(intent: Dict[str, Any]) -> str:
     check = intent.get("last_check") or {}
     found = check.get("state")
     if found == ACTIVITY_BUSY:
-        why = "Package work is still running on the host (" + ", ".join(
-            check.get("processes") or []
-        )
-        why += "). "
+        running = check.get("processes") or []
+        why = f"Package work is still running on the host ({', '.join(running)}). "
     elif found == ACTIVITY_UNKNOWN:
         why = (
             "The host's process list cannot be read, so the command may still be "
@@ -2023,6 +2201,52 @@ def _unresolved_host(
     return None
 
 
+def _confirmed_reason(reason: str, no_package_work_confirmed: bool) -> str:
+    """The redacted reason of a decision whose confirmation was given."""
+    if not no_package_work_confirmed:
+        raise DirectUpdateError(
+            "confirm that you checked the host and no package work is running",
+            "confirmation_required",
+        )
+    reason = redact_text(reason.strip())
+    if len(reason) < RESOLUTION_REASON_MIN:
+        raise DirectUpdateError("a reason is required", "confirmation_required")
+    return reason
+
+
+def _resolution_target(
+    db: Session,
+    operation: DirectPackageOperation,
+    system_id: int,
+    no_queued_delivery_confirmed: bool,
+) -> Tuple[PatchUpdateExecution, PatchUpdateExecutionHost, Optional[str]]:
+    """The unresolved host a decision applies to and how its command was sent.
+    A command that may still arrive needs its own confirmation."""
+    found = _unresolved_host(db, operation, system_id)
+    if found is None:
+        raise DirectUpdateError(
+            "this host has no command with an unknown result", CODE_NOT_UNRESOLVED
+        )
+    execution, host = found
+    delivery = (host.mutation_intent or {}).get("delivery")
+    if not host_evidence_settles(delivery) and not no_queued_delivery_confirmed:
+        raise DirectUpdateError(
+            "this command may still be queued for delivery; confirm that it can "
+            "no longer reach the host",
+            CODE_DELIVERY_CONFIRMATION,
+        )
+    return execution, host, delivery
+
+
+def _last_check(db: Session, host_id: int) -> Tuple[str, List[str]]:
+    """The ``(activity, processes)`` last recorded for an unresolved host, read
+    under its row lock, which the commit here releases."""
+    host = _locked_host(db, host_id)
+    check = (host.mutation_intent or {}).get("last_check") or {}
+    db.commit()
+    return check.get("state") or ACTIVITY_UNKNOWN, check.get("processes") or []
+
+
 def resolve_unresolved_host(
     db: Session,
     operation: DirectPackageOperation,
@@ -2044,27 +2268,10 @@ def resolve_unresolved_host(
     its outcome unknown. Nothing is sent to change the host, and success is never
     recorded without evidence."""
     clock = clock or datetime.utcnow
-    if not no_package_work_confirmed:
-        raise DirectUpdateError(
-            "confirm that you checked the host and no package work is running",
-            "confirmation_required",
-        )
-    reason = redact_text(reason.strip())
-    if len(reason) < RESOLUTION_REASON_MIN:
-        raise DirectUpdateError("a reason is required", "confirmation_required")
-    found = _unresolved_host(db, operation, system_id)
-    if found is None:
-        raise DirectUpdateError(
-            "this host has no command with an unknown result", CODE_NOT_UNRESOLVED
-        )
-    execution, host = found
-    delivery = (host.mutation_intent or {}).get("delivery")
-    if not host_evidence_settles(delivery) and not no_queued_delivery_confirmed:
-        raise DirectUpdateError(
-            "this command may still be queued for delivery; confirm that it can "
-            "no longer reach the host",
-            CODE_DELIVERY_CONFIRMATION,
-        )
+    reason = _confirmed_reason(reason, no_package_work_confirmed)
+    execution, host, delivery = _resolution_target(
+        db, operation, system_id, no_queued_delivery_confirmed
+    )
     operation_id, plan_id, host_id = operation.id, execution.plan_id, host.id
     admin = {
         "actor_user_id": actor.id,
@@ -2131,11 +2338,7 @@ def resolve_unresolved_host(
                 schedule_work(db, [plan_id])
                 return
             # What stopped the settlement, which looks at the host afresh.
-            host = _locked_host(db, host_id)
-            check = (host.mutation_intent or {}).get("last_check") or {}
-            db.commit()
-            activity = check.get("state") or ACTIVITY_UNKNOWN
-            processes = check.get("processes") or []
+            activity, processes = _last_check(db, host_id)
         if activity == ACTIVITY_BUSY:
             _keep_unresolved(db, host_id, activity, processes, clock())
             record("refused_package_work_running", activity, "denied")
@@ -2271,6 +2474,181 @@ def discard_history(db: Session, intent: Optional[Dict[str, Any]]) -> None:
 # -- dispatch hooks ---------------------------------------------------------------
 
 
+def _blocker(code: str, message: str) -> Dict[str, str]:
+    return {"code": code, "message": message}
+
+
+def _authority_blockers(
+    db: Session,
+    system: System,
+    actor_user_id: Optional[int],
+    operation: Optional[DirectPackageOperation],
+) -> List[Dict[str, str]]:
+    """The first lack of authority among the actor and the requester."""
+    people = {actor_user_id, operation.requested_by if operation else None}
+    for user_id in people:
+        problem = authority.user_authority_problem(db, user_id, {system.id})
+        if problem is not None:
+            return [_blocker("actor_authority", problem)]
+    return []
+
+
+def _policy_blockers(
+    plan: PatchUpdatePlan,
+    policy: Optional[PatchPolicy],
+    selected: PatchUpdatePlanSelectedPackage,
+) -> List[Dict[str, str]]:
+    """How the policy that applies now differs from the one confirmed."""
+    if policy is None or policy.id != plan.policy_id or not policy.enabled:
+        return [
+            _blocker(
+                "policy_changed",
+                "the policy the request was made under no longer applies to this host",
+            )
+        ]
+    frozen = plan.policy_snapshot or {}
+    blockers: List[Dict[str, str]] = []
+    changed = [
+        f
+        for f in _GOVERNANCE_FIELDS
+        if f != "required_approvals" or policy.requires_approval
+        if getattr(policy, f) != frozen.get(f)
+    ]
+    if changed:
+        blockers.append(
+            _blocker(
+                "policy_changed",
+                "the patch policy changed since the request ("
+                + ", ".join(changed)
+                + ")",
+            )
+        )
+    problem = remediation.policy_scope_problem(
+        policy.scope_kind, policy.scope_packages, selected.package_name
+    )
+    if problem is not None:
+        blockers.append(_blocker("policy_changed", problem))
+    return blockers
+
+
+def _confirmed_security_only(
+    plan: PatchUpdatePlan, system: System, policy: Optional[PatchPolicy]
+) -> bool:
+    """Whether the confirmation or the current policy limits a host to security
+    updates."""
+    confirmed = (plan.request_snapshot[SCOPE_KIND].get("hosts") or {}).get(
+        str(system.id)
+    ) or {}
+    return bool(confirmed.get("security_only")) or bool(
+        policy is not None and policy.scope_kind == "security_only"
+    )
+
+
+def _package_state(
+    db: Session, system: System, selected: PatchUpdatePlanSelectedPackage
+) -> Tuple[List[Package], List[Tuple[PackageUpdate, Package]]]:
+    """The stored packages of a frozen row's name, and their pending updates."""
+    rows = (
+        db.query(Package)
+        .filter(Package.system_id == system.id, Package.name == selected.package_name)
+        .all()
+    )
+    pending = (
+        db.query(PackageUpdate, Package)
+        .join(Package, Package.id == PackageUpdate.package_id)
+        .filter(
+            PackageUpdate.system_id == system.id, Package.name == selected.package_name
+        )
+        .all()
+    )
+    return rows, pending
+
+
+def _build_blockers(
+    approved: Sequence[Dict[str, Any]],
+    rows: Sequence[Package],
+    pending: Sequence[Tuple[PackageUpdate, Package]],
+    security_only: bool,
+) -> Tuple[List[Dict[str, str]], bool]:
+    """Blockers for the approved builds, and whether a security-limited one is no
+    longer classified as security."""
+    blockers: List[Dict[str, str]] = []
+    unclassified = False
+    for build in approved:
+        arch = build["installed_architecture"]
+        label = f" for {arch}" if arch else ""
+        matching = [p for p in rows if arch is None or p.architecture == arch]
+        if not any(
+            builds.installed_revision(p) == build["installed_version"] for p in matching
+        ):
+            blockers.append(
+                _blocker(
+                    "installed_version_changed",
+                    f"the installed version{label} is no longer the one the request "
+                    "started from",
+                )
+            )
+        kinds = {
+            upd.update_type
+            for upd, pkg in pending
+            if pkg in matching
+            and builds.offered_revision(upd, pkg) == build["target_version"]
+        }
+        if not kinds:
+            blockers.append(
+                _blocker(
+                    "candidate_changed",
+                    f"the requested revision is no longer the pending update{label}",
+                )
+            )
+        elif security_only and "security" not in kinds:
+            unclassified = True
+    return blockers, unclassified
+
+
+def _architecture_blockers(
+    approved: Sequence[Dict[str, Any]],
+    pending: Sequence[Tuple[PackageUpdate, Package]],
+) -> List[Dict[str, str]]:
+    """Pending builds of architectures the request did not include."""
+    arches = {b["installed_architecture"] for b in approved}
+    if None in arches:
+        return []
+    return [
+        _blocker(
+            "architecture_added",
+            f"an update for the {arch or 'unnamed'} build is now pending that "
+            "the request did not include",
+        )
+        for arch in sorted({pkg.architecture or "" for _u, pkg in pending} - arches)
+    ]
+
+
+def _advisory_blockers(
+    db: Session,
+    system: System,
+    selected: PatchUpdatePlanSelectedPackage,
+    readings: Optional[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    """Whether an advisory still selects a security-limited row's revision."""
+    readings = {} if readings is None else readings
+    if "advisories" not in readings:
+        readings["advisories"] = plans.security_selection(db, system.id)
+    advisory, reason = _selecting_advisory(
+        readings["advisories"].get(selected.package_name),
+        selected.available_version_snapshot,
+    )
+    if advisory is not None:
+        return []
+    return [
+        _blocker(
+            "advisory_changed",
+            "the update is limited to security updates and no advisory "
+            f"selects the requested revision any more: {reason}",
+        )
+    ]
+
+
 def revalidate_row(
     db: Session,
     system: System,
@@ -2288,134 +2666,41 @@ def revalidate_row(
         .filter(PatchUpdatePlanHost.id == selected.plan_host_id)
         .first()
     )
-    blockers: List[Dict[str, str]] = []
-
-    def block(code: str, message: str) -> None:
-        blockers.append({"code": code, "message": message})
-
     if plan is None:
-        block("plan_gone", "the plan no longer exists")
-        return blockers
+        return [_blocker("plan_gone", "the plan no longer exists")]
     operation = get_operation_row(db, plan.request_snapshot[SCOPE_KIND]["operation_id"])
-    people = {actor_user_id, operation.requested_by if operation else None}
-    for user_id in people:
-        problem = authority.user_authority_problem(db, user_id, {system.id})
-        if problem is not None:
-            block("actor_authority", problem)
-            break
-    frozen = plan.policy_snapshot or {}
+    blockers = _authority_blockers(db, system, actor_user_id, operation)
     try:
         policy, _kind = patch_policy_service.resolve_effective_policy(db, system.id)
     except patch_policy_service.EffectivePolicyConflict:
         policy = None
-    if policy is None or policy.id != plan.policy_id or not policy.enabled:
-        block(
-            "policy_changed",
-            "the policy the request was made under no longer applies to this host",
-        )
-    else:
-        changed = [
-            f
-            for f in _GOVERNANCE_FIELDS
-            if f != "required_approvals" or policy.requires_approval
-            if getattr(policy, f) != frozen.get(f)
-        ]
-        if changed:
-            block(
-                "policy_changed",
-                "the patch policy changed since the request ("
-                + ", ".join(changed)
-                + ")",
-            )
-        problem = remediation.policy_scope_problem(
-            policy.scope_kind, policy.scope_packages, selected.package_name
-        )
-        if problem is not None:
-            block("policy_changed", problem)
-    confirmed = (plan.request_snapshot[SCOPE_KIND].get("hosts") or {}).get(
-        str(system.id)
-    ) or {}
-    security_only = bool(confirmed.get("security_only")) or bool(
-        policy is not None and policy.scope_kind == "security_only"
-    )
-    rows = (
-        db.query(Package)
-        .filter(Package.system_id == system.id, Package.name == selected.package_name)
-        .all()
-    )
+    blockers += _policy_blockers(plan, policy, selected)
+    security_only = _confirmed_security_only(plan, system, policy)
+    rows, pending = _package_state(db, system, selected)
     if any(p.is_held for p in rows):
-        block("held_package", "the package was held after the request")
-    pending = (
-        db.query(PackageUpdate, Package)
-        .join(Package, Package.id == PackageUpdate.package_id)
-        .filter(
-            PackageUpdate.system_id == system.id, Package.name == selected.package_name
+        blockers.append(
+            _blocker("held_package", "the package was held after the request")
         )
-        .all()
-    )
     approved = builds.of_row(selected)
-    unclassified = False
-    for build in approved:
-        arch = build["installed_architecture"]
-        label = f" for {arch}" if arch else ""
-        matching = [p for p in rows if arch is None or p.architecture == arch]
-        if not any(
-            builds.installed_revision(p) == build["installed_version"] for p in matching
-        ):
-            block(
-                "installed_version_changed",
-                f"the installed version{label} is no longer the one the request "
-                "started from",
-            )
-        kinds = {
-            upd.update_type
-            for upd, pkg in pending
-            if pkg in matching
-            and builds.offered_revision(upd, pkg) == build["target_version"]
-        }
-        if not kinds:
-            block(
-                "candidate_changed",
-                f"the requested revision is no longer the pending update{label}",
-            )
-        elif security_only and "security" not in kinds:
-            unclassified = True
-    arches = {b["installed_architecture"] for b in approved}
-    if None not in arches:
-        for arch in sorted({pkg.architecture or "" for _u, pkg in pending} - arches):
-            block(
-                "architecture_added",
-                f"an update for the {arch or 'unnamed'} build is now pending that "
-                "the request did not include",
-            )
+    found, unclassified = _build_blockers(approved, rows, pending, security_only)
+    blockers += found
+    blockers += _architecture_blockers(approved, pending)
     if unclassified:
-        block(
-            "classification_changed",
-            "the update is limited to security updates and the requested revision "
-            "is no longer classified as one",
+        blockers.append(
+            _blocker(
+                "classification_changed",
+                "the update is limited to security updates and the requested "
+                "revision is no longer classified as one",
+            )
         )
     elif security_only and not any(b["code"] == "candidate_changed" for b in blockers):
-        readings = {} if readings is None else readings
-        if "advisories" not in readings:
-            readings["advisories"] = plans.security_selection(db, system.id)
-        advisory, reason = _selecting_advisory(
-            readings["advisories"].get(selected.package_name),
-            selected.available_version_snapshot,
-        )
-        if advisory is None:
-            block(
-                "advisory_changed",
-                "the update is limited to security updates and no advisory "
-                f"selects the requested revision any more: {reason}",
-            )
+        blockers += _advisory_blockers(db, system, selected, readings)
     return blockers
 
 
 @contextlib.contextmanager
 def host_guard(db: Session, execution_host: PatchUpdateExecutionHost) -> Iterator[bool]:
     """Yields False when other package work holds a direct update host."""
-    from .package_service import _host_worklock
-
     selected = dispatch.selected_packages_for_host(db, execution_host.plan_host_id)
     system_id = execution_host.system_id_snapshot
     if not selected or not _is_direct_row(selected[0]) or system_id is None:
@@ -2466,8 +2751,7 @@ def _opening_judgement(
             .first()
         )
         schedule = (
-            # pylint: disable-next=protected-access
-            patch_reboot_service._parse_window_schedule(window.schedule)
+            patch_reboot_service.parse_window_schedule(window.schedule)
             if window is not None and window.enabled
             else None
         )
@@ -2583,7 +2867,7 @@ def observe(db: Session, system: System) -> Optional[builds.Observed]:
         manager = service._get_pkg_manager(system)
         with transport_control.watchdog(
             transport_control.PROBE_SECONDS + 30,
-            lambda: service.ssh_service.close_all_connections(),
+            service.ssh_service.close_all_connections,
         ):
             packages = service._observe_installed_packages(
                 system.id, manager, service._get_commands(manager)
@@ -2631,7 +2915,7 @@ def _rescan(db: Session, system_id: int) -> None:
     try:
         with transport_control.watchdog(
             transport_control.SCAN_SECONDS,
-            lambda: service.ssh_service.close_all_connections(),
+            service.ssh_service.close_all_connections,
         ):
             service.scan_packages(system_id, refresh=True)
     except Exception as exc:  # pylint: disable=broad-except
@@ -2669,7 +2953,7 @@ def _reboot_need(
     service = PackageService(db)
     with transport_control.watchdog(
         transport_control.PROBE_SECONDS,
-        lambda: service.ssh_service.close_all_connections(),
+        service.ssh_service.close_all_connections,
     ):
         # pylint: disable-next=protected-access
         return service._collect_reboot_evidence(system)
@@ -3145,6 +3429,72 @@ def reboot_window_change(
     return None
 
 
+def _sender_hold(
+    db: Session,
+    execution: PatchUpdateExecution,
+    system_id: int,
+    sender_user_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Whether the sender and the requester still have authority over a host."""
+    for user_id in (sender_user_id, _requester_id(db, execution)):
+        problem = authority.user_authority_problem(db, user_id, {system_id})
+        if problem is not None:
+            return _blocker("actor_authority", problem)
+    return None
+
+
+def _host_reboot_hold(
+    db: Session, plan: PatchUpdatePlan, system_id: int
+) -> Optional[Dict[str, Any]]:
+    """Whether a host's unresolved package work or its present policy forbids the
+    reboot."""
+    frozen_policy = plan.policy_snapshot or {}
+    if unresolved_send(db, system_id):
+        return _blocker(
+            "package_work_unresolved",
+            "a package command sent to this host has no result yet, so the "
+            "host is not rebooted",
+        )
+    try:
+        policy, _kind = patch_policy_service.resolve_effective_policy(db, system_id)
+    except patch_policy_service.EffectivePolicyConflict:
+        policy = None
+    if (
+        policy is None
+        or policy.id != plan.policy_id
+        or not policy.enabled
+        or policy.reboot_policy != frozen_policy.get("reboot_policy")
+        or policy.reboot_window_id != frozen_policy.get("reboot_window_id")
+    ):
+        return _blocker(
+            "reboot_policy_changed",
+            "the patch policy that authorized this reboot changed or no "
+            "longer applies, so it is not sent",
+        )
+    return None
+
+
+def _reboot_window_hold(
+    db: Session, plan: PatchUpdatePlan, now: datetime
+) -> Optional[Dict[str, Any]]:
+    """Whether the confirmed reboot window forbids sending at ``now``."""
+    frozen = (plan.request_snapshot[SCOPE_KIND].get("windows") or {}).get("reboot")
+    if frozen is None:
+        return _blocker(
+            "reboot_window_unset", "no reboot window was confirmed for this update"
+        )
+    decision = remediation.window_decision(db, frozen["id"], now=now)
+    if decision["state"] != "open":
+        return _blocker("reboot_window_" + decision["state"], decision["message"])
+    if window_definition(db, frozen["id"]) != frozen:
+        return _blocker(
+            "reboot_window_changed",
+            "the reboot window changed since the request was confirmed, so the "
+            "reboot is not sent",
+        )
+    return None
+
+
 def reboot_hold(
     db: Session,
     execution: PatchUpdateExecution,
@@ -3161,58 +3511,15 @@ def reboot_hold(
     plan = _plan_of(db, execution)
     if not is_direct_plan(plan):
         return None
-
-    def hold(code: str, message: str) -> Dict[str, Any]:
-        return {"code": code, "message": message}
-
     if sender_user_id is not None and row.system_id_snapshot is not None:
-        for user_id in (sender_user_id, _requester_id(db, execution)):
-            problem = authority.user_authority_problem(
-                db, user_id, {row.system_id_snapshot}
-            )
-            if problem is not None:
-                return hold("actor_authority", problem)
-    frozen_policy = plan.policy_snapshot or {}
+        hold = _sender_hold(db, execution, row.system_id_snapshot, sender_user_id)
+        if hold is not None:
+            return hold
     if row.system_id_snapshot is not None:
-        if unresolved_send(db, row.system_id_snapshot):
-            return hold(
-                "package_work_unresolved",
-                "a package command sent to this host has no result yet, so the "
-                "host is not rebooted",
-            )
-        try:
-            policy, _kind = patch_policy_service.resolve_effective_policy(
-                db, row.system_id_snapshot
-            )
-        except patch_policy_service.EffectivePolicyConflict:
-            policy = None
-        if (
-            policy is None
-            or policy.id != plan.policy_id
-            or not policy.enabled
-            or policy.reboot_policy != frozen_policy.get("reboot_policy")
-            or policy.reboot_window_id != frozen_policy.get("reboot_window_id")
-        ):
-            return hold(
-                "reboot_policy_changed",
-                "the patch policy that authorized this reboot changed or no "
-                "longer applies, so it is not sent",
-            )
-    frozen = (plan.request_snapshot[SCOPE_KIND].get("windows") or {}).get("reboot")
-    if frozen is None:
-        return hold(
-            "reboot_window_unset", "no reboot window was confirmed for this update"
-        )
-    decision = remediation.window_decision(db, frozen["id"], now=now)
-    if decision["state"] != "open":
-        return hold("reboot_window_" + decision["state"], decision["message"])
-    if window_definition(db, frozen["id"]) != frozen:
-        return hold(
-            "reboot_window_changed",
-            "the reboot window changed since the request was confirmed, so the "
-            "reboot is not sent",
-        )
-    return None
+        hold = _host_reboot_hold(db, plan, row.system_id_snapshot)
+        if hold is not None:
+            return hold
+    return _reboot_window_hold(db, plan, now)
 
 
 def reboots_verified(db: Session, execution: PatchUpdateExecution) -> None:
@@ -3341,17 +3648,10 @@ def _action(code: str, message: str) -> Dict[str, str]:
     return {"code": code, "message": message}
 
 
-def _reboot_view(
-    row: Optional[PatchUpdateExecutionReboot],
-    hold: Optional[Dict[str, Any]] = None,
-    holds_later_rings: bool = False,
-) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, str]]]:
-    """The reboot of one host and what it waits for. ``hold`` is why a due
-    reboot may not be sent now."""
-    if row is None:
-        return None, None
-    details = row.decision_details or {}
-    view = {
+def _reboot_fields(
+    row: PatchUpdateExecutionReboot, details: Dict[str, Any]
+) -> Dict[str, Any]:
+    return {
         "state": row.state,
         "decision_code": row.decision_code,
         "policy": row.reboot_policy_snapshot,
@@ -3366,6 +3666,83 @@ def _reboot_view(
         "sent_at": _iso(row.started_at),
         "verified_at": _iso(row.verified_at),
     }
+
+
+def _pending_reboot_action(
+    unknown: bool, scheduling: Optional[str], queue: str, rings: str
+) -> Dict[str, str]:
+    if unknown:
+        return _action(
+            "resolve_reboot_evidence",
+            "Whether the host needs a reboot is unknown, so none is scheduled. Fix "
+            f"why it cannot answer, then re-check its evidence in {queue}.{rings}",
+        )
+    if scheduling == "window_unset":
+        return _action(
+            "reboot_window_unset",
+            "A reboot is needed and the policy has no reboot window, so Praxis "
+            "does not send it. Reboot the host through your change process, then "
+            f"reconcile {queue}.{rings}",
+        )
+    if scheduling == "window_changed":
+        return _action(
+            "reboot_window_changed",
+            "The reboot window changed since the request was confirmed, so Praxis "
+            f"does not send this reboot. Handle it through your change process.{rings}",
+        )
+    return _action(
+        "reboot_pending",
+        "A reboot is pending and not scheduled. Check the reboot window, then "
+        f"reconcile {queue}.{rings}",
+    )
+
+
+def _scheduled_reboot_action(
+    hold: Optional[Dict[str, Any]], queue: str, rings: str
+) -> Dict[str, str]:
+    if hold is not None:
+        return _action(
+            hold["code"], f"The reboot is not sent now: {hold['message']}.{rings}"
+        )
+    return _action(
+        "dispatch_reboot",
+        "Praxis sends this reboot once the scheduled time is reached, while the "
+        f"reboot window is open. It can be changed in {queue}.{rings}",
+    )
+
+
+def _failed_reboot_action(
+    row: PatchUpdateExecutionReboot,
+    holds_later_rings: bool,
+    queue: str,
+    rings: str,
+) -> Dict[str, str]:
+    if row.started_at is None:
+        return _action(
+            "reboot_not_sent",
+            "The reboot was refused before anything was sent. Set a valid sudo "
+            f"method on the host's credential, then reset it in {queue}.{rings}",
+        )
+    return _action(
+        "reboot_failed",
+        "A reboot was sent and it or its verification failed. It is not sent "
+        f"again on its own. Check the host, then retry verification in {queue}, "
+        "or reset the reboot once the host shows it never rebooted."
+        + (
+            " Later rollout rings do not run; cancel the operation to close it."
+            if holds_later_rings
+            else ""
+        ),
+    )
+
+
+def _reboot_action(
+    row: PatchUpdateExecutionReboot,
+    details: Dict[str, Any],
+    hold: Optional[Dict[str, Any]],
+    holds_later_rings: bool,
+) -> Optional[Dict[str, str]]:
+    """What a reboot row waits for, or ``None``."""
     unknown = row.decision_code == patch_reboot_service.REBOOT_DECISION_EVIDENCE_UNKNOWN
     scheduling = (details.get("scheduling") or {}).get("outcome")
     queue = f"the reboot queue of execution {row.execution_id}"
@@ -3378,66 +3755,34 @@ def _reboot_view(
                 "The reboot batch was canceled, so this host is not rebooted. Later "
                 "rollout rings do not run; cancel the operation to close it.",
             )
-    elif row.state == "pending" and unknown:
-        action = _action(
-            "resolve_reboot_evidence",
-            "Whether the host needs a reboot is unknown, so none is scheduled. Fix "
-            f"why it cannot answer, then re-check its evidence in {queue}.{rings}",
-        )
-    elif row.state == "pending" and scheduling == "window_unset":
-        action = _action(
-            "reboot_window_unset",
-            "A reboot is needed and the policy has no reboot window, so Praxis "
-            "does not send it. Reboot the host through your change process, then "
-            f"reconcile {queue}.{rings}",
-        )
-    elif row.state == "pending" and scheduling == "window_changed":
-        action = _action(
-            "reboot_window_changed",
-            "The reboot window changed since the request was confirmed, so Praxis "
-            f"does not send this reboot. Handle it through your change process.{rings}",
-        )
     elif row.state == "pending":
-        action = _action(
-            "reboot_pending",
-            "A reboot is pending and not scheduled. Check the reboot window, then "
-            f"reconcile {queue}.{rings}",
-        )
-    elif row.state == "scheduled" and hold is not None:
-        action = _action(
-            hold["code"], f"The reboot is not sent now: {hold['message']}.{rings}"
-        )
+        action = _pending_reboot_action(unknown, scheduling, queue, rings)
     elif row.state == "scheduled":
-        action = _action(
-            "dispatch_reboot",
-            "Praxis sends this reboot once the scheduled time is reached, while the "
-            f"reboot window is open. It can be changed in {queue}.{rings}",
-        )
+        action = _scheduled_reboot_action(hold, queue, rings)
     elif row.state in ("rebooting", "verifying"):
         action = _action(
             "verify_reboot",
             "Praxis verifies this reboot once the grace period has passed, from "
             f"facts collected from the host. It can be asked now from {queue}.{rings}",
         )
-    elif row.state == "failed" and row.started_at is None:
-        action = _action(
-            "reboot_not_sent",
-            "The reboot was refused before anything was sent. Set a valid sudo "
-            f"method on the host's credential, then reset it in {queue}.{rings}",
-        )
     elif row.state == "failed":
-        action = _action(
-            "reboot_failed",
-            "A reboot was sent and it or its verification failed. It is not sent "
-            f"again on its own. Check the host, then retry verification in {queue}, "
-            "or reset the reboot once the host shows it never rebooted."
-            + (
-                " Later rollout rings do not run; cancel the operation to close it."
-                if holds_later_rings
-                else ""
-            ),
-        )
-    return view, action
+        action = _failed_reboot_action(row, holds_later_rings, queue, rings)
+    return action
+
+
+def _reboot_view(
+    row: Optional[PatchUpdateExecutionReboot],
+    hold: Optional[Dict[str, Any]] = None,
+    holds_later_rings: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, str]]]:
+    """The reboot of one host and what it waits for. ``hold`` is why a due
+    reboot may not be sent now."""
+    if row is None:
+        return None, None
+    details = row.decision_details or {}
+    return _reboot_fields(row, details), _reboot_action(
+        row, details, hold, holds_later_rings
+    )
 
 
 def _current_hold(
@@ -3480,10 +3825,9 @@ _PRE_RUN_ACTIONS = {
 }
 
 
-def _host_record(
-    db: Session, operation: DirectPackageOperation, frozen: Dict[str, Any]
-) -> Dict[str, Any]:
-    record: Dict[str, Any] = {
+def _blank_record(frozen: Dict[str, Any]) -> Dict[str, Any]:
+    """A host record as its request froze it, before any later state."""
+    return {
         "system_id": frozen["system_id"],
         "hostname": frozen["hostname"],
         "status": frozen["disposition"],
@@ -3511,17 +3855,254 @@ def _host_record(
         "delivery": None,
         "delivery_confirmation_required": False,
     }
+
+
+def _unplanned_action(frozen: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """The pending action of a host that was given no plan."""
+    if frozen["disposition"] == IN_PROGRESS:
+        return _action(
+            IN_PROGRESS,
+            f"Follow operation {frozen.get('operation_id')}, which covers "
+            "these packages.",
+        )
+    if frozen["disposition"] == BLOCKED:
+        return _action(frozen["code"] or BLOCKED, frozen["message"])
+    return None
+
+
+def _wait_for_window(record: Dict[str, Any], problem: Dict[str, Any]) -> None:
+    record["maintenance_window"] = problem["window"]
+    record["pending_action"] = _action(problem["code"], problem["message"])
+
+
+def _ready_status(
+    db: Session,
+    operation: DirectPackageOperation,
+    record: Dict[str, Any],
+    plan: PatchUpdatePlan,
+) -> str:
+    """The status of a plan that is ready but has no execution yet."""
+    problem = window_problem(db, plan)
+    if problem is not None:
+        _wait_for_window(record, problem)
+        return WAITS_FOR_WINDOW
+    trouble = authority.user_authority_problem(
+        db, operation.requested_by, {record["system_id"]}
+    )
+    if trouble is not None:
+        record["pending_action"] = _action("actor_authority", trouble)
+    return "queued"
+
+
+def _apply_unstarted(
+    db: Session,
+    operation: DirectPackageOperation,
+    record: Dict[str, Any],
+    plan: PatchUpdatePlan,
+    approval: Optional[PatchApproval],
+) -> None:
+    """Complete the record of a host whose plan has not started running."""
+    record["message"] = None
+    if plan.archived_at is not None or plan.state in ("canceled", "superseded"):
+        status = "canceled"
+        if approval is not None and approval.status == "pending":
+            record["approval"]["status"] = "withdrawn"
+    elif plan.state == "blocked":
+        status = "rejected" if approval is not None else BLOCKED
+    elif plan.state == "awaiting_approval":
+        status = (
+            "approval_expired"
+            if _approval_expired(approval, datetime.utcnow())
+            else "pending_approval"
+        )
+    else:
+        status = _ready_status(db, operation, record, plan)
+    record["status"] = status
+    if status in _PRE_RUN_ACTIONS:
+        record["pending_action"] = _action(status, _PRE_RUN_ACTIONS[status])
+
+
+def _pending_status(
+    db: Session,
+    operation: DirectPackageOperation,
+    record: Dict[str, Any],
+    plan: PatchUpdatePlan,
+    execution: PatchUpdateExecution,
+    host: PatchUpdateExecutionHost,
+) -> str:
+    """The status of a host its execution has not claimed, noting in the record
+    what it waits for."""
+    problem = window_problem(db, plan)
+    if execution.state == "paused":
+        record["pending_action"] = _action(
+            "execution_paused",
+            "The execution is paused. Resume or cancel it on the plan.",
+        )
+        return "paused"
+    if execution.state == "canceled":
+        return "canceled"
+    if problem is not None:
+        _wait_for_window(record, problem)
+        return WAITS_FOR_WINDOW
+    gate = patch_reboot_service.is_wave_blocked_by_reboot_gate(
+        db, execution.id, host.wave_index
+    )
+    if gate is not None:
+        record["pending_action"] = _action(
+            "waiting_earlier_ring",
+            "Waiting for the reboots of an earlier rollout ring. See that "
+            "host for what is pending.",
+        )
+    elif _in_flight(db, operation) >= operation.request["max_parallel"]:
+        record["pending_action"] = _action(
+            "waiting_capacity", _capacity_message(operation)
+        )
+    return "queued"
+
+
+def _apply_package_results(db: Session, record: Dict[str, Any], host_id: int) -> None:
+    results = {
+        r.package_name: r
+        for r in db.query(PatchUpdateExecutionHostPackage).filter(
+            PatchUpdateExecutionHostPackage.execution_host_id == host_id
+        )
+    }
+    for package in record["packages"]:
+        result = results.get(package["name"])
+        if result is not None and package["state"] == PACKAGE_SELECTED:
+            package["outcome"] = result.outcome
+            package["installed_after"] = result.installed_version_after
+
+
+def _apply_running(record: Dict[str, Any], intent: Dict[str, Any]) -> None:
+    """What is known about a command that has no result yet."""
+    record["host_check"] = intent.get("last_check")
+    record["delivery"] = intent.get("delivery")
+    record["delivery_confirmation_required"] = bool(
+        intent.get("unconfirmed")
+    ) and not host_evidence_settles(intent.get("delivery"))
+    record["pending_action"] = (
+        _action(CODE_SEND_UNCONFIRMED, _unresolved_message(intent))
+        if intent.get("unconfirmed")
+        else _action(
+            "running",
+            "The package command is running. It is not sent again if the run "
+            "is interrupted by a restart.",
+        )
+    )
+
+
+def _apply_host_result(
+    record: Dict[str, Any], host: PatchUpdateExecutionHost
+) -> Optional[Dict[str, Any]]:
+    """Fill in what the execution host reports, and return its verification."""
+    details = host.error_details or {}
+    verification = details.get(SCOPE_KIND)
+    if verification:
+        record["verification"] = verification
+        record["message"] = verification.get("message")
+    elif host.state == "failed":
+        failures = details.get("failures") or []
+        record["message"] = "; ".join(
+            f"{f['package']}: {b['message']}" for f in failures for b in f["blockers"]
+        ) or details.get("message")
+    elif host.state == "running":
+        _apply_running(record, host.mutation_intent or {})
+    return verification
+
+
+def _apply_reboot(
+    db: Session,
+    record: Dict[str, Any],
+    execution: PatchUpdateExecution,
+    host: PatchUpdateExecutionHost,
+    verification: Optional[Dict[str, Any]],
+) -> None:
+    """Fill in a host's reboot, and the action it or a missing decision needs."""
+    reboot_row = (
+        db.query(PatchUpdateExecutionReboot)
+        .filter(PatchUpdateExecutionReboot.execution_host_id == host.id)
+        .first()
+    )
+    execution_open = execution.state in executions.NON_TERMINAL_EXECUTION_STATES
+    holds_later_rings = execution_open and (
+        db.query(PatchUpdateExecutionHost.id)
+        .filter(
+            PatchUpdateExecutionHost.execution_id == execution.id,
+            PatchUpdateExecutionHost.state == "pending",
+            PatchUpdateExecutionHost.wave_index > host.wave_index,
+        )
+        .first()
+        is not None
+    )
+    record["reboot"], reboot_action = _reboot_view(
+        reboot_row, _current_hold(db, execution, reboot_row), holds_later_rings
+    )
+    record["reboot_evidence"] = (record["reboot"] or {}).get("evidence")
+    if (verification or {}).get("reboot_evidence"):
+        record["reboot_evidence"] = verification["reboot_evidence"]
+    if reboot_action is not None:
+        record["pending_action"] = reboot_action
+    elif reboot_row is None and host.state == "succeeded":
+        record["pending_action"] = _undecided_reboot_action(execution_open)
+
+
+def _undecided_reboot_action(execution_open: bool) -> Dict[str, str]:
+    if execution_open:
+        return _action(
+            REBOOT_DECISION_PENDING,
+            "The reboot decision is recorded when the rollout wave finishes.",
+        )
+    return _action(
+        "reconcile_reboot_queue",
+        "No reboot decision is recorded yet. If this does not clear, "
+        "reconcile the reboot queue.",
+    )
+
+
+def _followup_action(
+    state: str, verification: Dict[str, Any]
+) -> Optional[Dict[str, str]]:
+    """What a host whose result needs attention asks of an operator."""
+    if verification.get("closed_by_administrator"):
+        return _action(
+            CODE_CLOSED_UNRESOLVED,
+            "An administrator closed this host without knowing what is "
+            "installed, and no reboot is queued for it. Check the host, scan "
+            "it, check whether it needs a reboot and submit a new update.",
+        )
+    if state == "failed" and verification.get("command_succeeded"):
+        return _action(
+            "update_unconfirmed",
+            "The installed versions do not confirm the update, so the host "
+            "failed and no reboot is queued for it. Scan the host, check "
+            "whether it needs a reboot, and submit a new update.",
+        )
+    if state == "failed":
+        return _action(
+            "update_failed",
+            "The update did not complete. Fix the cause, scan the host and "
+            "submit a new update.",
+        )
+    if verification.get("status") in (
+        VERIFY_FAILED,
+        VERIFY_PARTIAL,
+        VERIFY_UNAVAILABLE,
+    ):
+        return _action(
+            "verification_" + verification["status"],
+            "The installed versions do not confirm the whole update. Scan the "
+            "host and review its packages.",
+        )
+    return None
+
+
+def _host_record(
+    db: Session, operation: DirectPackageOperation, frozen: Dict[str, Any]
+) -> Dict[str, Any]:
+    record = _blank_record(frozen)
     if record["plan_id"] is None:
-        if frozen["disposition"] == IN_PROGRESS:
-            record["pending_action"] = _action(
-                IN_PROGRESS,
-                f"Follow operation {frozen.get('operation_id')}, which covers "
-                "these packages.",
-            )
-        elif frozen["disposition"] == BLOCKED:
-            record["pending_action"] = _action(
-                frozen["code"] or BLOCKED, frozen["message"]
-            )
+        record["pending_action"] = _unplanned_action(frozen)
         return record
     plan = (
         db.query(PatchUpdatePlan)
@@ -3550,35 +4131,7 @@ def _host_record(
     )
     execution = _latest_execution(db, plan.id)
     if execution is None or plan_host is None:
-        record["message"] = None
-        if plan.archived_at is not None or plan.state in ("canceled", "superseded"):
-            status = "canceled"
-            if approval is not None and approval.status == "pending":
-                record["approval"]["status"] = "withdrawn"
-        elif plan.state == "blocked":
-            status = "rejected" if approval is not None else BLOCKED
-        elif plan.state == "awaiting_approval":
-            status = (
-                "approval_expired"
-                if _approval_expired(approval, datetime.utcnow())
-                else "pending_approval"
-            )
-        else:
-            problem = window_problem(db, plan)
-            if problem is not None:
-                status = WAITS_FOR_WINDOW
-                record["maintenance_window"] = problem["window"]
-                record["pending_action"] = _action(problem["code"], problem["message"])
-            else:
-                status = "queued"
-                trouble = authority.user_authority_problem(
-                    db, operation.requested_by, {frozen["system_id"]}
-                )
-                if trouble is not None:
-                    record["pending_action"] = _action("actor_authority", trouble)
-        record["status"] = status
-        if status in _PRE_RUN_ACTIONS:
-            record["pending_action"] = _action(status, _PRE_RUN_ACTIONS[status])
+        _apply_unstarted(db, operation, record, plan, approval)
         return record
 
     record["execution_id"] = execution.id
@@ -3596,141 +4149,14 @@ def _host_record(
     record["message"] = None
     status = host.state
     if host.state == "pending":
-        problem = window_problem(db, plan)
-        if execution.state == "paused":
-            status = "paused"
-            record["pending_action"] = _action(
-                "execution_paused",
-                "The execution is paused. Resume or cancel it on the plan.",
-            )
-        elif execution.state == "canceled":
-            status = "canceled"
-        elif problem is not None:
-            status = WAITS_FOR_WINDOW
-            record["maintenance_window"] = problem["window"]
-            record["pending_action"] = _action(problem["code"], problem["message"])
-        else:
-            status = "queued"
-            gate = patch_reboot_service.is_wave_blocked_by_reboot_gate(
-                db, execution.id, host.wave_index
-            )
-            if gate is not None:
-                record["pending_action"] = _action(
-                    "waiting_earlier_ring",
-                    "Waiting for the reboots of an earlier rollout ring. See that "
-                    "host for what is pending.",
-                )
-            elif _in_flight(db, operation) >= operation.request["max_parallel"]:
-                record["pending_action"] = _action(
-                    "waiting_capacity", _capacity_message(operation)
-                )
+        status = _pending_status(db, operation, record, plan, execution, host)
     record["status"] = status
 
-    results = {
-        r.package_name: r
-        for r in db.query(PatchUpdateExecutionHostPackage).filter(
-            PatchUpdateExecutionHostPackage.execution_host_id == host.id
-        )
-    }
-    for package in record["packages"]:
-        result = results.get(package["name"])
-        if result is not None and package["state"] == PACKAGE_SELECTED:
-            package["outcome"] = result.outcome
-            package["installed_after"] = result.installed_version_after
-    details = host.error_details or {}
-    verification = details.get(SCOPE_KIND)
-    if verification:
-        record["verification"] = verification
-        record["message"] = verification.get("message")
-    elif host.state == "failed":
-        failures = details.get("failures") or []
-        record["message"] = "; ".join(
-            f"{f['package']}: {b['message']}" for f in failures for b in f["blockers"]
-        ) or details.get("message")
-    elif host.state == "running":
-        intent = host.mutation_intent or {}
-        record["host_check"] = intent.get("last_check")
-        record["delivery"] = intent.get("delivery")
-        record["delivery_confirmation_required"] = bool(
-            intent.get("unconfirmed")
-        ) and not host_evidence_settles(intent.get("delivery"))
-        record["pending_action"] = (
-            _action(CODE_SEND_UNCONFIRMED, _unresolved_message(intent))
-            if intent.get("unconfirmed")
-            else _action(
-                "running",
-                "The package command is running. It is not sent again if the run "
-                "is interrupted by a restart.",
-            )
-        )
-    reboot_row = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(PatchUpdateExecutionReboot.execution_host_id == host.id)
-        .first()
-    )
-    execution_open = execution.state in executions.NON_TERMINAL_EXECUTION_STATES
-    holds_later_rings = execution_open and (
-        db.query(PatchUpdateExecutionHost.id)
-        .filter(
-            PatchUpdateExecutionHost.execution_id == execution.id,
-            PatchUpdateExecutionHost.state == "pending",
-            PatchUpdateExecutionHost.wave_index > host.wave_index,
-        )
-        .first()
-        is not None
-    )
-    record["reboot"], reboot_action = _reboot_view(
-        reboot_row, _current_hold(db, execution, reboot_row), holds_later_rings
-    )
-    record["reboot_evidence"] = (record["reboot"] or {}).get("evidence")
-    if (verification or {}).get("reboot_evidence"):
-        record["reboot_evidence"] = verification["reboot_evidence"]
-    if reboot_action is not None:
-        record["pending_action"] = reboot_action
-    elif reboot_row is None and host.state == "succeeded":
-        record["pending_action"] = (
-            _action(
-                REBOOT_DECISION_PENDING,
-                "The reboot decision is recorded when the rollout wave finishes.",
-            )
-            if execution_open
-            else _action(
-                "reconcile_reboot_queue",
-                "No reboot decision is recorded yet. If this does not clear, "
-                "reconcile the reboot queue.",
-            )
-        )
+    _apply_package_results(db, record, host.id)
+    verification = _apply_host_result(record, host)
+    _apply_reboot(db, record, execution, host, verification)
     if record["pending_action"] is None:
-        if (verification or {}).get("closed_by_administrator"):
-            record["pending_action"] = _action(
-                CODE_CLOSED_UNRESOLVED,
-                "An administrator closed this host without knowing what is "
-                "installed, and no reboot is queued for it. Check the host, scan "
-                "it, check whether it needs a reboot and submit a new update.",
-            )
-        elif host.state == "failed" and (verification or {}).get("command_succeeded"):
-            record["pending_action"] = _action(
-                "update_unconfirmed",
-                "The installed versions do not confirm the update, so the host "
-                "failed and no reboot is queued for it. Scan the host, check "
-                "whether it needs a reboot, and submit a new update.",
-            )
-        elif host.state == "failed":
-            record["pending_action"] = _action(
-                "update_failed",
-                "The update did not complete. Fix the cause, scan the host and "
-                "submit a new update.",
-            )
-        elif (verification or {}).get("status") in (
-            VERIFY_FAILED,
-            VERIFY_PARTIAL,
-            VERIFY_UNAVAILABLE,
-        ):
-            record["pending_action"] = _action(
-                "verification_" + verification["status"],
-                "The installed versions do not confirm the whole update. Scan the "
-                "host and review its packages.",
-            )
+        record["pending_action"] = _followup_action(host.state, verification or {})
     return record
 
 
@@ -3821,6 +4247,68 @@ def list_operations(
     return [operation_record(db, o) for o in out]
 
 
+def _reboot_outcome(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The reboot fields of a response for a host that may have changed."""
+    verification = record["verification"]
+    evidence = record["reboot_evidence"]
+    changed = (
+        (verification.get("packages_updated") or 0) > 0
+        or (verification.get("packages_unrecorded") or 0) > 0
+        or verification.get("status") == VERIFY_UNAVAILABLE
+    )
+    if not changed:
+        return {}
+    if not evidence or evidence.get("outcome") == "not_collected":
+        evidence = reboot_evidence_service.not_collected(
+            reason="no reboot observation is recorded"
+        ).to_dict()
+    return {"reboot_required": evidence.get("value"), "reboot_evidence": evidence}
+
+
+def _finished_response(
+    response: Dict[str, Any], record: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Complete the response for a host that succeeded or failed."""
+    status = record["status"]
+    verification = record["verification"]
+    response.update(
+        {
+            k: v
+            for k, v in _result_fields(verification, status == "succeeded").items()
+            if not (k == "message" and v is None)
+        }
+    )
+    # A command that exited cleanly may have changed the host even when
+    # verification then failed it, so what is known about that is reported.
+    ran = status == "succeeded" or bool(verification.get("command_succeeded"))
+    if status == "failed":
+        response.setdefault("message", record["message"] or "Update failed")
+        if not ran:
+            return response
+        response["packages_unrecorded"] = verification.get("packages_unrecorded")
+        response["verification"] = _verification_label(verification)
+    else:
+        response["applied_at"] = datetime.utcnow().isoformat()
+    response.update(_reboot_outcome(record))
+    return response
+
+
+def _waiting_message(operation_id: int, record: Dict[str, Any]) -> str:
+    """What an unfinished host is waiting for."""
+    status = record["status"]
+    waiting = {
+        "queued": "accepted and queued; follow its record for the outcome",
+        "running": "the package command is running; follow its record for the "
+        "outcome",
+    }
+    action = record["pending_action"]
+    reason = (action or {}).get("message") or record["message"] or waiting.get(status)
+    reason = reason or status
+    if status == BLOCKED:
+        return reason
+    return f"Operation {operation_id}: {reason}"
+
+
 def update_response(
     db: Session, operation: DirectPackageOperation, system_id: int
 ) -> Dict[str, Any]:
@@ -3839,67 +4327,19 @@ def update_response(
         "packages_skipped": held,
         "pending_action": record["pending_action"],
     }
-    verification = record["verification"]
     if status == NO_CHANGES:
         response.update(status="success", message=record["message"])
-        return response
-    if status in ("succeeded", "failed"):
-        response.update(
-            {
-                k: v
-                for k, v in _result_fields(verification, status == "succeeded").items()
-                if not (k == "message" and v is None)
-            }
-        )
-        # A command that exited cleanly may have changed the host even when
-        # verification then failed it, so what is known about that is reported.
-        ran = status == "succeeded" or bool(verification.get("command_succeeded"))
-        if status == "failed":
-            response.setdefault("message", record["message"] or "Update failed")
-            if not ran:
-                return response
-            response["packages_unrecorded"] = verification.get("packages_unrecorded")
-            response["verification"] = _verification_label(verification)
-        else:
-            response["applied_at"] = datetime.utcnow().isoformat()
-        evidence = record["reboot_evidence"]
-        changed = (
-            (verification.get("packages_updated") or 0) > 0
-            or (verification.get("packages_unrecorded") or 0) > 0
-            or verification.get("status") == VERIFY_UNAVAILABLE
-        )
-        if changed:
-            if not evidence or evidence.get("outcome") == "not_collected":
-                evidence = reboot_evidence_service.not_collected(
-                    reason="no reboot observation is recorded"
-                ).to_dict()
-            response["reboot_required"] = evidence.get("value")
-            response["reboot_evidence"] = evidence
-        return response
-    if status == IN_PROGRESS:
+    elif status in ("succeeded", "failed"):
+        return _finished_response(response, record)
+    elif status == IN_PROGRESS:
         response.update(
             status="already_running",
             message="A package operation is already running for this host; "
             "follow its operation record.",
             operation_id=frozen.get("operation_id") or operation.id,
         )
-        return response
-    action = record["pending_action"]
-    waiting = {
-        "queued": "accepted and queued; follow its record for the outcome",
-        "running": "the package command is running; follow its record for the "
-        "outcome",
-    }
-    reason = (action or {}).get("message") or record["message"] or waiting.get(status)
-    reason = reason or status
-    response.update(
-        status=status,
-        message=(
-            f"Operation {operation.id}: {reason}"
-            if status not in (BLOCKED,)
-            else reason
-        ),
-    )
+    else:
+        response.update(status=status, message=_waiting_message(operation.id, record))
     return response
 
 

@@ -99,29 +99,16 @@ def evaluate(
         ),
         "reason": None,
     }
-    if fixed_version is None:
-        out["reason"] = "the vendor fixed version is not known"
-        return out
-    if kernel_observed_at is None or not kernel_version:
-        out["reason"] = "the running kernel has not been collected for this host"
-        return out
-    if now - kernel_observed_at > RUNNING_KERNEL_MAX_AGE:
-        out["reason"] = "the running kernel was collected too long ago"
-        return out
-    if not _after(kernel_observed_at, not_before):
-        out["reason"] = (
-            "the running kernel has not been collected since the update "
-            "or reboot finished"
-        )
+    unusable = _unusable_evidence_reason(
+        fixed_version, kernel_version, kernel_observed_at, not_before, now
+    )
+    if unusable is not None:
+        out["reason"] = unusable
         return out
     out["running"] = kernel_version
     if scheme == "rpm":
         release = _running_release(kernel_version, scheme)
-        order = compare(scheme, release or "", _strip_epoch(fixed_version))
-        if order is None:
-            out["reason"] = "the running kernel could not be compared with the fix"
-        else:
-            out["state"] = ACTIVE if order >= 0 else REBOOT_PENDING
+        _apply_order(out, compare(scheme, release or "", _strip_epoch(fixed_version)))
         return out
     # Debian family: the running kernel is named by its package, which the
     # inventory holds; the release string alone does not carry the build.
@@ -135,22 +122,58 @@ def evaluate(
         )
         return out
     if running_pkg.name == package_name:
-        # The same package name runs and is installed: an in-place update to the
-        # same release string cannot be told apart from the old build without a
-        # reboot that was observed after the install.
-        if reboot_required is True:
-            out["state"] = REBOOT_PENDING
-        elif rebooted_since_install:
-            out["state"] = ACTIVE
-        else:
-            out["reason"] = (
-                "the running kernel cannot be told apart from the previous "
-                "build of the same package"
-            )
+        _judge_same_package(out, reboot_required, rebooted_since_install)
         return out
-    order = compare(scheme, running_pkg.installed_version or "", fixed_version)
+    _apply_order(
+        out, compare(scheme, running_pkg.installed_version or "", fixed_version)
+    )
+    return out
+
+
+def _unusable_evidence_reason(
+    fixed_version: Optional[str],
+    kernel_version: Optional[str],
+    kernel_observed_at: Optional[datetime],
+    not_before: Optional[datetime],
+    now: datetime,
+) -> Optional[str]:
+    """Why the evidence cannot be compared with the fix at all, or ``None``."""
+    if fixed_version is None:
+        return "the vendor fixed version is not known"
+    if kernel_observed_at is None or not kernel_version:
+        return "the running kernel has not been collected for this host"
+    if now - kernel_observed_at > RUNNING_KERNEL_MAX_AGE:
+        return "the running kernel was collected too long ago"
+    if not _after(kernel_observed_at, not_before):
+        return (
+            "the running kernel has not been collected since the update "
+            "or reboot finished"
+        )
+    return None
+
+
+def _apply_order(out: Dict[str, Any], order: Optional[int]) -> None:
+    """Record how the running kernel orders against the fixed version."""
     if order is None:
         out["reason"] = "the running kernel could not be compared with the fix"
     else:
         out["state"] = ACTIVE if order >= 0 else REBOOT_PENDING
-    return out
+
+
+def _judge_same_package(
+    out: Dict[str, Any],
+    reboot_required: Optional[bool],
+    rebooted_since_install: bool,
+) -> None:
+    """The same package name runs and is installed: an in-place update to the
+    same release string cannot be told apart from the old build without a reboot
+    that was observed after the install."""
+    if reboot_required is True:
+        out["state"] = REBOOT_PENDING
+    elif rebooted_since_install:
+        out["state"] = ACTIVE
+    else:
+        out["reason"] = (
+            "the running kernel cannot be told apart from the previous "
+            "build of the same package"
+        )

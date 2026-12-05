@@ -39,7 +39,10 @@ from ..db.models import (
     PatchUpdatePlan,
     System,
 )
-from . import patch_reboot_batch, patch_reboot_service
+from . import patch_policy_service, patch_reboot_batch, patch_reboot_service
+from . import patch_remediation_rules_service as rules
+from . import patch_remediation_service as remediation
+from . import patch_update_plan_service as plans
 from .patch_reboot_service import (
     REBOOT_DECISION_HOST_FACT_REBOOT_REQUIRED,
     REBOOT_DECISION_POLICY_ALWAYS,
@@ -124,8 +127,6 @@ def _coverage_hold(
 
 
 def _plan_hold(db: Session, plan: Optional[PatchUpdatePlan]) -> Optional[Dict]:
-    from . import patch_update_plan_service as plans
-
     if plan is None:
         return _hold("plan_missing", "the plan that authorized this reboot is gone")
     if plan.state in (plans.PLAN_STATE_SUPERSEDED, plans.PLAN_STATE_CANCELED):
@@ -218,8 +219,7 @@ def _policy_and_window_hold(
     now: datetime,
     host_exists: bool,
 ) -> Optional[Dict]:
-    from . import direct_update_service, patch_policy_service
-    from . import patch_remediation_service as remediation
+    from . import direct_update_service
 
     frozen_policy = execution.policy_snapshot or {}
     if host_exists:
@@ -265,7 +265,6 @@ def _unattended_hold(
     plan: PatchUpdatePlan,
 ) -> Optional[Dict]:
     """The further limits on a reboot nobody is asking for right now."""
-    from . import patch_remediation_service as remediation
 
     if execution.state in ("canceled", "paused"):
         return _hold(
@@ -286,9 +285,9 @@ def _unattended_hold(
         .all()
     )
     for item in items:
-        rules = remediation.item_rules(db, item)
-        if len(rules) != len(set(item.rule_ids or [])) or not all(
-            r.enabled for r in rules
+        backing = remediation.item_rules(db, item)
+        if len(backing) != len(set(item.rule_ids or [])) or not all(
+            r.enabled for r in backing
         ):
             return _hold(
                 "remediation_rule_withdrawn",
@@ -330,7 +329,6 @@ def send_hold(
     is the person the send acts for: the operator asking for it, or for the
     background worker the operator who started the run."""
     from . import direct_update_service
-    from . import patch_remediation_rules_service as rules
 
     batch = patch_reboot_batch.send_hold(db, execution.id)
     if batch is not None:

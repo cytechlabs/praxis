@@ -38,6 +38,7 @@ from . import patch_remediation_rules_service as rules
 from . import patch_remediation_service as rem
 from . import patch_update_plan_service as plans
 from .audit_event_service import safe_emit
+from .package_service import PackageService
 
 logger = logging.getLogger(__name__)
 
@@ -209,36 +210,74 @@ def gate(
             "only or removed; an operator decides",
             "resume": "operator",
         }
-    rule_map = {r.id: r for i in items for r in rem.item_rules(db, i)}
-    for rule in rule_map.values():
-        problem = rules.operator_problem(db, rule)
-        if problem is not None:
-            return {"code": "rule_authority", "message": problem, "resume": "operator"}
+    blocked = _rule_authority_block(db, items)
+    if blocked is not None:
+        return blocked
     for item in items:
-        for rule in rem.item_rules(db, item):
-            problem = rules.host_membership_problem(
-                db, rule, item.system_id
-            ) or rules.criteria_problem(db, rule, item.system_id, item.package_name)
-            if problem is not None:
-                return {
-                    "code": "rule_scope",
-                    "message": _OTHER_HOST,
-                    "per_item": {item.id: f"{item.package_name}: {problem}"},
-                    "resume": "operator",
-                }
-        problem = rem.policy_problem(db, plan, item.system_id, item.package_name)
-        if problem is not None:
-            return {
-                "code": "policy_blocked",
-                "message": _OTHER_HOST,
-                "per_item": {item.id: f"{item.package_name}: {problem}"},
-                "resume": "operator",
-            }
+        blocked = _item_block(db, plan, item)
+        if blocked is not None:
+            return blocked
     problem = _unexpected_work(
         db, plan, all_items if all_items is not None else plan_items(db, plan)
     )
     if problem is not None:
         return {"code": "approval_scope", "message": problem, "resume": "operator"}
+    blocked = _window_block(db, plan, now=now, window_must_be_open=window_must_be_open)
+    if blocked is not None:
+        return blocked
+    if require_online:
+        return _offline_block(db, items)
+    return None
+
+
+def _rule_authority_block(
+    db: Session, items: List[PatchRemediationItem]
+) -> Optional[Dict[str, Any]]:
+    """Whether the operator behind every rule of this work still has authority."""
+    rule_map = {r.id: r for i in items for r in rem.item_rules(db, i)}
+    for rule in rule_map.values():
+        problem = rules.operator_problem(db, rule)
+        if problem is not None:
+            return {"code": "rule_authority", "message": problem, "resume": "operator"}
+    return None
+
+
+def _item_block(
+    db: Session, plan: PatchUpdatePlan, item: PatchRemediationItem
+) -> Optional[Dict[str, Any]]:
+    """Whether the item's rules still reach its host and package, and the
+    effective policy still allows it."""
+    for rule in rem.item_rules(db, item):
+        problem = rules.host_membership_problem(
+            db, rule, item.system_id
+        ) or rules.criteria_problem(db, rule, item.system_id, item.package_name)
+        if problem is not None:
+            return {
+                "code": "rule_scope",
+                "message": _OTHER_HOST,
+                "per_item": {item.id: f"{item.package_name}: {problem}"},
+                "resume": "operator",
+            }
+    problem = rem.policy_problem(db, plan, item.system_id, item.package_name)
+    if problem is not None:
+        return {
+            "code": "policy_blocked",
+            "message": _OTHER_HOST,
+            "per_item": {item.id: f"{item.package_name}: {problem}"},
+            "resume": "operator",
+        }
+    return None
+
+
+def _window_block(
+    db: Session,
+    plan: PatchUpdatePlan,
+    *,
+    now: datetime,
+    window_must_be_open: bool,
+) -> Optional[Dict[str, Any]]:
+    """Whether the plan's maintenance window is unusable, or closed when it has
+    to be open."""
     window_id = plan.maintenance_window_id or (plan.policy_snapshot or {}).get(
         "maintenance_window_id"
     )
@@ -250,26 +289,32 @@ def gate(
             "resume": "automatic" if window["usable"] else "operator",
             "window": window,
         }
-    if require_online:
-        offline: Dict[int, str] = {}
-        for system_id in sorted({i.system_id for i in items}):
-            system = db.query(System).filter(System.id == system_id).first()
-            online, why = (
-                rem.host_online(db, system) if system else (False, "the host is gone")
-            )
-            if not online:
-                offline[system_id] = why
-        if offline:
-            return {
-                "code": "host_offline",
-                "message": "other hosts of this plan are not online",
-                "per_item": {
-                    i.id: f"the host is not online: {offline[i.system_id]}"
-                    for i in items
-                    if i.system_id in offline
-                },
-                "resume": "automatic",
-            }
+    return None
+
+
+def _offline_block(
+    db: Session, items: List[PatchRemediationItem]
+) -> Optional[Dict[str, Any]]:
+    """Whether any host of this work cannot be shown to be online."""
+    offline: Dict[int, str] = {}
+    for system_id in sorted({i.system_id for i in items}):
+        system = db.query(System).filter(System.id == system_id).first()
+        online, why = (
+            rem.host_online(db, system) if system else (False, "the host is gone")
+        )
+        if not online:
+            offline[system_id] = why
+    if offline:
+        return {
+            "code": "host_offline",
+            "message": "other hosts of this plan are not online",
+            "per_item": {
+                i.id: f"the host is not online: {offline[i.system_id]}"
+                for i in items
+                if i.system_id in offline
+            },
+            "resume": "automatic",
+        }
     return None
 
 
@@ -312,18 +357,7 @@ def _recheck(
                 "message": f"{item.package_name} on host {item.system_id}: {problem}",
                 "resume": "operator",
             }
-    window_id = plan.maintenance_window_id or (plan.policy_snapshot or {}).get(
-        "maintenance_window_id"
-    )
-    window = rem.window_decision(db, window_id, now=now)
-    if not window["usable"] or (window_must_be_open and window["state"] == "closed"):
-        return {
-            "code": "window_" + window["state"],
-            "message": window["message"],
-            "resume": "automatic" if window["usable"] else "operator",
-            "window": window,
-        }
-    return None
+    return _window_block(db, plan, now=now, window_must_be_open=window_must_be_open)
 
 
 def state_change_problem(
@@ -729,8 +763,6 @@ def reconcile_interrupted(
 def request_evidence(db: Session, system_id: int) -> bool:
     """Collect the host's packages again through the normal scan. Returns whether
     a scan completed; a failure leaves earlier evidence as it was."""
-    from .package_service import PackageService
-
     try:
         PackageService(db).scan_packages(system_id, refresh=True)
         return True
@@ -873,56 +905,7 @@ def reconcile(
         if plan is None:
             continue
         try:
-            running = _running_execution(db, plan)
-            if running is not None:
-                # Interrupted hosts are resolved for every plan, manual runs
-                # and disabled rules included: evidence, not who started it,
-                # decides what happened.
-                report["reconciled_hosts"] += len(
-                    reconcile_interrupted(db, running, now=now, items=items)
-                )
-            if not all(rem.item_is_automatic(db, i) for i in items):
-                # A rule behind this work was disabled or no longer dispatches:
-                # nothing starts unattended, and the reason stays visible.
-                if any(i.origin == "rule" for i in items):
-                    _waiting(
-                        db,
-                        [i for i in items if i.execution_id is None],
-                        "rule_not_dispatching",
-                        "a rule behind this work was disabled, changed to "
-                        "staging only or removed; an operator decides",
-                        resume="operator",
-                    )
-                continue
-            if plan.state == "draft" and all(
-                i.status == rem.ITEM_STAGED for i in items
-            ):
-                problem = advance_plan(db, plan, items)
-                if problem:
-                    _defer(db, items, problem)
-                else:
-                    report["advanced"] += 1
-                    db.refresh(plan)
-            if plan.state in ("approved", "scheduled") and not any(
-                i.execution_id for i in items
-            ):
-                if try_dispatch(db, plan, items, now=now).get("started"):
-                    report["started"] += 1
-            running = _running_execution(db, plan)
-            if running is not None and running.state == (
-                executions.EXECUTION_STATE_RUNNING
-            ):
-                actor = rules.actor_for(db, rem.item_rules(db, items[0])[0])
-                if actor is not None:
-                    result = drive_execution(
-                        db,
-                        running,
-                        actor,
-                        plan=plan,
-                        items=items,
-                        clock=clock,
-                    )
-                    report["dispatched_batches"] += result["batches"]
+            _pass_over_plan(db, plan, items, report, now=now, clock=clock)
         except Exception as exc:  # pylint: disable=broad-except
             db.rollback()
             logger.warning("remediation plan %s pass failed: %s", plan_id, exc)
@@ -930,3 +913,84 @@ def reconcile(
     _scan_verifying(db, report)
     _scan_failed(db, report, now=now)
     return report
+
+
+def _pass_over_plan(
+    db: Session,
+    plan: PatchUpdatePlan,
+    items: List[PatchRemediationItem],
+    report: Dict[str, Any],
+    *,
+    now: datetime,
+    clock: Callable[[], datetime],
+) -> None:
+    """Take one plan as far as this pass may, counting what was done in
+    ``report``."""
+    running = _running_execution(db, plan)
+    if running is not None:
+        # Interrupted hosts are resolved for every plan, manual runs
+        # and disabled rules included: evidence, not who started it,
+        # decides what happened.
+        report["reconciled_hosts"] += len(
+            reconcile_interrupted(db, running, now=now, items=items)
+        )
+    if not all(rem.item_is_automatic(db, i) for i in items):
+        # A rule behind this work was disabled or no longer dispatches:
+        # nothing starts unattended, and the reason stays visible.
+        if any(i.origin == "rule" for i in items):
+            _waiting(
+                db,
+                [i for i in items if i.execution_id is None],
+                "rule_not_dispatching",
+                "a rule behind this work was disabled, changed to "
+                "staging only or removed; an operator decides",
+                resume="operator",
+            )
+        return
+    _start_plan(db, plan, items, report, now=now)
+    _continue_execution(db, plan, items, report, clock=clock)
+
+
+def _start_plan(
+    db: Session,
+    plan: PatchUpdatePlan,
+    items: List[PatchRemediationItem],
+    report: Dict[str, Any],
+    *,
+    now: datetime,
+) -> None:
+    """Advance a draft plan of staged work, then start an approved plan that has
+    no execution."""
+    if plan.state == "draft" and all(i.status == rem.ITEM_STAGED for i in items):
+        problem = advance_plan(db, plan, items)
+        if problem:
+            _defer(db, items, problem)
+        else:
+            report["advanced"] += 1
+            db.refresh(plan)
+    if (
+        plan.state in ("approved", "scheduled")
+        and not any(i.execution_id for i in items)
+        and try_dispatch(db, plan, items, now=now).get("started")
+    ):
+        report["started"] += 1
+
+
+def _continue_execution(
+    db: Session,
+    plan: PatchUpdatePlan,
+    items: List[PatchRemediationItem],
+    report: Dict[str, Any],
+    *,
+    clock: Callable[[], datetime],
+) -> None:
+    """Dispatch further batches of the plan's running execution."""
+    running = _running_execution(db, plan)
+    if running is None or running.state != executions.EXECUTION_STATE_RUNNING:
+        return
+    actor = rules.actor_for(db, rem.item_rules(db, items[0])[0])
+    if actor is not None:
+        result = drive_execution(
+            db, running, actor, plan=plan, items=items, clock=clock
+        )
+        report["dispatched_batches"] += result["batches"]

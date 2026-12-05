@@ -366,6 +366,55 @@ def update_rule(
         raise
 
 
+def _apply_name(db: Session, rule: PatchRemediationRule, name: str) -> None:
+    """Rename the rule; the name must be present and not another rule's."""
+    name = name.strip()
+    clash = (
+        db.query(PatchRemediationRule)
+        .filter(PatchRemediationRule.name == name, PatchRemediationRule.id != rule.id)
+        .first()
+    )
+    if not name or clash:
+        raise RuleError("a rule needs a unique name", "conflict")
+    rule.name = name
+
+
+def _apply_mode(rule: PatchRemediationRule, fields: Dict[str, Any]) -> bool:
+    """Apply a requested mode; returns whether it changed the definition."""
+    if fields.get("mode") is None or fields["mode"] == rule.mode:
+        return False
+    if fields["mode"] not in MODES:
+        raise RuleError(f"mode must be one of {list(MODES)}")
+    rule.mode = fields["mode"]
+    return True
+
+
+def _apply_scope(
+    db: Session, rule: PatchRemediationRule, fields: Dict[str, Any]
+) -> bool:
+    """Apply a requested scope selector; returns whether it changed."""
+    if fields.get("scope_kind") is None or (
+        fields["scope_kind"] == rule.scope_kind
+        and fields.get("scope_id", rule.scope_id) == rule.scope_id
+    ):
+        return False
+    validate_scope(db, fields["scope_kind"], fields.get("scope_id"))
+    rule.scope_kind = fields["scope_kind"]
+    rule.scope_id = fields.get("scope_id")
+    return True
+
+
+def _apply_criteria(rule: PatchRemediationRule, fields: Dict[str, Any]) -> bool:
+    """Apply requested criteria; returns whether the normalised form differs."""
+    if fields.get("criteria") is None:
+        return False
+    cleaned = clean_criteria(fields["criteria"])
+    if cleaned == rule.criteria:
+        return False
+    rule.criteria = cleaned
+    return True
+
+
 def _update_locked(
     db: Session,
     rule: PatchRemediationRule,
@@ -376,39 +425,14 @@ def _update_locked(
 ) -> PatchRemediationRule:
     """The edit itself, on a rule row this transaction already holds locked and
     that the caller has been authorized to change as it stands."""
-    changed = False
     if "name" in fields and fields["name"] is not None:
-        name = fields["name"].strip()
-        clash = (
-            db.query(PatchRemediationRule)
-            .filter(
-                PatchRemediationRule.name == name, PatchRemediationRule.id != rule.id
-            )
-            .first()
-        )
-        if not name or clash:
-            raise RuleError("a rule needs a unique name", "conflict")
-        rule.name = name
+        _apply_name(db, rule, fields["name"])
     if "description" in fields:
         rule.description = fields["description"]
-    if fields.get("mode") is not None and fields["mode"] != rule.mode:
-        if fields["mode"] not in MODES:
-            raise RuleError(f"mode must be one of {list(MODES)}")
-        rule.mode = fields["mode"]
-        changed = True
-    if fields.get("scope_kind") is not None and (
-        fields["scope_kind"] != rule.scope_kind
-        or fields.get("scope_id", rule.scope_id) != rule.scope_id
-    ):
-        validate_scope(db, fields["scope_kind"], fields.get("scope_id"))
-        rule.scope_kind = fields["scope_kind"]
-        rule.scope_id = fields.get("scope_id")
-        changed = True
-    if fields.get("criteria") is not None:
-        cleaned = clean_criteria(fields["criteria"])
-        if cleaned != rule.criteria:
-            rule.criteria = cleaned
-            changed = True
+    mode_changed = _apply_mode(rule, fields)
+    scope_changed = _apply_scope(db, rule, fields)
+    criteria_changed = _apply_criteria(rule, fields)
+    changed = mode_changed or scope_changed or criteria_changed
     if not rule_within_scope(db, rule, caller_scope):
         db.rollback()
         raise RuleError("the rule's hosts are outside your fleet scope", "scope")
@@ -508,6 +532,70 @@ def _snapshot_ids(rule_ids: Optional[Set[int]], scope: Optional[Set[int]]):
     return rule_ids if scope is None else rule_ids & scope
 
 
+def _match_ids(
+    db: Session,
+    rule: PatchRemediationRule,
+    scope: Optional[Set[int]],
+    system_ids: Optional[Set[int]],
+) -> Optional[Set[int]]:
+    """The rule's hosts narrowed by the viewer scope and the requested hosts;
+    ``None`` is the whole fleet."""
+    ids = _snapshot_ids(rule_system_ids(db, rule), scope)
+    if system_ids is not None:
+        ids = system_ids if ids is None else ids & system_ids
+    return ids
+
+
+def _would(
+    rule: PatchRemediationRule,
+    proposal: Dict[str, Any],
+    selected: List[Dict[str, Any]],
+    addressed: List[Dict[str, Any]],
+) -> Dict[str, Optional[str]]:
+    """What the rule would do with a change now, and why it would wait."""
+    if proposal["state"] == rem.PROPOSAL_PROPOSABLE and addressed:
+        return {
+            "would": "dispatch" if rule.mode == "dispatch" else "stage",
+            "would_reason": None,
+        }
+    return {
+        "would": "wait",
+        "would_reason": (
+            proposal["blocking"][0]["message"]
+            if proposal["blocking"]
+            else (selected[0]["reason"] or "no update addresses the CVE yet")
+        ),
+    }
+
+
+def _match_entry(
+    rule: PatchRemediationRule,
+    proposal: Dict[str, Any],
+    selected: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """A package change annotated with the CVEs the rule selects and triggers."""
+    addressed = [c for c in selected if c["expected"] == rem.EXPECT_FIXED]
+    # A trigger is a CVE the rule's criteria select that this change is
+    # expected to fix. A CVE the rule selects but the change leaves open, or
+    # one the change fixes that the rule does not select, never triggers.
+    trigger_keys = {c["finding_key"] for c in addressed}
+    selected_keys = {c["finding_key"] for c in selected}
+    return {
+        **proposal,
+        "matched_cves": [c["cve_id"] for c in selected],
+        "triggers": [c["cve_id"] for c in addressed],
+        "cves": [
+            {
+                **c,
+                "matches_rule": c["finding_key"] in selected_keys,
+                "triggers": c["finding_key"] in trigger_keys,
+            }
+            for c in proposal["cves"]
+        ],
+        **_would(rule, proposal, selected, addressed),
+    }
+
+
 def matches(
     db: Session,
     rule: PatchRemediationRule,
@@ -518,46 +606,14 @@ def matches(
 ) -> List[Dict[str, Any]]:
     """Package changes whose CVEs the rule selects, with what the rule would do
     now: ``stage``, ``dispatch`` once approved, or ``wait`` with the reason."""
-    ids = _snapshot_ids(rule_system_ids(db, rule), scope)
-    if system_ids is not None:
-        ids = system_ids if ids is None else ids & system_ids
+    ids = _match_ids(db, rule, scope, system_ids)
     if ids is not None and not ids:
         return []
     out = []
     for proposal in rem.build_proposals(db, ids, viewer_scope=scope, now=now):
         selected = _matching_cves(rule, proposal)
-        if not selected:
-            continue
-        addressed = [c for c in selected if c["expected"] == rem.EXPECT_FIXED]
-        # A trigger is a CVE the rule's criteria select that this change is
-        # expected to fix. A CVE the rule selects but the change leaves open, or
-        # one the change fixes that the rule does not select, never triggers.
-        trigger_keys = {c["finding_key"] for c in addressed}
-        selected_keys = {c["finding_key"] for c in selected}
-        entry = {
-            **proposal,
-            "matched_cves": [c["cve_id"] for c in selected],
-            "triggers": [c["cve_id"] for c in addressed],
-            "cves": [
-                {
-                    **c,
-                    "matches_rule": c["finding_key"] in selected_keys,
-                    "triggers": c["finding_key"] in trigger_keys,
-                }
-                for c in proposal["cves"]
-            ],
-        }
-        if proposal["state"] == rem.PROPOSAL_PROPOSABLE and addressed:
-            entry["would"] = "dispatch" if rule.mode == "dispatch" else "stage"
-            entry["would_reason"] = None
-        else:
-            entry["would"] = "wait"
-            entry["would_reason"] = (
-                proposal["blocking"][0]["message"]
-                if proposal["blocking"]
-                else (selected[0]["reason"] or "no update addresses the CVE yet")
-            )
-        out.append(entry)
+        if selected:
+            out.append(_match_entry(rule, proposal, selected))
     return out
 
 

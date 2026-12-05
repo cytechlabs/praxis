@@ -39,19 +39,21 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..db.models import PatchUpdateExecution, PatchUpdateExecutionReboot, System
 from . import (
+    notification_events,
     patch_reboot_batch,
     patch_reboot_service,
     patch_reboot_settings,
     transport_control,
 )
 from .audit_event_service import safe_emit
+from .patch_execution_dispatch_service import _run_async_from_sync
 from .patch_reboot_dispatch_service import (
     AUDIT_REBOOT_VERIFICATION_FAILED,
     AUDIT_REBOOT_VERIFICATION_PASSED,
@@ -69,6 +71,8 @@ from .patch_reboot_service import (
     append_history,
     utc_iso,
 )
+from .transport import TransportError
+from .transport.ssh import SSHTransport
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +162,6 @@ def default_reboot_health_probe(
     transport factory: agent reboot verification is not supported.
     """
     from .ssh_service import SSHService
-    from .transport import TransportError
-    from .transport.ssh import SSHTransport
 
     async def _run() -> RebootHealthProbeResult:
         ssh_service = SSHService(db)
@@ -202,8 +204,6 @@ def default_reboot_health_probe(
             ssh_service.close_all_connections()
 
     # Reuse PRA-171's sync↔async bridge.
-    from .patch_execution_dispatch_service import _run_async_from_sync
-
     result = _run_async_from_sync(_run())
     if result.reachable:
         facts = collect_fresh_facts(db, system)
@@ -314,94 +314,86 @@ def _evaluate_reboot_evidence(
     Missing post-reboot facts despite a baseline → returns
     ``rebooted=False`` with ``no_reboot_evidence``.
     """
-    pre_uptime = pre.get("uptime_seconds") if pre else None
-    pre_kernel = pre.get("kernel_version") if pre else None
-    post_uptime = post.get("uptime_seconds") if post else None
-    post_kernel = post.get("kernel_version") if post else None
-
-    # No baseline at all: structured failure. Reachability alone
-    # is not proof of reboot.
-    if not pre or (pre_uptime is None and pre_kernel is None):
-        return {
-            "rebooted": False,
-            "reason": VERIFY_REASON_NO_BASELINE,
-            "pre_uptime_seconds": pre_uptime,
-            "post_uptime_seconds": post_uptime,
-            "pre_kernel_version": pre_kernel,
-            "post_kernel_version": post_kernel,
-        }
-
-    # Baseline present but post-reboot facts missing entirely.
-    if not post:
-        return {
-            "rebooted": False,
-            "reason": VERIFY_REASON_NO_REBOOT_EVIDENCE,
-            "pre_uptime_seconds": pre_uptime,
-            "post_uptime_seconds": None,
-            "pre_kernel_version": pre_kernel,
-            "post_kernel_version": None,
-        }
-
-    # Kernel change is unambiguous reboot evidence.
-    if (
-        pre_kernel
-        and post_kernel
-        and isinstance(pre_kernel, str)
-        and isinstance(post_kernel, str)
-        and pre_kernel != post_kernel
-    ):
-        return {
-            "rebooted": True,
-            "reason": VERIFY_REASON_KERNEL_CHANGED,
-            "pre_uptime_seconds": pre_uptime,
-            "post_uptime_seconds": post_uptime,
-            "pre_kernel_version": pre_kernel,
-            "post_kernel_version": post_kernel,
-        }
-
-    # Uptime reset: post < pre means the counter restarted.
-    if (
-        isinstance(pre_uptime, int)
-        and isinstance(post_uptime, int)
-        and post_uptime < pre_uptime
-    ):
-        return {
-            "rebooted": True,
-            "reason": VERIFY_REASON_UPTIME_RESET,
-            "pre_uptime_seconds": pre_uptime,
-            "post_uptime_seconds": post_uptime,
-            "pre_kernel_version": pre_kernel,
-            "post_kernel_version": post_kernel,
-        }
-
-    # A host that had been up only briefly can pass its old uptime before it is
-    # asked. Its boot still began later than the one before the send.
-    before, after = _boot_instant(pre), _boot_instant(post)
-    if (
-        sent_at is not None
-        and before is not None
-        and after is not None
-        and (after - before).total_seconds() > BOOT_ESTIMATE_TOLERANCE_SECONDS
-        and after >= sent_at
-    ):
-        return {
-            "rebooted": True,
-            "reason": VERIFY_REASON_BOOT_TIME_CHANGED,
-            "pre_uptime_seconds": pre_uptime,
-            "post_uptime_seconds": post_uptime,
-            "pre_kernel_version": pre_kernel,
-            "post_kernel_version": post_kernel,
-        }
-
-    # No evidence the host rebooted.
+    pre_uptime = _fact(pre, "uptime_seconds")
+    pre_kernel = _fact(pre, "kernel_version")
+    post_uptime = _fact(post, "uptime_seconds")
+    post_kernel = _fact(post, "kernel_version")
+    rebooted, reason = _judge_reboot(pre, post, sent_at)
     return {
-        "rebooted": False,
-        "reason": VERIFY_REASON_NO_REBOOT_EVIDENCE,
+        "rebooted": rebooted,
+        "reason": reason,
         "pre_uptime_seconds": pre_uptime,
         "post_uptime_seconds": post_uptime,
         "pre_kernel_version": pre_kernel,
         "post_kernel_version": post_kernel,
     }
+
+
+def _fact(facts: Optional[Dict[str, Any]], key: str) -> Any:
+    return facts.get(key) if facts else None
+
+
+def _judge_reboot(
+    pre: Dict[str, Any],
+    post: Dict[str, Any],
+    sent_at: Optional[datetime],
+) -> Tuple[bool, str]:
+    """Whether the snapshots prove a reboot, and the reason code. The first
+    kind of proof that holds names the reason."""
+    pre_uptime = _fact(pre, "uptime_seconds")
+    pre_kernel = _fact(pre, "kernel_version")
+
+    # No baseline at all: structured failure. Reachability alone
+    # is not proof of reboot.
+    if not pre or (pre_uptime is None and pre_kernel is None):
+        return False, VERIFY_REASON_NO_BASELINE
+
+    # Baseline present but post-reboot facts missing entirely.
+    if not post:
+        return False, VERIFY_REASON_NO_REBOOT_EVIDENCE
+
+    # Kernel change is unambiguous reboot evidence.
+    if _kernel_changed(pre_kernel, post.get("kernel_version")):
+        return True, VERIFY_REASON_KERNEL_CHANGED
+
+    # Uptime reset: post < pre means the counter restarted.
+    if _uptime_reset(pre_uptime, post.get("uptime_seconds")):
+        return True, VERIFY_REASON_UPTIME_RESET
+
+    # A host that had been up only briefly can pass its old uptime before it is
+    # asked. Its boot still began later than the one before the send.
+    if _boot_began_after_send(pre, post, sent_at):
+        return True, VERIFY_REASON_BOOT_TIME_CHANGED
+
+    # No evidence the host rebooted.
+    return False, VERIFY_REASON_NO_REBOOT_EVIDENCE
+
+
+def _kernel_changed(before: Any, after: Any) -> bool:
+    return bool(
+        before
+        and after
+        and isinstance(before, str)
+        and isinstance(after, str)
+        and before != after
+    )
+
+
+def _uptime_reset(before: Any, after: Any) -> bool:
+    return isinstance(before, int) and isinstance(after, int) and after < before
+
+
+def _boot_began_after_send(
+    pre: Dict[str, Any], post: Dict[str, Any], sent_at: Optional[datetime]
+) -> bool:
+    before, after = _boot_instant(pre), _boot_instant(post)
+    return (
+        sent_at is not None
+        and before is not None
+        and after is not None
+        and (after - before).total_seconds() > BOOT_ESTIMATE_TOLERANCE_SECONDS
+        and after >= sent_at
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -695,11 +687,30 @@ def _record_verification(
         and reason in RETRYABLE_REASONS
         and now < deadline
     )
+    details = _verification_details(row, probe_result, evidence, request, now)
+    if again:
+        _schedule_retry(db, row, details, now=now, deadline=deadline)
+        return RebootVerifyOutcome(_host_outcome(row, reason))
+
+    breach = _commit_verdict(
+        db, row, request, details, success=success, now=now, deadline=deadline
+    )
+    _announce_verdict(db, row, request, details, success=success)
+    return RebootVerifyOutcome(_host_outcome(row, reason), threshold_pause=breach)
+
+
+def _verification_details(
+    row: PatchUpdateExecutionReboot,
+    probe_result: RebootHealthProbeResult,
+    evidence: Dict[str, Any],
+    request: RebootVerifyRequest,
+    now: datetime,
+) -> Dict[str, Any]:
     details = {
         "reachable": probe_result.reachable,
         "attempts": probe_result.attempts,
         "verified_at": utc_iso(now),
-        "reason": reason,
+        "reason": evidence.get("reason"),
         "evidence": evidence,
         "error": probe_result.error,
         "trigger": TRIGGER_AUTOMATIC if request.automatic else TRIGGER_OPERATOR,
@@ -707,17 +718,41 @@ def _record_verification(
     if row.exit_signal_kind is None:
         # The send was claimed and no result was ever recorded for it.
         details["dispatch_result"] = "not_recorded"
-    if again:
-        row.verification_deadline_at = deadline
-        row.state = REBOOT_STATE_REBOOTING
-        row.next_verification_at = min(
-            now + timedelta(seconds=patch_reboot_settings.VERIFY_RETRY_SECONDS),
-            deadline,
-        )
-        row.verification_details = {**details, "pending": True}
-        db.commit()
-        return RebootVerifyOutcome(_host_outcome(row, reason))
+    return details
 
+
+def _schedule_retry(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    details: Dict[str, Any],
+    *,
+    now: datetime,
+    deadline: datetime,
+) -> None:
+    """Return the row to ``rebooting``, to be asked again no later than its
+    deadline, and commit."""
+    row.verification_deadline_at = deadline
+    row.state = REBOOT_STATE_REBOOTING
+    row.next_verification_at = min(
+        now + timedelta(seconds=patch_reboot_settings.VERIFY_RETRY_SECONDS),
+        deadline,
+    )
+    row.verification_details = {**details, "pending": True}
+    db.commit()
+
+
+def _commit_verdict(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    request: RebootVerifyRequest,
+    details: Dict[str, Any],
+    *,
+    success: bool,
+    now: datetime,
+    deadline: datetime,
+) -> Optional[Dict[str, Any]]:
+    """Commit the row's final verdict. Returns the threshold pause a failure
+    caused, if any."""
     # The verdict is stored with the execution held, as every claim is, so a
     # failure and the pause it calls for reach senders together.
     db.commit()
@@ -736,15 +771,24 @@ def _record_verification(
         old_state=REBOOT_STATE_VERIFYING,
         actor_user_id=request.actor_user_id,
         actor_username=request.actor_username,
-        details={"reason": reason},
+        details={"reason": details["reason"]},
     )
-    breach = None
     if success:
         db.commit()
-    else:
-        breach = patch_reboot_batch.commit_failure(db, execution, now=now)
+        return None
+    return patch_reboot_batch.commit_failure(db, execution, now=now)
 
-    extra = {"reason": reason, "trigger": details["trigger"]}
+
+def _announce_verdict(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    request: RebootVerifyRequest,
+    details: Dict[str, Any],
+    *,
+    success: bool,
+) -> None:
+    """Audit and notify a committed verdict."""
+    extra = {"reason": details["reason"], "trigger": details["trigger"]}
     if "dispatch_result" in details:
         # No send event was written, so this one says who the send was for.
         sent = row.dispatch_details or {}
@@ -767,8 +811,6 @@ def _record_verification(
         extra=extra,
     )
     # One notification per row that reaches a verdict.
-    from . import notification_events
-
     notification_events.emit_patch_reboot_completed(
         db,
         execution_id=row.execution_id,
@@ -780,7 +822,6 @@ def _record_verification(
         from . import direct_update_service
 
         direct_update_service.reboots_verified(db, row.execution)
-    return RebootVerifyOutcome(_host_outcome(row, reason), threshold_pause=breach)
 
 
 def _host_outcome(
