@@ -13,8 +13,8 @@
 # The package is about 1.3 GB per release and the instance needs several GB of
 # memory and some minutes to configure. The container is removed on exit.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-backend=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+backend=$(CDPATH='' cd -- "$here/../.." && pwd)
 : "${PYTEST_IMAGE:?set PYTEST_IMAGE}" "${OUT:?set OUT to an empty directory}"
 old=${GITLAB_OLD:-17.5.1-ce.0}
 new=${GITLAB_NEW:-17.5.4-ce.0}
