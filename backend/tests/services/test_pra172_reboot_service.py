@@ -278,17 +278,49 @@ def _observing(default: Optional[bool] = None, by_system: Optional[dict] = None)
 # ---------------------------------------------------------------------------
 
 
-def test_reconcile_refuses_non_terminal_execution(db, admin_user, host_factory):
+def test_reconcile_refuses_an_execution_with_no_completed_wave(
+    db, admin_user, host_factory
+):
     pol = _make_policy_row(
         db, "rb-non-terminal", admin_user, reboot_policy=REBOOT_POLICY_IF_REQUIRED
     )
     plan = _make_plan_row(db, pol, admin_user)
     execution = _make_execution_row(db, plan, admin_user, state=EXECUTION_STATE_RUNNING)
     host = host_factory(reboot_required=True)
-    _make_execution_host_row(db, execution, host, state=EXECUTION_HOST_STATE_SUCCEEDED)
+    _make_execution_host_row(db, execution, host, state="pending")
 
-    with pytest.raises(PatchUpdateRebootError):
+    with pytest.raises(PatchUpdateRebootError, match="completed rollout waves"):
         patch_reboot_service.reconcile_reboot_queue(db, execution.id)
+
+
+def test_reconcile_covers_only_completed_waves_of_a_running_execution(
+    db, admin_user, host_factory
+):
+    pol = _make_policy_row(
+        db, "rb-waves", admin_user, reboot_policy=REBOOT_POLICY_IF_REQUIRED
+    )
+    plan = _make_plan_row(db, pol, admin_user)
+    execution = _make_execution_row(db, plan, admin_user, state=EXECUTION_STATE_RUNNING)
+    done = _make_execution_host_row(
+        db,
+        execution,
+        host_factory(reboot_required=True),
+        state=EXECUTION_HOST_STATE_SUCCEEDED,
+    )
+    _make_execution_host_row(
+        db,
+        execution,
+        host_factory(reboot_required=True),
+        state="pending",
+        wave_index=1,
+    )
+    db.commit()
+
+    rows = patch_reboot_service.reconcile_reboot_queue(
+        db, execution.id, evidence_runner=_observing(True)
+    )
+
+    assert [row.execution_host_id for row in rows] == [done.id]
 
 
 def test_reconcile_refuses_unknown_execution(db):

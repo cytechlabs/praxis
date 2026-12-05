@@ -31,19 +31,24 @@ from typing import Iterable, List, Optional
 
 from ..db.models import MirrorAlertState, MirrorRepo
 from . import alert_service
+from .mirror_failures import (
+    EVENT_DISK_PRESSURE,
+    EVENT_SYNC_COMPLETED,
+    EVENT_SYNC_FAILED,
+    EVENT_UPSTREAM_INVALID,
+    MirrorFailure,
+    alert_text,
+    failure_for,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_FAILURE_COOLDOWN_HOURS = 24
 RECOVERY_COOLDOWN_HOURS = 0  # always fire on transition
 
-EVENT_SYNC_FAILED = "mirror_sync_failed"
-EVENT_SYNC_COMPLETED = "mirror_sync_completed"
-EVENT_DISK_PRESSURE = "mirror_disk_pressure"
 # PRA-158 #4b: upstream signature verification gate refused the sync.
 # Same 24h cooldown as sync_failed so a persistently-broken upstream
 # doesn't drown the channel.
-EVENT_UPSTREAM_INVALID = "mirror_upstream_signature_invalid"
 
 
 @dataclass(frozen=True)
@@ -64,31 +69,34 @@ class MirrorAlertEvent:
 # ---------------------------------------------------------------------------
 
 
-def build_sync_failed_event(mirror: MirrorRepo, error_text: str) -> MirrorAlertEvent:
+def _event(
+    event_type: str,
+    mirror: MirrorRepo,
+    cooldown_hours: int,
+    failure: MirrorFailure = MirrorFailure.UNRECORDED,
+) -> MirrorAlertEvent:
+    text = alert_text(event_type, mirror.slug, failure)
     return MirrorAlertEvent(
-        event_type=EVENT_SYNC_FAILED,
-        title=f"Mirror sync failed: {mirror.slug}",
-        message=(
-            f"Mirror '{mirror.slug}' ({mirror.package_family}, "
-            f"{mirror.distribution}) sync failed: {error_text[:512]}"
-        ),
-        severity="error",
-        cooldown_hours=DEFAULT_FAILURE_COOLDOWN_HOURS,
+        event_type=event_type,
+        title=text.title,
+        message=text.message,
+        severity=text.severity,
+        cooldown_hours=cooldown_hours,
+    )
+
+
+def build_sync_failed_event(mirror: MirrorRepo, error_text: str) -> MirrorAlertEvent:
+    """``error_text`` is reported only if it is a fixed category message."""
+    return _event(
+        EVENT_SYNC_FAILED,
+        mirror,
+        DEFAULT_FAILURE_COOLDOWN_HOURS,
+        failure_for(error_text),
     )
 
 
 def build_sync_completed_event(mirror: MirrorRepo) -> MirrorAlertEvent:
-    return MirrorAlertEvent(
-        event_type=EVENT_SYNC_COMPLETED,
-        title=f"Mirror sync recovered: {mirror.slug}",
-        message=(
-            f"Mirror '{mirror.slug}' ({mirror.package_family}, "
-            f"{mirror.distribution}) succeeded after a prior failure. "
-            "Recovery alert fires once per failure → ok transition."
-        ),
-        severity="info",
-        cooldown_hours=RECOVERY_COOLDOWN_HOURS,
-    )
+    return _event(EVENT_SYNC_COMPLETED, mirror, RECOVERY_COOLDOWN_HOURS)
 
 
 def build_upstream_invalid_event(mirror: MirrorRepo, reason: str) -> MirrorAlertEvent:
@@ -98,31 +106,25 @@ def build_upstream_invalid_event(mirror: MirrorRepo, reason: str) -> MirrorAlert
     Operator-actionable: either the upstream archive key was rotated
     (import the new key into ``mirror_upstream_keys``) or the upstream
     is genuinely compromised (don't sync). Same 24h cooldown as
-    sync_failed.
+    sync_failed. ``reason`` is not repeated in the alert.
     """
-    return MirrorAlertEvent(
-        event_type=EVENT_UPSTREAM_INVALID,
-        title=f"Mirror upstream signature invalid: {mirror.slug}",
-        message=(
-            f"Mirror '{mirror.slug}' ({mirror.package_family}, "
-            f"{mirror.distribution}) sync refused: upstream signature "
-            f"failed verification. Reason: {reason[:512]}"
-        ),
-        severity="error",
-        cooldown_hours=DEFAULT_FAILURE_COOLDOWN_HOURS,
+    del reason
+    return _event(
+        EVENT_UPSTREAM_INVALID,
+        mirror,
+        DEFAULT_FAILURE_COOLDOWN_HOURS,
+        MirrorFailure.UPSTREAM_SIGNATURE,
     )
 
 
 def build_disk_pressure_event(mirror: MirrorRepo, reason: str) -> MirrorAlertEvent:
-    return MirrorAlertEvent(
-        event_type=EVENT_DISK_PRESSURE,
-        title=f"Mirror disk-pressure: {mirror.slug}",
-        message=(
-            f"Mirror '{mirror.slug}' sync refused by free-space gate. "
-            f"Reason: {reason[:512]}"
-        ),
-        severity="warning",
-        cooldown_hours=DEFAULT_FAILURE_COOLDOWN_HOURS,
+    """``reason`` is not repeated in the alert."""
+    del reason
+    return _event(
+        EVENT_DISK_PRESSURE,
+        mirror,
+        DEFAULT_FAILURE_COOLDOWN_HOURS,
+        MirrorFailure.DISK_SPACE,
     )
 
 

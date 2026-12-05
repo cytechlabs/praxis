@@ -106,7 +106,7 @@ has dialed the broker and completed the mTLS handshake.
 
 ```sh
 praxis-agent version
-#   praxis-agent v1.0.0 (commit 00fdd4df026d, linux/amd64, go1.26.5)
+#   praxis-agent v1.0.0 (commit 00fdd4df026d, linux/amd64, go1.26.11)
 
 praxis-agent version --json
 ```

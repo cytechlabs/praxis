@@ -1,13 +1,36 @@
 # Vault Integration
 
 > **Bundled runtime note (PRA-311):** the bundled secrets service is now **OpenBao
-> 2.6.1**, a drop-in for HashiCorp Vault driven via the `bao` CLI. For 1.0 the Docker
+> 2.6.6**, a drop-in for HashiCorp Vault driven via the `bao` CLI. For 1.0 the Docker
 > service name (`vault`), the `/vault/*` paths, the `vault_data`/`vault_recovery`
 > volumes, and `VAULT_ADDR`/`VAULT_TOKEN` are intentionally kept for compatibility, so
 > the "Vault" naming below still applies to the running service. External HashiCorp
 > Vault deployments remain supported through the same `VAULT_ADDR`/`VAULT_TOKEN` contract.
 
 This document describes the bundled secrets (Vault/OpenBao) integration for secure credential management in the Praxis system.
+
+## Bundled Runtime Upgrades
+
+The bundled service is pinned to `openbao/openbao:2.6.6`. It upgrades in place on
+the existing `vault_data` and `vault_recovery` volumes, from
+`openbao/openbao:2.6.1` or from a volume written by `hashicorp/vault:1.15.4`:
+
+- The existing unseal keys, backend service token, KV secrets, SSH CA, agent and
+  broker certificate authorities, and broker server certificate are preserved.
+- Take a cold copy of both volumes, or a backup bundle with
+  `--include-recovery`, before upgrading. Roll back by restoring that copy under
+  the earlier image. Writes made after the copy are lost. Do not rely on
+  starting an older server over upgraded volumes.
+- Upstream 2.6.5 denies wildcards in SSH identity templating by default, and
+  2.6.6 creates aliases on new auth mounts case-sensitively. The roles Praxis
+  provisions use neither. Check mounts, roles, and policies you added yourself.
+- The file storage backend used here is deprecated upstream for removal in
+  OpenBao 2.7.0, so moving to 2.7 or later needs a storage migration first.
+
+The operator procedure, including the PostgreSQL and Caddy pins, is in
+[production hardening](../../docs/production-hardening.md) under "Bundled
+Service Version Upgrades". `scripts/test-openbao-upgrade-smoke.sh` exercises
+these paths on throwaway volumes.
 
 ## Overview
 

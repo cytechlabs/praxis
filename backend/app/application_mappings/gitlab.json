@@ -1,0 +1,318 @@
+{
+  "schema_version": 1,
+  "id": "gitlab",
+  "product": "GitLab",
+  "vendor": "GitLab Inc.",
+  "editions": [
+    {
+      "id": "ce",
+      "name": "Community Edition",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "gitlab-ce"
+        },
+        {
+          "manager": "rpm",
+          "name": "gitlab-ce"
+        }
+      ]
+    },
+    {
+      "id": "ee",
+      "name": "Enterprise Edition",
+      "packages": [
+        {
+          "manager": "apt",
+          "name": "gitlab-ee"
+        },
+        {
+          "manager": "rpm",
+          "name": "gitlab-ee"
+        }
+      ]
+    }
+  ],
+  "installation_types": {
+    "supported": [
+      "package"
+    ],
+    "unsupported": [
+      "container",
+      "source",
+      "helm"
+    ]
+  },
+  "trusted_origins": [
+    {
+      "manager": "apt",
+      "origin": "https://packages.gitlab.com/gitlab/gitlab-ce",
+      "note": "Linux package repository for Community Edition, one path per distribution"
+    },
+    {
+      "manager": "apt",
+      "origin": "https://packages.gitlab.com/gitlab/gitlab-ee",
+      "note": "Linux package repository for Enterprise Edition, one path per distribution"
+    },
+    {
+      "manager": "rpm",
+      "origin": "gitlab_gitlab-ce",
+      "note": "Repository id written by the vendor's repository setup script"
+    },
+    {
+      "manager": "rpm",
+      "origin": "gitlab_gitlab-ee",
+      "note": "Repository id written by the vendor's repository setup script"
+    }
+  ],
+  "version": {
+    "scheme": "dotted-numeric",
+    "upstream_pattern": "^(?P<upstream>\\d+\\.\\d+\\.\\d+)",
+    "supported_range": {
+      "min": "17.0.0",
+      "max_exclusive": "20.0.0"
+    }
+  },
+  "fix_sources": [
+    {
+      "kind": "shared_intake",
+      "name": "Vendor CVE records imported through Patch Advisories",
+      "description": "A candidate from a trusted vendor repository is shown as an update. A fix claim is made only when vendor-authored CVE records, imported as structured CVE records from the vendor's own CVE numbering authority, place the installed release in an affected range for its edition, the offered release lies outside every affected range for that edition, and the offered release is the official release of that edition from its official repository. The Debian, Ubuntu and Red Hat advisory intake does not apply to this product."
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab patch release announcements",
+      "url": "https://about.gitlab.com/releases/categories/releases/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Patch releases are announced on a regular schedule, with out-of-band releases for critical fixes.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab security FAQ and release notices",
+      "url": "https://about.gitlab.com/security/faq/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor as its security release process changes.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab upgrade paths",
+      "url": "https://docs.gitlab.com/update/upgrade_paths/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor with each release series.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab upgrade planning and background migrations",
+      "url": "https://docs.gitlab.com/update/background_migrations/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor with each release series.",
+      "ingested": false
+    },
+    {
+      "kind": "vendor_reference",
+      "name": "GitLab Linux package backup settings",
+      "url": "https://docs.gitlab.com/omnibus/settings/backups/",
+      "publisher": "GitLab Inc.",
+      "license": "Published by the vendor for public reading; terms are the site's own. Praxis neither fetches nor copies the content.",
+      "redistribution": "Not redistributed. Link only.",
+      "cadence": "Updated by the vendor with each release series.",
+      "ingested": false
+    }
+  ],
+  "upgrade_constraints": {
+    "downgrade": "forbidden",
+    "major_upgrade": "guided_only",
+    "cross_series": "guided_only",
+    "required_stops": [
+      {
+        "series": "17.1",
+        "patch": 8,
+        "conditional": true
+      },
+      {
+        "series": "17.3",
+        "patch": 7
+      },
+      {
+        "series": "17.5",
+        "patch": 5
+      },
+      {
+        "series": "17.8",
+        "patch": 7
+      },
+      {
+        "series": "17.11",
+        "patch": 7
+      },
+      {
+        "series": "18.2"
+      },
+      {
+        "series": "18.5"
+      },
+      {
+        "series": "18.8"
+      },
+      {
+        "series": "18.11"
+      },
+      {
+        "series": "19.2"
+      },
+      {
+        "series": "19.5"
+      },
+      {
+        "series": "19.8"
+      },
+      {
+        "series": "19.11"
+      }
+    ],
+    "reference": "https://docs.gitlab.com/update/upgrade_paths/"
+  },
+  "running_version_evidence": [
+    {
+      "id": "package_inventory",
+      "kind": "package_inventory",
+      "collected": true,
+      "description": "Installed package version from the host inventory"
+    },
+    {
+      "id": "version_manifest",
+      "kind": "host_file",
+      "collected": false,
+      "description": "The version manifest the Linux package installs under /opt/gitlab shows the build that was configured. Declared for operators; the core does not read it."
+    },
+    {
+      "id": "service_state",
+      "kind": "host_command",
+      "collected": true,
+      "description": "On request, read-only commands report the service states, the installed version file and code revision, the time the code reached the host, a local readiness check and the version and revision the running web process reports about itself on its local metrics page. Verified requires the running process to match the installed package; a file or process age alone leaves verification pending."
+    }
+  ],
+  "capabilities": {
+    "detection": {
+      "status": "supported"
+    },
+    "guided_upgrade": {
+      "status": "partial",
+      "reason": "The required stops with their minimum patch levels and the vendor guide are listed, but the steps are performed by the operator and migration completion between stops is not tracked."
+    },
+    "package_update": {
+      "status": "partial",
+      "reason": "Only a patch or packaging revision update inside one release series of a single-node installation is applied as a package update. Multi-node, unknown topology, another series or a required upgrade stop is a guided upgrade."
+    },
+    "verification": {
+      "status": "partial",
+      "reason": "The package manager must report the exact package revision that should now be installed (or a fresh audited inventory must), the running web process must report the installed version and code revision on its local metrics page, every server role must be running and the local readiness endpoint must answer. It is not read from a credentialed API, and a host that cannot be reached or does not report its identity leaves verification pending."
+    }
+  },
+  "non_server_components": [
+    {
+      "manager": "apt",
+      "name": "gitlab-runner",
+      "role": "CI runner",
+      "reason": "GitLab Runner executes jobs for a GitLab server and is released and patched separately. A host that carries only the runner has no GitLab server, so it is excluded from server findings."
+    },
+    {
+      "manager": "rpm",
+      "name": "gitlab-runner",
+      "role": "CI runner",
+      "reason": "GitLab Runner executes jobs for a GitLab server and is released and patched separately. A host that carries only the runner has no GitLab server, so it is excluded from server findings."
+    }
+  ],
+  "assessor": "gitlab",
+  "assessor_config": {
+    "vendor_records": {
+      "assigners": [
+        "GitLab"
+      ],
+      "vendor": "GitLab",
+      "product": "GitLab",
+      "edition_labels": {
+        "ce": [
+          "CE",
+          "Community Edition"
+        ],
+        "ee": [
+          "EE",
+          "Enterprise Edition"
+        ]
+      }
+    },
+    "topology": {
+      "single_node_tag": "gitlab-single-node",
+      "multi_node_tag": "gitlab-multi-node",
+      "local_services": [
+        "gitaly",
+        "gitlab-workhorse",
+        "nginx",
+        "postgresql",
+        "puma",
+        "redis",
+        "sidekiq"
+      ]
+    },
+    "prerequisites": {
+      "min_free_bytes": 10737418240,
+      "free_space_paths": [
+        "/opt/gitlab",
+        "/var/opt/gitlab"
+      ],
+      "backup_dir": "/var/opt/gitlab/backups",
+      "config_backup_dir": "/etc/gitlab/config_backup",
+      "backup_max_age_hours": 24,
+      "config_backup_max_clock_skew_seconds": 300
+    },
+    "verification": {
+      "version_file": "/opt/gitlab/embedded/service/gitlab-rails/VERSION",
+      "restarted_services": [
+        "puma",
+        "sidekiq"
+      ],
+      "inventory_max_age_hours": 24,
+      "runtime": {
+        "metrics_url": "http://127.0.0.1/-/metrics",
+        "metric": "gitlab_version_info",
+        "revision_file": "/opt/gitlab/embedded/service/gitlab-rails/REVISION"
+      }
+    },
+    "editions": {
+      "ce": {
+        "release_marker": "ce",
+        "repositories": {
+          "apt": [
+            "https://packages.gitlab.com/gitlab/gitlab-ce"
+          ],
+          "rpm": [
+            "gitlab_gitlab-ce"
+          ]
+        }
+      },
+      "ee": {
+        "release_marker": "ee",
+        "repositories": {
+          "apt": [
+            "https://packages.gitlab.com/gitlab/gitlab-ee"
+          ],
+          "rpm": [
+            "gitlab_gitlab-ee"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -24,7 +24,7 @@ import logging
 from pathlib import Path
 
 from .. import mirror_gpg
-from . import SigningResult
+from ..mirror_signing_contracts import SigningResult, containment_refusal
 from .deb import _atomic_write_bytes
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,12 @@ class RpmSigningEngine:
 
         if not repomd_files:
             return SigningResult(ok=True, signed_files=[])
+
+        refused = containment_refusal(work_dir, repomd_files)
+        if refused:
+            return SigningResult(
+                ok=False, signed_files=signed, error_text=f"rpm signing: {refused}"
+            )
 
         # Export the public key once — same key signs every repomd
         # under this work_dir, so a single export covers them all.

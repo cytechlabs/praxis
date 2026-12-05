@@ -1,0 +1,3 @@
+vendorlib	1.0.0-1	Tue Dec  1 14:24:28 2026	(none)	x86_64	vendorlib-1.0.0-1.src.rpm
+vendorepoch	2.0.0-1	Tue Dec  1 14:24:28 2026	1	x86_64	vendorepoch-2.0.0-1.src.rpm
+vendorapp	1.0.0-1	Tue Dec  1 14:24:28 2026	(none)	x86_64	vendorapp-1.0.0-1.src.rpm

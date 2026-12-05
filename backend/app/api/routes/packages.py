@@ -6,15 +6,15 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, validator
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import BaseModel, Field, validator
 from sqlalchemy.orm import Session
 
 from ...core.api_errors import internal_error
 from ...core.auth import get_current_user, require_role, require_system_access
 from ...db.models import System, User
 from ...db.session import get_db
-from ...services import fleet_operation_service
+from ...services import direct_update_service, fleet_operation_service
 from ...services.access_authorization_service import (
     resolve_package_scope_ids,
     user_can_access_system,
@@ -85,10 +85,33 @@ def _validate_package_names(names: List[str]) -> List[str]:
     return names
 
 
-class UpdateRequest(BaseModel):
+REQUEST_KEY_PATTERN = r"^[A-Za-z0-9._:-]{8,64}$"
+
+
+class DirectUpdateOptions(BaseModel):
+    """Optional controls shared by the direct update requests."""
+
+    preview_digest: Optional[str] = Field(
+        None,
+        max_length=64,
+        description="Digest of the preview being confirmed; a stale one is refused",
+    )
+    request_key: Optional[str] = Field(
+        None,
+        pattern=REQUEST_KEY_PATTERN,
+        description="Caller-chosen key; repeating it returns the same operation",
+    )
+
+
+class UpdateRequest(DirectUpdateOptions):
     """Request body for applying package updates."""
 
     package_names: Optional[List[str]] = None
+    security_only: bool = Field(
+        False,
+        description="Select only updates classified as security updates; the "
+        "limit is checked again before dispatch",
+    )
 
     @validator("package_names", pre=True)
     def validate_names(cls, v):  # pylint: disable=no-self-argument
@@ -105,17 +128,53 @@ class HoldRequest(BaseModel):
         return _validate_package_names(v)
 
 
-class BulkUpdateRequest(BaseModel):
+class BulkUpdateRequest(DirectUpdateOptions):
     """Request body for bulk package updates across systems."""
 
     system_ids: List[int]
     package_names: Optional[List[str]] = None
+    security_only: bool = False
+    max_parallel: Optional[int] = Field(
+        None,
+        ge=1,
+        le=direct_update_service.MAX_PARALLEL,
+        description="Hosts of this request updated or rebooted at once; default 1",
+    )
 
     @validator("package_names", pre=True)
     def validate_names(cls, v):  # pylint: disable=no-self-argument
         if v is not None:
             return _validate_package_names(v)
         return v
+
+
+class UpdatePreviewRequest(BaseModel):
+    """Request body for previewing a direct update."""
+
+    system_ids: List[int]
+    package_names: Optional[List[str]] = None
+    security_only: bool = False
+    max_parallel: Optional[int] = Field(
+        None, ge=1, le=direct_update_service.MAX_PARALLEL
+    )
+
+    @validator("package_names", pre=True)
+    def validate_names(cls, v):  # pylint: disable=no-self-argument
+        if v is not None:
+            return _validate_package_names(v)
+        return v
+
+
+class UnresolvedHostRequest(BaseModel):
+    """An administrator's decision about a host whose command result never
+    arrived."""
+
+    reason: str = Field(
+        ..., min_length=direct_update_service.RESOLUTION_REASON_MIN, max_length=500
+    )
+    no_package_work_confirmed: bool = False
+    # Also required when the command may still be queued for delivery.
+    no_queued_delivery_confirmed: bool = False
 
 
 class BulkHoldRequest(BaseModel):
@@ -166,14 +225,190 @@ def search_fleet_packages(
         raise internal_error(e, context="searching packages", logger=logger) from e
 
 
+def _direct_update_error(
+    error: direct_update_service.DirectUpdateError,
+) -> HTTPException:
+    status = {
+        "invalid": 400,
+        "not_found": 404,
+    }.get(error.code, 409)
+    return HTTPException(
+        status_code=status,
+        detail={"code": error.code, "message": str(error), **error.details},
+    )
+
+
+@router.post("/updates/preview", response_model=Dict[str, Any])
+def preview_updates(
+    body: UpdatePreviewRequest,
+    current_user: User = Depends(require_role("admin", "maintainer")),
+    db: Session = Depends(get_db),
+):
+    """What a direct or bulk update would do: hosts, packages, approval, reboot
+    policy and window, reboot evidence handling, and whether it runs now or
+    waits. Changes nothing."""
+    _enforce_bulk_scope(db, current_user, body.system_ids)
+    try:
+        return direct_update_service.preview(
+            db,
+            system_ids=body.system_ids,
+            package_names=body.package_names,
+            security_only=body.security_only,
+            max_parallel=body.max_parallel,
+        )
+    except direct_update_service.DirectUpdateError as e:
+        raise _direct_update_error(e) from e
+    except Exception as e:
+        raise internal_error(e, context="previewing updates", logger=logger) from e
+
+
+@router.get("/operations", response_model=List[Dict[str, Any]])
+def list_update_operations(
+    system_id: Optional[int] = Query(None, description="Only operations on a host"),
+    limit: int = Query(50, ge=1, le=200, description="Maximum operations returned"),
+    request_key: Optional[str] = Query(
+        None,
+        min_length=1,
+        max_length=64,
+        description="Only the caller's own submission made with this key",
+    ),
+    current_user: User = Depends(require_role("admin", "maintainer")),
+    db: Session = Depends(get_db),
+):
+    """Direct update operations whose every host is in the caller's fleet
+    scope, newest first. ``request_key`` finds a submission whose response was
+    lost, without submitting it again."""
+    scope = resolve_package_scope_ids(db, current_user, None, None)
+    try:
+        return direct_update_service.list_operations(
+            db,
+            scope=scope,
+            system_id=system_id,
+            limit=limit,
+            requested_by=current_user.id,
+            request_key=request_key,
+        )
+    except Exception as e:
+        raise internal_error(e, context="listing operations", logger=logger) from e
+
+
+def _scoped_operation(db: Session, user: User, operation_id: int):
+    """The operation, only when every one of its hosts is in the caller's fleet
+    scope. Anything else is the same non-disclosing 404."""
+    operation = direct_update_service.get_operation_row(db, operation_id)
+    scope = resolve_package_scope_ids(db, user, None, None)
+    if operation is None or (
+        scope is not None
+        and not direct_update_service.operation_system_ids(operation) <= scope
+    ):
+        raise HTTPException(status_code=404, detail="Operation not found")
+    return operation
+
+
+@router.get("/operations/{operation_id}", response_model=Dict[str, Any])
+def get_update_operation(
+    operation_id: int = Path(..., description="The ID of the operation"),
+    current_user: User = Depends(require_role("admin", "maintainer")),
+    db: Session = Depends(get_db),
+):
+    """One record of an update: package outcomes, approval, reboot decision,
+    pending operator action and verification."""
+    operation = _scoped_operation(db, current_user, operation_id)
+    try:
+        return direct_update_service.operation_record(db, operation)
+    except Exception as e:
+        raise internal_error(e, context="reading operation", logger=logger) from e
+
+
+@router.post("/operations/{operation_id}/cancel", response_model=Dict[str, Any])
+def cancel_update_operation(
+    request: Request,
+    operation_id: int = Path(..., description="The ID of the operation"),
+    current_user: User = Depends(require_role("admin", "maintainer")),
+    db: Session = Depends(get_db),
+):
+    """Withdraw work that has not been sent to a host."""
+    operation = _scoped_operation(db, current_user, operation_id)
+    try:
+        direct_update_service.cancel_operation(
+            db,
+            operation,
+            actor=current_user,
+            actor_ip=request.client.host if request.client else None,
+        )
+        return direct_update_service.operation_record(db, operation)
+    except direct_update_service.DirectUpdateError as e:
+        raise _direct_update_error(e) from e
+    except Exception as e:
+        raise internal_error(e, context="canceling operation", logger=logger) from e
+
+
+@router.post(
+    "/operations/{operation_id}/hosts/{system_id}/resolve",
+    response_model=Dict[str, Any],
+)
+def resolve_unresolved_host(
+    request: Request,
+    body: UnresolvedHostRequest,
+    operation_id: int = Path(..., description="The ID of the operation"),
+    system_id: int = Path(..., description="The ID of the unresolved host"),
+    current_user: User = Depends(require_role("admin")),
+    db: Session = Depends(get_db),
+):
+    """Check a host whose package command result never arrived and, unless
+    package work is still running there, settle it from what it reports or
+    close it as failed with its outcome unknown. A command that may still be
+    queued for delivery must also be confirmed unable to arrive. Nothing is sent
+    to change the host."""
+    operation = _scoped_operation(db, current_user, operation_id)
+    try:
+        direct_update_service.resolve_unresolved_host(
+            db,
+            operation,
+            system_id,
+            actor=current_user,
+            actor_ip=request.client.host if request.client else None,
+            reason=body.reason,
+            no_package_work_confirmed=body.no_package_work_confirmed,
+            no_queued_delivery_confirmed=body.no_queued_delivery_confirmed,
+        )
+        return direct_update_service.operation_record(db, operation)
+    except direct_update_service.DirectUpdateError as e:
+        raise _direct_update_error(e) from e
+    except Exception as e:
+        raise internal_error(e, context="resolving a host", logger=logger) from e
+
+
+def _bulk_result(db: Session, operation, replayed: bool) -> Dict[str, Any]:
+    results = [
+        direct_update_service.update_response(db, operation, system_id)
+        for system_id in operation.request["system_ids"]
+    ]
+    errors = {"error", "blocked", "failed", "canceled", "rejected", "approval_expired"}
+    return {
+        "operation_id": operation.id,
+        "replayed": replayed,
+        "total_systems": len(results),
+        "total_updated": sum(r.get("packages_updated") or 0 for r in results),
+        "total_skipped": sum(r.get("packages_skipped") or 0 for r in results),
+        "total_errors": sum(1 for r in results if r["status"] in errors),
+        "total_pending": sum(1 for r in results if r["status"] in _WAITING_STATUSES),
+        "results": results,
+        "operation": direct_update_service.operation_record(db, operation),
+    }
+
+
 @router.post("/bulk/update", response_model=Dict[str, Any])
 def bulk_update_packages(
     request: Request,
+    response: Response,
     body: BulkUpdateRequest,
     current_user: User = Depends(bulk_update_gate),
     db: Session = Depends(get_db),
 ):
-    """Apply package updates across multiple systems."""
+    """Update packages across systems as one governed operation. Each host
+    follows its effective patch policy. Responds as soon as the operation is
+    durable, with 202 while any host has not finished."""
     if not body.system_ids:
         raise HTTPException(
             status_code=400, detail="At least one system ID is required"
@@ -194,44 +429,63 @@ def bulk_update_packages(
     fleet_op_id = fleet_operation_service.start_operation(
         operation_type="bulk_package_update",
         user_id=current_user.id,
-        target_count=len(body.system_ids),
+        target_count=len(found_ids),
         parameters={
             "system_ids": body.system_ids,
             "package_names": body.package_names,
         },
     )
     try:
-        service = PackageService(db)
-        result = service.bulk_update_packages(
+        operation, replayed = direct_update_service.submit(
+            db,
+            actor=current_user,
+            actor_ip=request.client.host if request.client else None,
             system_ids=body.system_ids,
             package_names=body.package_names,
-            user_id=current_user.id,
+            security_only=body.security_only,
+            max_parallel=body.max_parallel,
+            request_key=body.request_key,
+            preview_digest=body.preview_digest,
+            bulk=True,
         )
-        success = int(result.get("success_count", 0)) if isinstance(result, dict) else 0
-        failure = int(result.get("failure_count", 0)) if isinstance(result, dict) else 0
-        if success == 0 and failure == 0:
-            success = len(body.system_ids)
-        if isinstance(result, dict):
-            for host_result in result.get("results", []):
-                emit_package_update(
-                    db,
-                    request,
-                    current_user,
-                    host_result,
-                    host_result["system_id"],
-                    body.package_names,
-                )
-        for sid in body.system_ids:
-            fleet_operation_service.record_result(fleet_op_id, sid, "success")
-        fleet_operation_service.complete_operation(fleet_op_id, success, failure)
-        if isinstance(result, dict):
-            result["fleet_operation_id"] = fleet_op_id
-        return result
-    except Exception as e:
+        result = _bulk_result(db, operation, replayed)
+    except direct_update_service.DirectUpdateError as e:
         fleet_operation_service.complete_operation(
-            fleet_op_id, 0, len(body.system_ids), status="failed"
+            fleet_op_id, 0, len(found_ids), status="failed"
+        )
+        raise _direct_update_error(e) from e
+    except Exception as e:
+        db.rollback()
+        fleet_operation_service.complete_operation(
+            fleet_op_id, 0, len(found_ids), status="failed"
         )
         raise internal_error(e, context="bulk updating packages", logger=logger) from e
+
+    _record_fleet_results(fleet_op_id, result)
+    if result["total_pending"]:
+        response.status_code = 202
+    result["fleet_operation_id"] = fleet_op_id
+    return result
+
+
+def _record_fleet_results(fleet_op_id: int, result: Dict[str, Any]) -> None:
+    """The submission's per-host outcome. A host still waiting is recorded as
+    skipped; its later outcome belongs to the update operation."""
+    succeeded = failed = 0
+    for host in result["results"]:
+        if host["status"] == "success":
+            status, succeeded = "success", succeeded + 1
+            error = None
+        elif host["status"] in ("error", "blocked", "failed"):
+            status, failed = "failure", failed + 1
+            error = redact_result_message(host.get("message"))
+        else:
+            status = "skipped"
+            error = redact_result_message(host.get("message"))
+        fleet_operation_service.record_result(
+            fleet_op_id, host["system_id"], status, error_message=error
+        )
+    fleet_operation_service.complete_operation(fleet_op_id, succeeded, failed)
 
 
 @router.post("/bulk/hold", response_model=Dict[str, Any])
@@ -574,31 +828,92 @@ def scan_security_updates(
     return result
 
 
+_WAITING_STATUSES = frozenset(
+    {"pending_approval", "waiting_window", "queued", "pending", "paused", "running"}
+)
+
+
+def _submit_single(
+    db: Session,
+    request: Request,
+    response: Response,
+    user: User,
+    system_id: int,
+    *,
+    package_names: Optional[List[str]],
+    security_only: bool,
+    options: Optional[DirectUpdateOptions],
+) -> Dict[str, Any]:
+    """Accept a single-host direct update and answer in the update response
+    shape, with the operation record attached.
+
+    The answer comes as soon as the operation is durable. Package work runs in
+    the background, so accepted work answers 202 with the operation reference
+    and its outcome is read from the operation record. A host no policy can plan
+    answers 409 with the reason.
+    """
+    operation, replayed = direct_update_service.submit(
+        db,
+        actor=user,
+        actor_ip=request.client.host if request.client else None,
+        system_ids=[system_id],
+        package_names=package_names,
+        security_only=security_only,
+        request_key=options.request_key if options else None,
+        preview_digest=options.preview_digest if options else None,
+    )
+    result = direct_update_service.update_response(db, operation, system_id)
+    result["replayed"] = replayed
+    result["operation"] = direct_update_service.operation_record(db, operation)
+    if result["status"] == "blocked":
+        host = result["operation"]["hosts"][0]
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": host["code"] or "blocked",
+                "message": result["message"],
+                "operation_id": operation.id,
+            },
+        )
+    if result["status"] in _WAITING_STATUSES:
+        response.status_code = 202
+    return result
+
+
 @router.post(
     "/{system_id}/update-security",
     response_model=Dict[str, Any],
-    dependencies=[Depends(require_system_access())],
 )
 def apply_security_updates(
+    request: Request,
+    response: Response,
     system_id: int = Path(..., description="The ID of the system"),
-    current_user: User = Depends(require_role("admin", "maintainer")),
+    body: Optional[DirectUpdateOptions] = None,
+    current_user: User = Depends(update_gate),
     db: Session = Depends(get_db),
 ):
-    system = db.query(System).filter(System.id == system_id).first()
-    if not system:
+    """Apply pending security updates on a system as a governed operation."""
+    if not db.query(System.id).filter(System.id == system_id).first():
         raise HTTPException(status_code=404, detail="System not found")
-
     try:
-        service = PackageService(db)
-        return service.apply_security_updates(
+        return _submit_single(
+            db,
+            request,
+            response,
+            current_user,
             system_id,
-            user_id=current_user.id,
+            package_names=None,
+            security_only=True,
+            options=body,
         )
-    except SSHConnectionError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except ValueError as e:
+    except HTTPException:
+        raise
+    except direct_update_service.DirectUpdateError as e:
+        raise _direct_update_error(e) from e
+    except (SSHConnectionError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
+        db.rollback()
         raise internal_error(
             e, context="applying security updates", logger=logger
         ) from e
@@ -860,12 +1175,13 @@ def list_system_updates(
 )
 def apply_updates(
     request: Request,
+    response: Response,
     system_id: int = Path(..., description="The ID of the system"),
     body: Optional[UpdateRequest] = None,
     current_user: User = Depends(update_gate),
     db: Session = Depends(get_db),
 ):
-    """Apply package updates on a system."""
+    """Apply package updates on a system as a governed operation."""
     system = db.query(System).filter(System.id == system_id).first()
     if not system:
         raise HTTPException(status_code=404, detail="System not found")
@@ -884,13 +1200,23 @@ def apply_updates(
         )
 
     try:
-        service = PackageService(db)
-        result = service.apply_updates(
+        return _submit_single(
+            db,
+            request,
+            response,
+            current_user,
             system_id,
             package_names=package_names,
-            user_id=current_user.id,
+            security_only=bool(body and body.security_only),
+            options=body,
         )
+    except HTTPException:
+        raise
+    except direct_update_service.DirectUpdateError as e:
+        _record_failure(str(e))
+        raise _direct_update_error(e) from e
     except (SSHConnectionError, ValueError) as e:
+        db.rollback()
         _record_failure(str(e))
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -899,9 +1225,6 @@ def apply_updates(
         db.rollback()
         _record_failure(f"Update failed: {type(e).__name__}")
         raise internal_error(e, context="applying updates", logger=logger) from e
-
-    emit_package_update(db, request, current_user, result, system_id, package_names)
-    return result
 
 
 @router.get("/history/all", response_model=Dict[str, Any])

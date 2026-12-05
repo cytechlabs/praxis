@@ -78,11 +78,15 @@ export const WORKSPACES: Workspace[] = [
     pages: [
       { id: 'package-inventory', label: 'Package Inventory', path: '/package-management/inventory', icon: <Box size={sz} /> },
       { id: 'available-updates', label: 'Available Updates', path: '/package-management/available-updates', icon: <Download size={sz} /> },
+      { id: 'third-party-updates', label: 'Repository Updates', path: '/package-management/third-party-updates', icon: <Package size={sz} />, keywords: 'third party vendor repository trust application' },
       { id: 'security-updates', label: 'Security Updates', path: '/package-management/security-updates', icon: <Shield size={sz} />, keywords: 'critical cve patch' },
+      { id: 'update-operations', label: 'Update Operations', path: '/package-management/operations', icon: <ClipboardList size={sz} />, match: ['/package-management/operations'], keywords: 'direct bulk update approval reboot status' },
       { id: 'update-history', label: 'Update History', path: '/package-management/update-history', icon: <History size={sz} /> },
       { id: 'repository-status', label: 'Repository Status', path: '/package-management/repository-status', icon: <Package size={sz} /> },
       { id: 'patch-policies', label: 'Patch Policies', path: '/patch-policies/all', icon: <Shield size={sz} />, match: ['/patch-policies'], keywords: 'fleet default binding' },
       { id: 'patch-advisories', label: 'Patch Advisories', path: '/patch-advisories/all', icon: <Shield size={sz} />, match: ['/patch-advisories'], keywords: 'usn dsa rhsa cve applicable' },
+      { id: 'patch-priorities', label: 'Patch Priorities', path: '/patch-priorities', icon: <Shield size={sz} />, match: ['/patch-priorities'], keywords: 'risk rank kev exploited cve lookup potentially vulnerable next action' },
+      { id: 'patch-remediation', label: 'Patch Remediation', path: '/patch-remediation', icon: <Shield size={sz} />, match: ['/patch-remediation'], keywords: 'remediate cve rule automatic dispatch why waiting' },
       { id: 'update-plans', label: 'Update Plans', path: '/patch-update-plans/all', icon: <ClipboardList size={sz} />, match: ['/patch-update-plans'] },
     ],
     actions: [

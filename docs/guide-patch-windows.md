@@ -59,13 +59,17 @@ After each window, the interesting hosts are the ones that did not finish
 cleanly:
 
 - **Update > Update Plans**, open the execution and filter to failures.
+- Praxis sends scheduled reboots inside the reboot window and verifies them on
+  its own. Look for failed and held rows in the reboot table of the plan, and use
+  its [reboot controls](patch-workflows.md#reboot-controls).
 - Pending reboots that could not be scheduled stay **pending** with a reason
   (`window_missing`, `window_disabled`, or `window_unusable`) rather than
-  failing. Fix the window and re-run scheduling; the pending reboots dispatch on
-  the next pass with no need to rebuild the plan.
+  failing. Fix the window and reconcile the reboot queue.
+- Editing a reboot window holds the queued reboots of plans approved with its
+  earlier definition. Restore it, or plan and approve the work again.
 - A host refused with `missing_sudo_method` or `unknown_sudo_method` has a
   credential that does not declare how to escalate. Set a valid escalation
-  method on the credential and re-dispatch.
+  method on the credential, then re-dispatch or reset the failed reboot.
 
 ## 6. Make failures reach you
 
@@ -80,8 +84,8 @@ wait for someone to open the interface on Monday. See
 - **A single ring.** One ring is not staging; it is the whole fleet at once.
 - **A window too short for the fleet.** If waves do not finish, the remainder
   waits for the next opening. Either widen the window or raise the parallelism.
-- **Automatic reboots with no window.** This will restart a production host as
-  soon as a patch needs it.
+- **A reboot behaviour with no reboot window.** Nothing is scheduled or sent, so
+  hosts keep running the old kernel until someone reboots them.
 
 ## Related
 

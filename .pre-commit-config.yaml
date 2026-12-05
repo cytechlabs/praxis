@@ -70,8 +70,27 @@ repos:
 
     -   id: backend-lint
         name: Backend Linting
-        entry: bash -c 'docker compose exec -T backend pylint app 2>/dev/null || echo "⚠ Skipping backend lint (Docker not running)"'
+        # Runs the same pylint gate as CI from backend/, using the development
+        # virtualenv (backend/.venv, or an already active one) without needing
+        # it to be activated. The production image carries no lint tooling. A
+        # lint failure fails the hook; missing tooling skips it with a message,
+        # which verbose keeps visible on a passing run.
+        entry: |
+          bash -c '
+          cd backend || exit 1
+          pylint=.venv/bin/pylint
+          if [ ! -x "$pylint" ] && [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/pylint" ]; then
+            pylint="$VIRTUAL_ENV/bin/pylint"
+          fi
+          if [ ! -x "$pylint" ]; then
+            echo "Skipping backend lint: pylint not found in backend/.venv." >&2
+            echo "Set it up: cd backend && python3.14 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt && .venv/bin/pip install -e ." >&2
+            exit 0
+          fi
+          exec "$pylint" app --fail-under=5.0
+          '
         language: system
         files: ^backend/.*\.py$
         pass_filenames: false
         types: [file]
+        verbose: true

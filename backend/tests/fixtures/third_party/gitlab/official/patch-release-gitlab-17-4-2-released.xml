@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>GitLab Patch Releases</title>
+<entry>
+<title>GitLab Critical Patch Release: 17.4.2, 17.3.5, 17.2.9</title>
+<link href="https://docs.gitlab.com/releases/patches/patch-release-gitlab-17-4-2-released/" rel="alternate"/>
+<id>https://docs.gitlab.com/releases/patches/patch-release-gitlab-17-4-2-released/</id>
+<published>2024-10-09T00:00:00Z</published>
+<updated>2024-10-09T00:00:00Z</updated>
+<content type="html">&lt;p&gt;On October 9, 2024, we released versions 17.4.2, 17.3.5, 17.2.9 for GitLab Community Edition (CE) and Enterprise Edition (EE).&lt;/p&gt;
+&lt;h2 id="security-fixes"&gt;Security fixes&lt;/h2&gt;
+&lt;h3 id="run-pipelines-on-arbitrary-branches"&gt;Run pipelines on arbitrary branches&lt;/h3&gt;
+&lt;p&gt;An issue was discovered in GitLab EE affecting all versions starting from 12.5 prior to 17.2.9, starting from 17.3, prior to 17.3.5, and starting from 17.4 prior to 17.4.2, which allows running pipelines on arbitrary branches.
+This is a critical severity issue (&lt;a href="https://gitlab-com.gitlab.io/gl-security/product-security/appsec/cvss-calculator/explain#explain=CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:N"&gt;&lt;code&gt;CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:N&lt;/code&gt;&lt;/a&gt;, 9.6).
+It is now mitigated in the latest release and is assigned &lt;a href="https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-9164"&gt;CVE-2024-9164&lt;/a&gt;.&lt;/p&gt;
+&lt;h3 id="an-attacker-can-impersonate-arbitrary-user"&gt;An attacker can impersonate arbitrary user&lt;/h3&gt;
+&lt;p&gt;An issue was discovered in GitLab CE/EE affecting all versions starting from 11.6 prior to 17.2.9, starting from 17.3 prior to 17.3.5, and starting from 17.4 prior to 17.4.2, which allows an attacker to trigger a pipeline as another user under certain circumstances.
+This is a high severity issue (&lt;a href="https://gitlab-com.gitlab.io/gl-security/product-security/appsec/cvss-calculator/explain#explain=CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:C/C:H/I:H/A:N"&gt;&lt;code&gt;CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:C/C:H/I:H/A:N&lt;/code&gt;&lt;/a&gt;, 8.2).
+It is now mitigated in the latest release and is assigned &lt;a href="https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-8970"&gt;CVE-2024-8970&lt;/a&gt;.&lt;/p&gt;</content>
+</entry>
+</feed>

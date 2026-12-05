@@ -32,12 +32,14 @@ from app.db.models import (
     Package,
     PackageHistory,
     PackageUpdate,
+    PatchUpdateExecutionHost,
     System,
 )
-from app.services import audit_event_service
+from app.services import audit_event_service, direct_update_service
 from app.services.access_authorization_service import user_can_access_system
 from app.services.package_service import PackageService
 from app.services.ssh_service import SSHConnectionError
+from tests.helpers.direct_updates import make_policy, route_dispatch_to
 
 _CONTEXT_KEYS = {
     "hostname",
@@ -48,6 +50,10 @@ _CONTEXT_KEYS = {
     "packages_skipped",
     "packages_failed",
     "packages_unrecorded",
+    "operation_id",
+    "plan_id",
+    "execution_id",
+    "selected_packages",
 }
 
 _UPDATE_OK = {"status": "success", "exit_code": 0, "stdout": "done", "stderr": ""}
@@ -68,6 +74,12 @@ def _login(client, user):
     )
     assert res.status_code == 200, res.text
     client.headers.update({"Authorization": f"Bearer {res.json()['access_token']}"})
+
+
+@pytest.fixture(autouse=True)
+def governed(db, admin_user):
+    """An effective patch policy that lets an update run on confirmation."""
+    return make_policy(db, admin_user)
 
 
 @pytest.fixture
@@ -178,6 +190,11 @@ class _Transport:
         self.discovered: Set[str] = set()
         self._host: Dict[int, Dict[str, str]] = {}
         self.updated: Set[int] = set()
+        # Package processes in a host's process table, and hosts whose table
+        # cannot be read.
+        self.busy: Dict[int, List[str]] = {}
+        self.activity_unreadable: Set[int] = set()
+        self.activity_checks: List[int] = []
 
     def state(self, db, system_id: int) -> Dict[str, str]:
         if system_id not in self._host:
@@ -192,22 +209,25 @@ class _Transport:
     def apply_command(self, db, system_id: int, command: str) -> None:
         state = self.state(db, system_id)
         moves = self.advance_by_system.get(system_id, self.advance)
-        named = command.split()
+        # The install pins ``name=version``; only those packages are requested.
+        named = {t.split("=")[0] for t in command.split() if "=" in t}
         for upd in (
             db.query(PackageUpdate).filter(PackageUpdate.system_id == system_id).all()
         ):
-            # A named upgrade touches only the packages it names.
-            if "--only-upgrade" in named and upd.package.name not in named:
+            if upd.package.name not in named:
                 continue
             if moves is None or upd.package.name in moves:
                 state[upd.package.name] = upd.available_version
+        # Dependencies the package manager moves along with the request.
         for name in self.untracked_moves:
-            if name in state and ("--only-upgrade" not in named or name in named):
+            if name in state:
                 state[name] = "9.9"
 
     def run_privileged(self, db, system_id: int, command: str) -> Dict[str, Any]:
         if "PRAXIS_REBOOT_PROBE" in command:
             return dict(_PROBE)
+        if "PRAXIS_PKG_ACTIVITY" in command:
+            return self.activity(system_id)
         self.commands.append(command)
         if self.raise_on_update is not None:
             raise self.raise_on_update
@@ -216,6 +236,18 @@ class _Transport:
             self.apply_command(db, system_id, command)
             self.updated.add(system_id)
         return result
+
+    def activity(self, system_id: int) -> Dict[str, Any]:
+        self.activity_checks.append(system_id)
+        if system_id in self.activity_unreadable:
+            return {"status": "error", "exit_code": 3, "stdout": "", "stderr": ""}
+        lines = self.busy.get(system_id, []) + ["PRAXIS_PKG_ACTIVITY_END"]
+        return {
+            "status": "success",
+            "exit_code": 0,
+            "stdout": "\n".join(lines) + "\n",
+            "stderr": "",
+        }
 
     def run_listing(self, db, system_id: int) -> Dict[str, Any]:
         after = system_id in self.updated
@@ -271,6 +303,7 @@ class _Transport:
         monkeypatch.setattr(
             package_service_module, "SSHService", lambda _db: _FakeSSH(self, db)
         )
+        route_dispatch_to(monkeypatch, lambda _db: _FakeSSH(self, db))
 
         def _rescan(
             service, system_id, refresh=True
@@ -504,12 +537,14 @@ def test_failure_reason_is_redacted_and_bounded(db, authed_client, host, transpo
     assert len(reason) <= 512
 
 
-def test_transport_failure_is_recorded_and_still_refused(
+def test_transport_failure_is_a_recorded_host_failure(
     db, authed_client, host, transport
 ):
     transport.raise_on_update = SSHConnectionError("host key mismatch for pra437")
     res = _update(authed_client, host.id)
-    assert res.status_code == 400
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "error"
+    assert res.json()["operation_id"]
 
     row = _events(db)[0]
     assert row.outcome == "failure"
@@ -517,10 +552,11 @@ def test_transport_failure_is_recorded_and_still_refused(
     assert row.target_system_id == host.id
     ctx = _context(row)
     assert ctx["result"] == "failed"
-    # Nothing was measured, so no count is reported as zero.
+    assert "host key mismatch" in ctx["reason"]
+    # Nothing was measured on the host, so no count is reported as zero.
     assert ctx["packages_updated"] is None
     assert ctx["packages_failed"] is None
-    assert ctx["packages_skipped"] is None
+    assert {h.status for h in _history(db, host.id)} == {"failed"}
 
 
 def test_unexpected_error_is_recorded_without_the_exception_text(
@@ -528,11 +564,18 @@ def test_unexpected_error_is_recorded_without_the_exception_text(
 ):
     transport.raise_on_update = RuntimeError("token=abc123-secret blew up")
     res = _update(authed_client, host.id)
-    assert res.status_code == 500
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "error"
+    assert "abc123-secret" not in res.text
 
     row = _events(db)[0]
     assert row.outcome == "failure"
     assert "abc123-secret" not in row.context_json
+    assert all(
+        "abc123-secret" not in (h.error_message or "") for h in _history(db, host.id)
+    )
+    host_row = db.query(PatchUpdateExecutionHost).one()
+    assert "abc123-secret" not in json.dumps(host_row.error_details)
 
 
 def test_partial_update_is_not_reported_as_success(db, authed_client, host, transport):
@@ -600,22 +643,21 @@ def test_nothing_pending_is_a_recorded_no_change(
 # ----------------------------------------- changes the history cannot account for
 
 
-def test_named_untracked_package_that_moved_is_not_a_no_change(
+def test_named_package_without_a_pending_update_is_refused(
     db, authed_client, host, transport
 ):
+    """There is no revision to freeze, so nothing may be sent for it."""
     _untracked(db, host, "zlib1g")
-    transport.untracked_moves = {"zlib1g"}
     res = _update(authed_client, host.id, ["zlib1g"])
-    assert res.status_code == 200, res.text
-    assert res.json()["packages_unrecorded"] == 1
-
-    row = _events(db)[0]
-    assert row.outcome == "success"
-    ctx = _context(row)
-    assert ctx["result"] == "updated"
-    assert ctx["packages_updated"] == 0
-    assert ctx["packages_unrecorded"] == 1
+    assert res.status_code == 409, res.text
+    assert res.json()["detail"]["code"] == "no_selectable_packages"
+    assert transport.commands == []
     assert _history(db, host.id) == []
+
+    assert _events(db) == []
+    [row] = _denials(db)
+    assert row.target_system_id == host.id
+    assert _context(row)["reason_code"] == "no_selectable_packages"
 
 
 def test_mixed_tracked_and_untracked_packages_are_both_counted(
@@ -648,60 +690,28 @@ def test_mixed_with_a_tracked_failure_is_partial(db, authed_client, host, transp
     assert ctx["packages_unrecorded"] == 1
 
 
-def test_upgrade_all_without_pending_rows_that_moved_a_package(
+def test_update_all_with_nothing_pending_sends_no_command(
     db, authed_client, group, cred, seed_distro, transport
 ):
+    """An update never widens into an unbounded upgrade of the host."""
     idle = _host(
         db, seed_distro, group, cred, "pra437-all.example.com", "10.0.43.8", {}
     )
     _untracked(db, idle, "libc6")
-    transport.untracked_moves = {"libc6"}
-    assert _update(authed_client, idle.id).status_code == 200
-
-    assert len(transport.commands) == 1 and "upgrade -y" in transport.commands[0]
-    row = _events(db, idle.id)[0]
-    assert row.outcome == "success"
-    ctx = _context(row)
-    assert ctx["result"] == "updated"
-    assert ctx["packages_unrecorded"] == 1
-
-
-def test_true_no_op_with_an_untracked_name_stays_no_change(
-    db, authed_client, host, transport
-):
-    _untracked(db, host, "zlib1g")  # the command runs, nothing moves
-    assert _update(authed_client, host.id, ["zlib1g"]).status_code == 200
-    assert len(transport.commands) == 1
-
-    ctx = _context(_events(db)[0])
-    assert ctx["result"] == "no_change"
-    assert ctx["packages_unrecorded"] == 0
+    res = _update(authed_client, idle.id)
+    assert res.status_code == 200, res.text
+    assert transport.commands == []
+    assert _context(_events(db, idle.id)[0])["result"] == "no_change"
 
 
 def test_inventory_first_seen_in_the_rescan_is_not_a_change(
     db, authed_client, host, transport
 ):
-    _untracked(db, host, "zlib1g")
     transport.discovered = {"newly-listed-a", "newly-listed-b"}
-    assert _update(authed_client, host.id, ["zlib1g"]).status_code == 200
+    assert _update(authed_client, host.id, ["openssl"]).status_code == 200
 
     ctx = _context(_events(db)[0])
-    assert ctx["result"] == "no_change"
-    assert ctx["packages_unrecorded"] == 0
-
-
-def test_stale_inventory_does_not_credit_this_request(
-    db, authed_client, host, transport
-):
-    """The host moved zlib1g after the last scan; this request changed nothing."""
-    _untracked(db, host, "zlib1g")
-    transport.host_versions = {"zlib1g": "9.9"}  # inventory still says 1.0
-    res = _update(authed_client, host.id, ["zlib1g"])
-    assert res.status_code == 200, res.text
-    assert len(transport.commands) == 1
-
-    ctx = _context(_events(db)[0])
-    assert ctx["result"] == "no_change"
+    assert ctx["result"] == "updated"
     assert ctx["packages_unrecorded"] == 0
 
 
@@ -736,10 +746,10 @@ def test_stale_tracked_package_already_current_is_not_counted(
 def test_package_missing_from_the_inventory_that_upgrades_is_an_update(
     db, authed_client, host, transport
 ):
-    """Absent from the stored baseline, present and upgraded on the host."""
+    """A dependency absent from the stored inventory, moved by the install."""
     transport.host_versions = {"libssl3": "1.0"}  # the inventory has no such row
     transport.untracked_moves = {"libssl3"}
-    res = _update(authed_client, host.id, ["libssl3"])
+    res = _update(authed_client, host.id, ["openssl"])
     assert res.status_code == 200, res.text
     assert res.json()["packages_unrecorded"] == 1
 
@@ -748,14 +758,14 @@ def test_package_missing_from_the_inventory_that_upgrades_is_an_update(
     assert ctx["packages_unrecorded"] == 1
 
 
-def test_package_missing_from_the_inventory_that_does_not_move_is_no_change(
+def test_package_missing_from_the_inventory_that_does_not_move_is_not_counted(
     db, authed_client, host, transport
 ):
     transport.host_versions = {"libssl3": "1.0"}
-    assert _update(authed_client, host.id, ["libssl3"]).status_code == 200
+    assert _update(authed_client, host.id, ["openssl"]).status_code == 200
 
     ctx = _context(_events(db)[0])
-    assert ctx["result"] == "no_change"
+    assert ctx["result"] == "updated"
     assert ctx["packages_unrecorded"] == 0
 
 
@@ -765,7 +775,7 @@ def test_missing_baseline_reading_is_unverified_not_success(
     _untracked(db, host, "zlib1g")
     transport.untracked_moves = {"zlib1g"}
     transport.listing_fails_before = True
-    res = _update(authed_client, host.id, ["zlib1g"])
+    res = _update(authed_client, host.id, ["openssl"])
     assert res.status_code == 200, res.text
     assert res.json()["verification"] == "unavailable"
     assert res.json()["packages_unrecorded"] is None
@@ -819,7 +829,7 @@ def test_failed_rescan_after_an_untracked_move_is_unverified(
     _untracked(db, host, "zlib1g")
     transport.untracked_moves = {"zlib1g"}
     transport.rescan_status = "error"
-    assert _update(authed_client, host.id, ["zlib1g"]).status_code == 200
+    assert _update(authed_client, host.id, ["openssl"]).status_code == 200
 
     ctx = _context(_events(db)[0])
     assert ctx["result"] == "unverified"
@@ -872,46 +882,12 @@ def test_wire_shaped_nonzero_update_is_a_failure(db, authed_client, host, transp
     assert {h.status for h in _history(db, host.id)} == {"failed"}
 
 
-def test_wire_shaped_nonzero_named_update_without_history_is_a_failure(
-    db, authed_client, host, transport
-):
-    _untracked(db, host, "zlib1g")
-    transport.update_result = dict(_WIRE_FAILURE)
-    res = _update(authed_client, host.id, ["zlib1g"])
-    assert res.status_code == 200, res.text
-    assert res.json()["status"] == "error"
-
-    row = _events(db)[0]
-    assert row.outcome == "failure"
-    ctx = _context(row)
-    assert ctx["result"] == "failed"
-    assert ctx["result"] not in ("no_change", "updated")
-    assert _history(db, host.id) == []
-
-
 def test_wire_shaped_nonzero_bulk_update_is_a_failure_per_host(
     db, authed_client, host, host_b, transport, fleet_ops
 ):
     transport.update_result = dict(_WIRE_FAILURE)
     res = authed_client.post(
         "/packages/bulk/update", json={"system_ids": [host.id, host_b.id]}
-    )
-    assert res.status_code == 200, res.text
-    rows = _events(db)
-    assert len(rows) == 2
-    assert {r.outcome for r in rows} == {"failure"}
-    assert {_context(r)["result"] for r in rows} == {"failed"}
-
-
-def test_wire_shaped_nonzero_bulk_named_update_without_history_is_a_failure(
-    db, authed_client, host, host_b, transport, fleet_ops
-):
-    _untracked(db, host, "zlib1g")
-    _untracked(db, host_b, "zlib1g")
-    transport.update_result = dict(_WIRE_FAILURE)
-    res = authed_client.post(
-        "/packages/bulk/update",
-        json={"system_ids": [host.id, host_b.id], "package_names": ["zlib1g"]},
     )
     assert res.status_code == 200, res.text
     rows = _events(db)
@@ -927,7 +903,7 @@ def test_nonzero_listing_with_parseable_stdout_is_unavailable_evidence(
     _untracked(db, host, "zlib1g")
     transport.untracked_moves = {"zlib1g"}
     setattr(transport, f"listing_nonzero_{side}", True)
-    res = _update(authed_client, host.id, ["zlib1g"])
+    res = _update(authed_client, host.id, ["openssl"])
     assert res.status_code == 200, res.text
     assert res.json()["verification"] == "unavailable"
 
@@ -1030,8 +1006,8 @@ def test_unknown_system_for_an_admin_persists_no_executed_event(
 def test_concurrent_request_does_not_duplicate_the_event(
     db, authed_client, host, transport
 ):
-    """A request that loses the per-host single-flight did no work and owns no
-    event; the in-flight request records the one outcome."""
+    """While other package work holds the host nothing is sent; the queued
+    update later runs once and records one outcome."""
     lock = package_service_module._host_worklock(host.id)
     held = threading.Event()
     release = threading.Event()
@@ -1049,10 +1025,16 @@ def test_concurrent_request_does_not_duplicate_the_event(
     finally:
         release.set()
         t.join()
-    assert res.status_code == 200
-    assert res.json()["status"] == "already_running"
+    # The update is queued behind the running operation, not dropped.
+    assert res.status_code == 202, res.text
+    assert res.json()["status"] == "queued"
     assert _events(db) == []
     assert transport.commands == []
+
+    direct_update_service.reconcile(db)
+    direct_update_service.reconcile(db)
+    assert len(transport.commands) == 1
+    assert len(_events(db)) == 1
 
 
 def test_service_callers_do_not_emit_on_their_own(db, host, transport):

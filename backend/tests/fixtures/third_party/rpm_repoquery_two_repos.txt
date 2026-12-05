@@ -1,0 +1,3 @@
+vendorapp	x86_64	0:1.0.4-1	other
+
+vendorapp	x86_64	0:1.0.4-1	vendor

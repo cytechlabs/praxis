@@ -10,7 +10,7 @@ services:
     # Alpine-based (the `apk add` below works), ships the `bao` CLI plus a
     # `vault`->`bao` shim, and honors VAULT_ADDR/VAULT_TOKEN. The Docker service
     # name, /vault paths, and volume names are intentionally kept for 1.0 compat.
-    image: openbao/openbao:2.6.1
+    image: openbao/openbao:2.6.6
     # OpenBao's image defaults to the non-root `openbao` user (uid 100), whereas
     # hashicorp/vault ran as root. The startup command needs root to `apk add`
     # jq/openssl and to chown the broker TLS files, so pin root explicitly to
@@ -98,6 +98,10 @@ services:
       # dispatch. Reached via the docker network only —
       # the broker doesn't publish 8444 to the host.
       - PRAXIS_BROKER_INTERNAL_URL=${PRAXIS_BROKER_INTERNAL_URL:-http://agent-broker:8444}
+      # Timing of the background reboot worker. Empty uses the built-in
+      # defaults; see .env.example.
+      - PRAXIS_REBOOT_VERIFY_GRACE_SECONDS=${PRAXIS_REBOOT_VERIFY_GRACE_SECONDS:-}
+      - PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS=${PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS:-}
     depends_on:
       db:
         condition: service_healthy
@@ -171,7 +175,7 @@ services:
 
   db:
     profiles: [bundled]
-    image: postgres:15.18-alpine
+    image: postgres:15.20-alpine
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       # Superuser password for the bundled database. No fallback: the

@@ -11,14 +11,20 @@ import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { ArrowLeft } from 'lucide-react';
 import MainLayout from '@/components/MainLayout';
+import KevBadge from '@/components/patch-advisories/KevBadge';
 import { Badge, Card, CardBody, CardHeader, ErrorState, LoadingState, PageHeader } from '@/components/ui';
 import {
   ADVISORY_CLASS_LABELS,
+  BACKPORT_LABELS,
   DISTRO_FAMILY_LABELS,
+  FIXED_PACKAGE_KIND_LABELS,
   getPatchAdvisory,
+  ORIGIN_LABELS,
   type PatchAdvisoryDetail,
   SEVERITY_LABELS,
   SOURCE_KIND_LABELS,
+  VENDOR_STATE_LABELS,
+  VENDOR_STATE_TONE,
 } from '@/services/patchAdvisoryService';
 import { useFormatTimestamp } from '@/context/TimestampPreferencesContext';
 
@@ -103,6 +109,22 @@ const PatchAdvisoryDetailPage: React.FC = () => {
           subtitle={advisory.title}
         />
 
+        {advisory.withdrawn_at && (
+          <div
+            role="status"
+            className="mb-4 rounded border border-warning/40 bg-warning/10 p-3 text-sm text-warning"
+          >
+            <div className="font-medium">
+              Withdrawn by the source on{' '}
+              {formatTimestamp(advisory.withdrawn_at)}
+            </div>
+            <p className="mt-1 text-xs">
+              {advisory.withdrawn_reason ?? 'No reason was given.'} Withdrawn
+              advisories no longer count toward host applicability.
+            </p>
+          </div>
+        )}
+
         <Card className="mb-4">
           <CardHeader>Metadata</CardHeader>
           <CardBody>
@@ -129,6 +151,36 @@ const PatchAdvisoryDetailPage: React.FC = () => {
                 <dt className="text-xs text-content-subtle">Distro family</dt>
                 <dd className="text-content">
                   {DISTRO_FAMILY_LABELS[advisory.distro_family]}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-content-subtle">Origin</dt>
+                <dd>
+                  <Badge variant={advisory.origin === 'feed' ? 'info' : 'neutral'}>
+                    {ORIGIN_LABELS[advisory.origin] ?? 'Imported'}
+                  </Badge>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-content-subtle">Source revision</dt>
+                <dd className="break-all font-mono text-xs text-content">
+                  {advisory.source_revision ?? '-'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-content-subtle">Statement observed</dt>
+                <dd className="text-content" data-testid="advisory-vendor-observed">
+                  {advisory.vendor_observed_at
+                    ? formatTimestamp(advisory.vendor_observed_at)
+                    : '-'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-content-subtle">
+                  Exploitation (CISA KEV)
+                </dt>
+                <dd data-testid="advisory-kev">
+                  <KevBadge prioritization={advisory.prioritization} detailed />
                 </dd>
               </div>
               <div>
@@ -172,14 +224,14 @@ const PatchAdvisoryDetailPage: React.FC = () => {
             {advisory.external_refs && advisory.external_refs.length > 0 && (
               <div className="mt-4">
                 <div className="mb-1 text-xs text-content-subtle">External references</div>
-                <ul className="list-inside list-disc text-xs text-blue-400">
+                <ul className="list-inside list-disc text-xs text-link">
                   {advisory.external_refs.map((url) => (
                     <li key={url}>
                       <a
                         href={url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="hover:text-blue-300"
+                        className="hover:text-link-hover"
                       >
                         {url}
                       </a>
@@ -207,6 +259,9 @@ const PatchAdvisoryDetailPage: React.FC = () => {
                       <th className="px-2 py-2">Distro</th>
                       <th className="px-2 py-2">Release</th>
                       <th className="px-2 py-2">Package</th>
+                      <th className="px-2 py-2">Kind</th>
+                      <th className="px-2 py-2">Architecture</th>
+                      <th className="px-2 py-2">Vendor state</th>
                       <th className="px-2 py-2">Fixed version</th>
                     </tr>
                   </thead>
@@ -218,11 +273,27 @@ const PatchAdvisoryDetailPage: React.FC = () => {
                         <td className="px-2 py-1 font-mono text-content">
                           {fp.package_name}
                         </td>
+                        <td className="px-2 py-1 text-content">
+                          {FIXED_PACKAGE_KIND_LABELS[fp.package_kind] ?? 'Binary package'}
+                        </td>
+                        <td className="px-2 py-1 text-content">
+                          {fp.arch || 'Any'}
+                        </td>
+                        <td className="px-2 py-1">
+                          <Badge variant={VENDOR_STATE_TONE[fp.vendor_state] ?? 'neutral'}>
+                            {VENDOR_STATE_LABELS[fp.vendor_state] ?? 'Fixed'}
+                          </Badge>
+                        </td>
                         <td className="px-2 py-1 font-mono text-content">
                           {fp.fixed_version ?? (
                             <span className="text-content-subtle" title="No published fix">
                               (none)
                             </span>
+                          )}
+                          {fp.backport && (
+                            <Badge variant="info" className="ml-2">
+                              {BACKPORT_LABELS[fp.backport]}
+                            </Badge>
                           )}
                         </td>
                       </tr>

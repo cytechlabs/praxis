@@ -29,7 +29,7 @@ No test issues a real reboot command — they all pass a fake
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Callable, List, Optional
 
 import pytest
@@ -41,7 +41,6 @@ from app.db.models import (
     MaintenanceWindow,
     Package,
     PackageUpdate,
-    PatchUpdateExecutionReboot,
     System,
 )
 from app.services import (
@@ -71,6 +70,7 @@ from app.services.patch_reboot_service import (
     REBOOT_STATE_SKIPPED,
     PatchUpdateRebootError,
 )
+from tests.helpers.reboots import make_window, queue_as_due
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -218,6 +218,8 @@ def _setup_scheduled_row(
     """Build an execution + canceled-then-reboot-row helper so each
     test can start from a single ``scheduled`` row. Returns
     ``(execution, row)``."""
+    if reboot_window_id is None:
+        reboot_window_id = make_window(db, admin_user, f"rb3-open-{suffix}").id
     pol = _make_policy(
         db,
         admin_user,
@@ -250,16 +252,7 @@ def _setup_scheduled_row(
     patch_execution_service.cancel_execution(
         db, execution.id, actor_user_id=admin_user.id, cancel_reason="t"
     )
-    row = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(PatchUpdateExecutionReboot.execution_id == execution.id)
-        .one()
-    )
-    row.state = REBOOT_STATE_SCHEDULED
-    row.scheduled_for_at = datetime.utcnow() + timedelta(
-        seconds=scheduled_for_offset_seconds
-    )
-    db.commit()
+    [row] = queue_as_due(db, execution.id, offset_seconds=scheduled_for_offset_seconds)
     return execution, row
 
 
@@ -517,7 +510,8 @@ def test_threshold_pause_stops_dispatch_mid_batch(
     the batch after the first failure, leaving the remaining due
     rows in ``scheduled`` state."""
     # Build a policy with two hosts, two scheduled rows, threshold 0%.
-    pol = _make_policy(db, admin_user, "rb3-thresh-pause")
+    window = make_window(db, admin_user, "rb3-thresh-pause-window")
+    pol = _make_policy(db, admin_user, "rb3-thresh-pause", reboot_window_id=window.id)
     h_a = _seed_host_with_update(db, host_factory, "ta")
     h_b = _seed_host_with_update(db, host_factory, "tb")
     _bind(db, admin_user, pol, h_a)
@@ -542,18 +536,8 @@ def test_threshold_pause_stops_dispatch_mid_batch(
     patch_execution_service.cancel_execution(
         db, execution.id, actor_user_id=admin_user.id, cancel_reason="t"
     )
-    rows = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(PatchUpdateExecutionReboot.execution_id == execution.id)
-        .order_by(PatchUpdateExecutionReboot.id.asc())
-        .all()
-    )
+    rows = queue_as_due(db, execution.id)
     assert len(rows) == 2
-    past = datetime.utcnow() - timedelta(seconds=60)
-    for r in rows:
-        r.state = REBOOT_STATE_SCHEDULED
-        r.scheduled_for_at = past
-    db.commit()
 
     summary = dispatch_due_reboots(
         db,
@@ -581,7 +565,8 @@ def test_threshold_pause_stops_dispatch_mid_batch(
 def test_no_threshold_means_all_due_rows_dispatch(db, admin_user, host_factory):
     """When ``failure_threshold_percent`` is null, every failure is
     tolerated and the batch runs through every due row."""
-    pol = _make_policy(db, admin_user, "rb3-no-thresh")
+    window = make_window(db, admin_user, "rb3-no-thresh-window")
+    pol = _make_policy(db, admin_user, "rb3-no-thresh", reboot_window_id=window.id)
     h_a = _seed_host_with_update(db, host_factory, "na")
     h_b = _seed_host_with_update(db, host_factory, "nb")
     _bind(db, admin_user, pol, h_a)
@@ -606,16 +591,7 @@ def test_no_threshold_means_all_due_rows_dispatch(db, admin_user, host_factory):
     patch_execution_service.cancel_execution(
         db, execution.id, actor_user_id=admin_user.id, cancel_reason="t"
     )
-    rows = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(PatchUpdateExecutionReboot.execution_id == execution.id)
-        .all()
-    )
-    past = datetime.utcnow() - timedelta(seconds=60)
-    for r in rows:
-        r.state = REBOOT_STATE_SCHEDULED
-        r.scheduled_for_at = past
-    db.commit()
+    queue_as_due(db, execution.id)
 
     summary = dispatch_due_reboots(
         db,

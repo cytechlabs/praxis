@@ -1,0 +1,5 @@
+vendorapp	x86_64	0:1.0.4-1	vendor
+
+vendorepoch	x86_64	2:1.0.0-1	vendor
+
+vendorlib	x86_64	0:1.0.4-1	vendor

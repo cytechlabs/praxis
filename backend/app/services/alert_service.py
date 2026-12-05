@@ -21,6 +21,11 @@ from sqlalchemy.orm import Session
 
 from ..db.models import AlertConfig, AlertHistory
 from . import outbound_http_guard
+from .mirror_failures import (
+    MIRROR_ALERT_EVENTS,
+    public_alert_text,
+    public_delivery_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +85,14 @@ SUPPORTED_EVENT_TYPES: List[str] = [
     "remediation.ready",
     "remediation.executed",
     "remediation.failed",
+    # Fleet CVE status changes and advisory feed freshness. Emitted by
+    # ``patch_cve_changes_service`` and ``advisory_feeds.freshness_notices``.
+    "cve.exposure_confirmed",
+    "cve.fix_published",
+    "cve.update_available",
+    "cve.verification",
+    "feed.stale",
+    "feed.recovered",
 ]
 
 # Severity to Slack colour mapping
@@ -212,13 +225,27 @@ def _schedule_retry(row: AlertHistory) -> None:
     row.next_retry_at = datetime.utcnow() + timedelta(seconds=backoff)
 
 
+def _outbound_body(db: Session, row: AlertHistory, config: AlertConfig) -> bytes:
+    """The bytes to send for ``row``. A mirror alert is rebuilt from fixed
+    text, because its stored body may quote an upstream credential. The stored
+    record is left as written.
+    """
+    if row.event_type not in MIRROR_ALERT_EVENTS or not row.payload:
+        return (row.payload or "").encode("utf-8")
+    text = public_alert_text(db, row.event_type, row.message)
+    payload = _build_payload(
+        config, row.event_type, text.title, text.message, text.severity
+    )
+    return json.dumps(payload).encode("utf-8")
+
+
 def _attempt_delivery(db: Session, row: AlertHistory, config: AlertConfig) -> None:
     """Perform one delivery attempt and update *row* accordingly."""
     now = datetime.utcnow()
     row.last_attempted_at = now
 
     try:
-        body = (row.payload or "").encode("utf-8")
+        body = _outbound_body(db, row, config)
         if not body:
             row.status = "failed"
             row.error_message = "Empty payload"
@@ -244,6 +271,85 @@ def _attempt_delivery(db: Session, row: AlertHistory, config: AlertConfig) -> No
             db.rollback()
 
 
+def matching_configs(
+    db: Session, event_type: str, system_id: Optional[int] = None
+) -> List[AlertConfig]:
+    """The enabled alert configs that subscribe to ``event_type``.
+
+    If ``system_id`` is provided, configs with a ``scope_smart_group_id`` only
+    match when that system is a member of the scoped smart group. Without a
+    system, a scoped config never matches. Configs without a scope always
+    match."""
+    out: List[AlertConfig] = []
+    configs = (
+        db.query(AlertConfig)
+        .filter(AlertConfig.enabled == True)  # noqa: E712
+        .order_by(AlertConfig.id)
+        .all()
+    )
+    for config in configs:
+        try:
+            events = json.loads(config.events)
+        except (json.JSONDecodeError, TypeError):
+            events = []
+        if event_type not in events:
+            continue
+        if config.scope_smart_group_id:
+            if system_id is None:
+                continue
+            from .smart_group_service import is_member
+
+            if not is_member(db, config.scope_smart_group_id, system_id):
+                continue
+        if config.alert_type not in ("slack", "webhook"):
+            logger.warning(
+                "Skipping alert config %d: unsupported type %s",
+                config.id,
+                config.alert_type,
+            )
+            continue
+        out.append(config)
+    return out
+
+
+def queue_delivery(
+    db: Session,
+    config: AlertConfig,
+    event_type: str,
+    title: str,
+    message: str,
+    severity: str = "info",
+    *,
+    commit: bool = True,
+) -> AlertHistory:
+    """Record one channel's delivery without sending it. By default the record
+    is committed, so a crash before the send leaves it to be sent, never lost; a
+    caller that must link it to its own row atomically passes ``commit=False``
+    and commits both together."""
+    payload = _build_payload(config, event_type, title, message, severity)
+    row = AlertHistory(
+        alert_config_id=config.id,
+        event_type=event_type,
+        message=f"{title}: {message}",
+        sent_at=datetime.utcnow(),
+        status="pending",
+        payload=json.dumps(payload),
+        attempt_count=1,
+    )
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
+def attempt_delivery(db: Session, row: AlertHistory, config: AlertConfig) -> None:
+    """Send one queued delivery once; a failure is retried by the sweeper."""
+    _attempt_delivery(db, row, config)
+
+
 def send_alert(
     db: Session,
     event_type: str,
@@ -259,52 +365,8 @@ def send_alert(
     Configs without a scope always dispatch.
     """
     try:
-        configs = (
-            db.query(AlertConfig)
-            .filter(AlertConfig.enabled == True)  # noqa: E712
-            .all()
-        )
-
-        for config in configs:
-            try:
-                events = json.loads(config.events)
-            except (json.JSONDecodeError, TypeError):
-                events = []
-
-            if event_type not in events:
-                continue
-
-            # PRA-126: smart-group scope filter
-            if config.scope_smart_group_id:
-                if system_id is None:
-                    continue
-                from .smart_group_service import is_member
-
-                if not is_member(db, config.scope_smart_group_id, system_id):
-                    continue
-
-            if config.alert_type not in ("slack", "webhook"):
-                logger.warning(
-                    "Skipping alert config %d: unsupported type %s",
-                    config.id,
-                    config.alert_type,
-                )
-                continue
-
-            payload = _build_payload(config, event_type, title, message, severity)
-            row = AlertHistory(
-                alert_config_id=config.id,
-                event_type=event_type,
-                message=f"{title}: {message}",
-                sent_at=datetime.utcnow(),
-                status="pending",
-                payload=json.dumps(payload),
-                attempt_count=1,
-            )
-            db.add(row)
-            db.commit()
-            db.refresh(row)
-
+        for config in matching_configs(db, event_type, system_id):
+            row = queue_delivery(db, config, event_type, title, message, severity)
             _attempt_delivery(db, row, config)
     except Exception as e:  # pylint: disable=broad-except
         logger.error("send_alert error: %s", e)
@@ -365,7 +427,7 @@ def force_retry(db: Session, history_id: int) -> Dict[str, Any]:
     return {
         "status": row.status,
         "response_code": row.response_code,
-        "error_message": row.error_message,
+        "error_message": public_delivery_error(row.event_type, row.error_message),
     }
 
 

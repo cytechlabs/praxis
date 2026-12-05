@@ -1,0 +1,10 @@
+vendorapp:
+  Installed: 1.0.0-1
+  Candidate: 1.0.4-1
+  Version table:
+     1.0.4-1 1001
+        500 http://localhost:8002 ./ Packages
+        500 http://127.0.0.1:8001 ./ Packages
+ *** 1.0.0-1 1001
+        500 http://127.0.0.1:8001 ./ Packages
+        100 /var/lib/dpkg/status

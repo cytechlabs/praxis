@@ -2,11 +2,15 @@
 (PRA-158 #2b).
 
 Two-step shape so the slice #2c orchestrator can sign the manifest in
-``work/`` BEFORE the rsync promotion, keep the signature in a staging
-area, and only ``mv`` it into the read-served ``snapshots/`` once
-``rsync work/ → live/`` succeeds. On failure between sign and rsync,
-the orchestrator ``rmtree``s the staging dir and ``snapshots/`` is
-never touched.
+``work/`` BEFORE publication, keep the signature in a staging area, and
+only move it into the read-served ``snapshots/`` once the next
+generation of ``live/`` has been built. On failure between sign and
+publication, the orchestrator ``rmtree``s the staging dir and
+``snapshots/`` is never touched.
+
+A file already in ``snapshots/`` is never replaced: an imported mirror's
+files are named after the runs of the system that exported them, which a
+local run number can equal.
 
 Locks (project_pra158_design_locks.md "Fence ordering"):
 
@@ -16,13 +20,15 @@ Locks (project_pra158_design_locks.md "Fence ordering"):
     naturally captures them.
   * Manifest signature does NOT feed back into ``manifest_sha256`` —
     it's a detached sidecar over the manifest JSON bytes.
-  * Failure between sign and rsync MUST clean staging and leave
+  * Failure between sign and publication MUST clean staging and leave
     ``snapshots/`` untouched.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Tuple
@@ -67,8 +73,10 @@ def stage_signed_manifest(
     staged_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = staged_manifest_path(slug, run_id)
     sig_path = staged_manifest_signature_path(slug, run_id)
-    manifest_path.write_bytes(body)
-    sig_path.write_bytes(sig)
+    for path, content in ((manifest_path, body), (sig_path, sig)):
+        # A leftover may share its bytes with a published snapshot file.
+        path.unlink(missing_ok=True)
+        path.write_bytes(content)
 
     return manifest_path, sig_path
 
@@ -76,15 +84,14 @@ def stage_signed_manifest(
 def promote_staged_manifest(slug: str, run_id: int) -> Tuple[Path, Path]:
     """Move staged manifest+signature into ``snapshots/`` (PRA-158 #2c).
 
-    Returns ``(final_manifest_path, final_signature_path)``. If the
-    staged dir is missing, raises ``FileNotFoundError``. If a final
-    file already exists at the destination (idempotent re-promote),
-    overwrites — ``Path.replace`` is atomic per file.
+    Returns ``(final_manifest_path, final_signature_path)``, both created by
+    this call. Raises ``FileNotFoundError`` if the staged pair is incomplete and
+    ``FileExistsError``, leaving ``snapshots/`` as it was, if either name is
+    already taken. On any other failure only what this call created is removed,
+    so ``snapshots/`` never gains half a pair.
 
-    Cleans up the now-empty per-run staging dir on success. Best
-    effort — a stale empty dir under ``snapshots-staging/`` is benign
-    and gets cleaned up by the next run for that run_id (slice #2c
-    cleanup pass on orchestrator startup is also free to sweep).
+    Cleans up the per-run staging dir on success, best effort: a stale dir
+    under ``snapshots-staging/`` is benign.
     """
     staged_dir = staged_manifest_dir(slug, run_id)
     src_manifest = staged_manifest_path(slug, run_id)
@@ -97,38 +104,36 @@ def promote_staged_manifest(slug: str, run_id: int) -> Tuple[Path, Path]:
     snapshots_dir(slug).mkdir(parents=True, exist_ok=True)
     dst_manifest = snapshot_manifest_path(slug, run_id)
     dst_sig = snapshot_manifest_signature_path(slug, run_id)
+    # Both names are checked first, so that a taken one changes nothing.
+    for destination in (dst_manifest, dst_sig):
+        if os.path.lexists(destination):
+            raise FileExistsError(
+                errno.EEXIST,
+                "a snapshot file with this run number exists and is kept",
+                str(destination),
+            )
 
-    # All-or-nothing pair: if the manifest
-    # mv succeeds but the signature mv then fails, rollback the
-    # manifest mv before raising. Without this, callers would see a
-    # published manifest with no signature alongside a 'failed' run
-    # row — violating the slice's paired-artifact contract and
-    # confusing future export/import tooling.
-    src_manifest.replace(dst_manifest)
+    created = []
     try:
-        src_sig.replace(dst_sig)
+        for source, destination in ((src_manifest, dst_manifest), (src_sig, dst_sig)):
+            # Unlike a rename, a link never takes the place of an existing file.
+            os.link(source, destination)
+            created.append(destination)
     except OSError:
-        # Roll the manifest back into staging so cleanup_staged on
-        # the orchestrator's failure path can drop the whole pair.
-        # If the rollback itself fails, drop dst_manifest entirely
-        # so we never leave an unsigned manifest behind.
-        try:
-            dst_manifest.replace(src_manifest)
-        except OSError:
+        for destination in created:
             try:
-                dst_manifest.unlink(missing_ok=True)
+                destination.unlink()
             except OSError as unlink_err:  # pragma: no cover - belt
                 logger.warning(
-                    "couldn't unlink dst_manifest %s during promote rollback: %s",
-                    dst_manifest,
+                    "couldn't unlink %s during promote rollback: %s",
+                    destination,
                     unlink_err,
                 )
         raise
 
     try:
-        # Rmtree-not-rmdir because future slices may stage extra
-        # sidecar files in this dir (e.g. detached upstream-verification
-        # artifacts). Empty after both replaces today, but tolerant.
+        # Removes the staged names of the pair, and any other sidecar a
+        # future slice may stage here (e.g. upstream-verification artifacts).
         if staged_dir.is_dir():
             shutil.rmtree(staged_dir, ignore_errors=True)
     except OSError as exc:  # pragma: no cover - belt

@@ -43,18 +43,18 @@ Admins and maintainers can **Export evidence** as JSONL or CSV. Evidence exports
 1. **Open a request** - from a failing evidence row. This records intent for an admin to approve; it does **not** run anything on a host.
 2. **Approve / reject / cancel** - an approver decides on the request detail page.
 3. **Build / acknowledge a plan** - build a structured preview of what dispatch would do (metadata only), then acknowledge it.
-4. **Dispatch** - dispatch a ready, acknowledged execution attempt. **Dispatch is the only control that can reach a host**, and it stays behind the backend readiness gate; it runs through the approved patch execution transport and is audited per attempt.
+4. **Create an attempt and dispatch** - an administrator creates an execution attempt for a ready, acknowledged package plan and dispatches it. **Dispatch is the only control in this workflow that can reach a host**, and it stays behind the backend readiness gate, which is checked again at dispatch; it applies one package change through the approved patch execution transport and is audited per attempt. Nothing dispatches automatically after approval.
 
 Requests, plans, and executions each have their own labeled export (**Export requests / plans / executions**), admin/maintainer only.
 
-> **Dispatch reaches hosts; build/acknowledge do not.** Building a plan is safe preview. Only dispatch changes a system, and only for a ready, acknowledged, approved attempt.
+> **Dispatch reaches hosts; build/acknowledge do not.** Building a plan is safe preview. Only dispatch changes a system, and only for a ready, acknowledged, approved attempt. For CVE-driven updates with rings, windows and rules, use [patch remediation](patch-remediation.md).
 
 ## For auditors
 
-An auditor (read-only) can read every verdict and open every request/plan/execution, but cannot export bulk evidence, open requests, approve work, or dispatch remediation. Audit rows are written for import, evaluation, approval, and dispatch events.
+An auditor (read-only) can read every verdict and open every request/plan/execution, but cannot export bulk evidence, open requests, approve work, create attempts, or dispatch remediation. Audit rows are written for import, evaluation, approval, and dispatch events.
 
 ## Related
 
 - Remediation procedure detail: [remediation workflow](remediation-workflow.md).
 - Control mapping: [compliance evidence map](compliance-map.md). Audit events: [audit event schema](audit-schema.md).
-- **Patch Workflows** - remediation that changes packages rides the same governed patch execution path.
+- **Patch Workflows** - remediation that changes packages rides the same governed patch execution path. See [patch remediation](patch-remediation.md) for CVE-driven remediation by hand or by rule.

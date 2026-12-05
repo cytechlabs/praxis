@@ -89,8 +89,13 @@ from app.api.routes import (
     package_reports_router,
     packages_router,
     patch_advisories_router,
+    patch_advisory_enrichment_router,
+    patch_advisory_feeds_router,
     patch_executions_router,
+    patch_findings_router,
     patch_policies_router,
+    patch_reboot_controls_router,
+    patch_remediation_router,
     patch_rings_router,
     patch_update_plans_router,
     recordings_router,
@@ -105,11 +110,13 @@ from app.api.routes import (
     ssh_security_router,
     system_compare_router,
     system_patch_advisories_router,
+    system_patch_findings_router,
     system_patch_policy_router,
     system_patch_ring_router,
     system_status_router,
     systems_router,
     tags_router,
+    third_party_updates_router,
     totp_router,
     users_router,
     vault_router,
@@ -492,6 +499,11 @@ def create_app() -> FastAPI:
     )
     app_instance.include_router(audit_router, prefix="/audit", tags=["audit"])
     app_instance.include_router(packages_router, prefix="/packages", tags=["packages"])
+    app_instance.include_router(
+        third_party_updates_router,
+        prefix="/third-party-updates",
+        tags=["third-party-updates"],
+    )
     app_instance.include_router(jobs_router, prefix="/jobs", tags=["jobs"])
     app_instance.include_router(
         notifications_router, prefix="/notifications", tags=["notifications"]
@@ -584,6 +596,20 @@ def create_app() -> FastAPI:
         prefix="/systems",
         tags=["system-patch-ring"],
     )
+    # Publisher advisory feed configuration and refresh. Included before the
+    # advisory router so "/feeds" is never parsed as an advisory id.
+    app_instance.include_router(
+        patch_advisory_feeds_router,
+        prefix="/patch/advisories/feeds",
+        tags=["patch-advisory-feeds"],
+    )
+    # CISA KEV and CVE record browsing. Included before the advisory router so
+    # "/enrichment" is never parsed as an advisory id.
+    app_instance.include_router(
+        patch_advisory_enrichment_router,
+        prefix="/patch/advisories/enrichment",
+        tags=["patch-advisory-enrichment"],
+    )
     # PRA-163 slice 4: advisory list / detail / fleet-counts.
     app_instance.include_router(
         patch_advisories_router,
@@ -595,6 +621,24 @@ def create_app() -> FastAPI:
         system_patch_advisories_router,
         prefix="/systems",
         tags=["system-patch-advisories"],
+    )
+    # Findings ranked by explainable risk: fleet priorities, CVE lookup, and the
+    # per-host findings, recheck and review.
+    app_instance.include_router(
+        patch_findings_router,
+        prefix="/patch/findings",
+        tags=["patch-findings"],
+    )
+    app_instance.include_router(
+        system_patch_findings_router,
+        prefix="/systems",
+        tags=["system-patch-findings"],
+    )
+    # Governed CVE remediation: proposals, plans, rules, why-waiting detail.
+    app_instance.include_router(
+        patch_remediation_router,
+        prefix="/patch/remediation",
+        tags=["patch-remediation"],
     )
     # PRA-165 slice 1: compliance policy framework substrate. CRUD,
     # typed check definitions, starter-pack seed, audit emission only.
@@ -694,6 +738,11 @@ def create_app() -> FastAPI:
     # airgap behavior. Real execution lands in later PRA-171 slices.
     app_instance.include_router(
         patch_executions_router,
+        prefix="/patch/update-executions",
+        tags=["patch-update-executions"],
+    )
+    app_instance.include_router(
+        patch_reboot_controls_router,
         prefix="/patch/update-executions",
         tags=["patch-update-executions"],
     )

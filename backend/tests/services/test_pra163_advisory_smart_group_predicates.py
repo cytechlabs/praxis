@@ -786,3 +786,51 @@ def test_advisory_smart_group_can_be_bound_as_patch_policy_smart_group_source(
         actor_user_id=admin_user.id,
     )
     assert binding is not None
+
+
+def test_withdrawn_advisory_leaves_the_smart_group_before_any_recompute(
+    db, admin_user, seed_distro, static_group, credentials
+):
+
+    host = _make_host(
+        db, seed_distro, static_group, credentials, hostname="adv-withdrawn.example"
+    )
+    other = _make_host(
+        db, seed_distro, static_group, credentials, hostname="adv-kept.example"
+    )
+    _add_package(db, host, name="openssl", version="3.0.2-0ubuntu1.10")
+    _add_package(db, other, name="curl", version="7.81.0-1ubuntu1.10")
+    _import_usn(
+        db,
+        admin_user,
+        advisory_id="USN-WD-OPENSSL",
+        release_packages={
+            "jammy": [{"name": "openssl", "version": "3.0.2-0ubuntu1.15"}]
+        },
+    )
+    _import_usn(
+        db,
+        admin_user,
+        advisory_id="USN-WD-CURL",
+        release_packages={"jammy": [{"name": "curl", "version": "7.81.0-1ubuntu1.15"}]},
+    )
+    rule = json.dumps({"field": "advisory.applicable_count", "op": "gt", "value": 0})
+    assert {host.id, other.id} <= set(smart_group_service.evaluate(rule, db))
+    assert compute_advisory_index(db)[host.id].applicable_count == 1
+
+    # The openssl advisory is withdrawn; nothing is recomputed, so the host's
+    # stored applicability row still exists. The curl advisory stays active.
+    db.query(PatchAdvisory).filter_by(source_advisory_id="USN-WD-OPENSSL").update(
+        {"withdrawn_at": datetime.utcnow()}
+    )
+    db.flush()
+    index = compute_advisory_index(db)
+    assert index[host.id].applicable_count == 0
+    assert index[host.id].has_open_advisories is False
+    assert index[other.id].applicable_count == 1
+    matched = set(smart_group_service.evaluate(rule, db))
+    assert host.id not in matched and other.id in matched
+    critical = json.dumps(
+        {"field": "advisory.applicable_count", "op": "lt", "value": 1}
+    )
+    assert host.id in set(smart_group_service.evaluate(critical, db))

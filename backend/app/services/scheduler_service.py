@@ -4,7 +4,7 @@ Uses APScheduler with BackgroundScheduler for sync SQLAlchemy sessions.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import TYPE_CHECKING, Callable
 
@@ -14,6 +14,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from ..db.models import Job, JobHistory
 from ..db.session import SessionLocal
+from . import patch_reboot_settings
 from .scheduler_lock import (
     SCHEDULER_JOB_KEYS,
     claim_recurring_tick,
@@ -366,6 +367,67 @@ class SchedulerService:
                 trigger=IntervalTrigger(minutes=1),
                 id="mirror_sync_due",
                 name="Mirror sync due sweep (PRA-157)",
+                replace_existing=True,
+            )
+
+            # Publisher advisory feeds: refresh each enabled feed when its
+            # interval has elapsed. Each source also takes its own advisory
+            # lock, so overlapping ticks never run a feed twice.
+            self.scheduler.add_job(
+                self._run_advisory_feed_due,
+                trigger=IntervalTrigger(minutes=5),
+                id="advisory_feed_due",
+                name="Advisory feed refresh sweep",
+                replace_existing=True,
+            )
+
+            # Freshness watchdog. Evaluates every feed's last successful
+            # refresh against its deadline, so a feed that stopped refreshing
+            # is flagged stale even when no refresh run records are produced.
+            # The first pass runs shortly after start, so a feed already stale at
+            # deployment, or still stale once offline mode ends, is announced
+            # without waiting a full interval.
+            self.scheduler.add_job(
+                self._run_advisory_feed_watchdog,
+                trigger=IntervalTrigger(minutes=10),
+                id="advisory_feed_watchdog",
+                name="Advisory feed freshness watchdog",
+                replace_existing=True,
+                next_run_time=datetime.now(timezone.utc) + timedelta(seconds=45),
+            )
+
+            # Governed CVE remediation. The reconcile pass advances automatic
+            # plans, starts and continues unattended executions, resolves hosts
+            # an interruption left unresolved and verifies finished runs. It
+            # also notices a maintenance window opening or a host returning,
+            # which no feed event announces. The evaluation sweep re-checks
+            # every enabled rule against current evidence.
+            self.scheduler.add_job(
+                self._run_patch_remediation_reconcile,
+                trigger=IntervalTrigger(minutes=2),
+                id="patch_remediation_reconcile",
+                name="Patch remediation reconcile",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                self._run_direct_update_reconcile,
+                trigger=IntervalTrigger(minutes=1),
+                id="direct_update_reconcile",
+                name="Direct update reconcile",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                self._run_reboot_queue_sweep,
+                trigger=IntervalTrigger(seconds=patch_reboot_settings.SWEEP_SECONDS),
+                id="reboot_queue_sweep",
+                name="Reboot queue sweep",
+                replace_existing=True,
+            )
+            self.scheduler.add_job(
+                self._run_patch_remediation_evaluate,
+                trigger=IntervalTrigger(minutes=15),
+                id="patch_remediation_evaluate",
+                name="Patch remediation rule evaluation",
                 replace_existing=True,
             )
 
@@ -782,6 +844,111 @@ class SchedulerService:
                 )
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Report schedule sweep failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("advisory_feed_due")
+    def _run_advisory_feed_due(self):
+        """Refresh every enabled advisory feed whose next refresh is due.
+
+        Offline mode records a skipped attempt per source instead of making a
+        request. Each refresh failure is recorded on its run; one source's
+        failure never stops the others.
+        """
+        from .advisory_feeds import sync as feed_sync
+
+        db = SessionLocal()
+        try:
+            for kind in feed_sync.due_sources(db):
+                try:
+                    feed_sync.run_sync(db, kind, trigger="scheduled")
+                except Exception as e:  # pylint: disable=broad-except
+                    db.rollback()
+                    logger.error("Advisory feed %s refresh failed: %s", kind, e)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Advisory feed sweep failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("advisory_feed_watchdog")
+    def _run_advisory_feed_watchdog(self):
+        """Record stale/recovered transitions for every advisory feed, resume
+        queued host recomputation and announce settled CVE status changes."""
+        from . import patch_cve_changes_service
+        from .advisory_feeds import sync as feed_sync
+        from .patch_advisory_service import drain_recompute_queue
+
+        db = SessionLocal()
+        try:
+            feed_sync.check_all_freshness(db)
+            # Resume host recomputation an earlier crash or interruption left
+            # queued, independently of any refresh run.
+            drain_recompute_queue(db, limit=500)
+            # Announce settled CVE status changes as one notice per operator.
+            patch_cve_changes_service.dispatch_notices(db)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Advisory feed watchdog failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("patch_remediation_reconcile")
+    def _run_patch_remediation_reconcile(self):
+        """Advance, start, continue and verify remediation work."""
+        from . import patch_remediation_reconcile_service
+
+        db = SessionLocal()
+        try:
+            report = patch_remediation_reconcile_service.reconcile(db)
+            if any(report.values()):
+                logger.info("Patch remediation reconcile: %s", report)
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Patch remediation reconcile failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("direct_update_reconcile")
+    def _run_direct_update_reconcile(self):
+        """Start, continue and settle open direct package updates. The package
+        work itself runs on the background runner, so one slow host does not
+        hold this job."""
+        from . import direct_update_runner, direct_update_service
+
+        db = SessionLocal()
+        try:
+            report = direct_update_service.reconcile(
+                db, schedule=direct_update_runner.schedule
+            )
+            if any(report.values()):
+                logger.info("Direct update reconcile: %s", report)
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Direct update reconcile failed: %s", e)
+        finally:
+            db.close()
+
+    @_guarded("reboot_queue_sweep")
+    def _run_reboot_queue_sweep(self):
+        """Send due reboots and verify sent ones. The host work runs on the
+        reboot worker's own pool, so a slow host does not hold this job."""
+        from . import patch_reboot_automation
+
+        try:
+            patch_reboot_automation.run_sweep()
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Reboot queue sweep failed: %s", type(e).__name__)
+
+    @_guarded("patch_remediation_evaluate")
+    def _run_patch_remediation_evaluate(self):
+        """Evaluate every enabled remediation rule against current evidence."""
+        from . import patch_remediation_rules_service
+
+        db = SessionLocal()
+        try:
+            patch_remediation_rules_service.evaluate_rules(db, trigger="periodic")
+        except Exception as e:  # pylint: disable=broad-except
+            db.rollback()
+            logger.error("Patch remediation evaluation failed: %s", e)
         finally:
             db.close()
 

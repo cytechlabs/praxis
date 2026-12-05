@@ -45,6 +45,7 @@ from app.services import (
     patch_policy_service,
     patch_reboot_service,
     patch_update_plan_service,
+    reboot_evidence_service,
 )
 from app.services.patch_execution_dispatch_service import (
     DispatchResult,
@@ -599,6 +600,15 @@ def test_auto_reconcile_after_dispatch_finalize_populates_queue(
     db, admin_user, host_factory, monkeypatch
 ):
     captured = _capture_audit(monkeypatch)
+    # The host answers the reboot probe: an unanswered one is never scheduled.
+    monkeypatch.setattr(
+        reboot_evidence_service,
+        "dispatch_runner",
+        lambda _db: lambda _system, _argv: {
+            "exit_code": 0,
+            "stdout": "PRAXIS_REBOOT_PROBE=true",
+        },
+    )
     win = _make_window(db, admin_user, name="finalize-window")
     pol = _make_policy(
         db,

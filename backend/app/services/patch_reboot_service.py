@@ -1,28 +1,22 @@
 """Patch update reboot service (PRA-172 slice 1).
 
 Builds and maintains the reboot queue that sits on top of a
-PRA-171 :class:`PatchUpdateExecution`. Slice 1 ships *only* the
-storage substrate and read surface: it computes per-host reboot
+:class:`PatchUpdateExecution`: it computes per-host reboot
 eligibility from the execution's policy snapshot and the host's
-already-modeled facts, persists one
-:class:`PatchUpdateExecutionReboot` row per execution-host, and
-exposes idempotent reconcile/read APIs the route layer consumes.
+own answer, persists one :class:`PatchUpdateExecutionReboot` row
+per execution-host, schedules eligible rows into the reboot window,
+and exposes the idempotent reconcile and read APIs the route layer
+consumes. Sending, verifying and operator controls live in the
+sibling reboot services.
 
-Slice 1 deliberately stops before any real reboot work. There is
-NO scheduling, NO transport-level reboot dispatch (SSH or agent),
-NO post-reboot health verification, NO dependent-wave gating.
-Those land in later PRA-172 slices.
-
-Initialization is explicit (the route layer calls
-:func:`reconcile_reboot_queue` once the parent execution reaches a
-terminal state); this slice does not introduce a background
-daemon. The reconcile pass is idempotent: re-running it after a
-prior run does NOT overwrite scheduling / runtime fields (which
-only later slices write), it only refreshes the Slice-1 decision
-columns (``state``, ``decision_code``, ``decision_details``,
-``reboot_required_fact``, ``reboot_policy_snapshot``,
-``reboot_window_id_snapshot``, ``system_id_snapshot``,
-``system_hostname_snapshot``, ``wave_index``).
+The reconcile pass is idempotent: re-running it does not overwrite
+runtime fields, and it never changes a row whose reboot has been
+sent or that an operator has decided. It only refreshes the
+decision columns (``state``, ``decision_code``,
+``decision_details``, ``reboot_required_fact``,
+``reboot_policy_snapshot``, ``reboot_window_id_snapshot``,
+``system_id_snapshot``, ``system_hostname_snapshot``,
+``wave_index``).
 
 The decision logic:
 
@@ -46,7 +40,7 @@ The decision logic:
       ``reboot_evidence_unknown``. Unknown evidence never becomes
       ``not_required``: an unanswered question about whether a host
       needs a reboot leaves the host in the queue for an operator,
-      and keeps dependent waves blocked.
+      and keeps dependent waves blocked. Such a row is never scheduled.
 * If the policy snapshot is missing -> ``skipped``, decision
   ``policy_missing``. If the policy snapshot is present but the
   value is not one of {never, if_required, always} -> ``skipped``,
@@ -71,10 +65,11 @@ when there is no later wave to block.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import func as _sa_func
 from sqlalchemy.orm import Session
@@ -90,12 +85,13 @@ from ..db.models import (
     PatchUpdatePlan,
     System,
 )
-from . import reboot_evidence_service
+from . import notification_events, reboot_evidence_service
 from .audit_event_service import safe_emit
 from .patch_execution_service import (
     EXECUTION_HOST_STATE_SUCCEEDED,
     TERMINAL_EXECUTION_STATES,
 )
+from .scheduler_lock import claim_scheduler_job
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +155,18 @@ REBOOT_DECISION_POLICY_MISSING = "policy_missing"
 # host. The row stays in the queue for an operator instead of claiming
 # no reboot is needed, and keeps dependent waves blocked.
 REBOOT_DECISION_EVIDENCE_UNKNOWN = "reboot_evidence_unknown"
+# Operator decisions. A reconcile never revisits them.
+REBOOT_DECISION_OPERATOR_SKIPPED = "operator_skipped"
+REBOOT_DECISION_OPERATOR_CANCELED = "operator_canceled"
+OPERATOR_DECISIONS = frozenset(
+    {REBOOT_DECISION_OPERATOR_SKIPPED, REBOOT_DECISION_OPERATOR_CANCELED}
+)
+
+# Where a row records that a person has seen what it needs.
+ACKNOWLEDGEMENT_DETAIL_KEY = "acknowledgement"
+
+# Newest entries kept in a row's history.
+MAX_HISTORY_ENTRIES = 50
 
 # Key under ``decision_details`` carrying the observation the decision
 # was made from: value, indicator, collection time, and probe outcome.
@@ -173,6 +181,8 @@ SCHEDULING_OUTCOME_WINDOW_UNSET = "window_unset"
 SCHEDULING_OUTCOME_WINDOW_MISSING = "window_missing"
 SCHEDULING_OUTCOME_WINDOW_DISABLED = "window_disabled"
 SCHEDULING_OUTCOME_WINDOW_UNUSABLE = "window_unusable"
+SCHEDULING_OUTCOME_WINDOW_CHANGED = "window_changed"
+SCHEDULING_OUTCOME_EVIDENCE_UNKNOWN = "evidence_unknown"
 
 
 # Slice 2 audit-event actions. Emitted via ``safe_emit`` without
@@ -282,7 +292,13 @@ def _resolve_reboot_window_id(
     ``decision_details.reboot_window_status`` so downstream slices
     have a structured signal instead of silent absence.
     """
-    if plan is not None and plan.reboot_window_id is not None:
+    # A direct update reboots only under the window of the policy it was
+    # confirmed against.
+    if (
+        plan is not None
+        and plan.reboot_window_id is not None
+        and "direct_update" not in (plan.request_snapshot or {})
+    ):
         return int(plan.reboot_window_id)
     snapshot = execution.policy_snapshot or {}
     value = snapshot.get("reboot_window_id")
@@ -383,6 +399,63 @@ def _evidence_value(
     return evidence.value
 
 
+def extended_history(
+    history: Optional[List[Dict[str, Any]]],
+    event: str,
+    *,
+    at: datetime,
+    old_state: Optional[str],
+    new_state: str,
+    actor_user_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    reason: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """``history`` with one more entry, newest last."""
+    entry = {
+        "at": utc_iso(at),
+        "event": event,
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "reason": reason,
+        "old_state": old_state,
+        "new_state": new_state,
+    }
+    if details:
+        entry["details"] = details
+    return [*(history or []), entry][-MAX_HISTORY_ENTRIES:]
+
+
+def append_history(
+    row: PatchUpdateExecutionReboot,
+    event: str,
+    *,
+    at: datetime,
+    old_state: Optional[str],
+    **fields: Any,
+) -> None:
+    """Record on the row what just happened to it."""
+    row.history = extended_history(
+        row.history,
+        event,
+        at=at,
+        old_state=old_state,
+        new_state=row.state,
+        **fields,
+    )
+
+
+# Held while one process sends, verifies or changes one reboot row. The database
+# releases it if that process dies.
+_ROW_CLAIM_NAMESPACE = 0x5056
+
+
+def claim_reboot_row(row_id: int) -> contextlib.AbstractContextManager:
+    """Exclusive claim on one reboot row across every backend process. Yields
+    False when another holder has it."""
+    return claim_scheduler_job(row_id, namespace=_ROW_CLAIM_NAMESPACE)
+
+
 # ---------------------------------------------------------------------------
 # Public API — reconcile
 # ---------------------------------------------------------------------------
@@ -428,18 +501,39 @@ def _collect_host_evidence(
             reason="execution host has no system reference", now=now
         )
 
-    existing = _existing_evidence(existing_row)
-    if reboot_evidence_service.is_fresh(
-        existing, now=now, not_before=host.completed_at
-    ):
-        return existing
-
     system = db.query(System).filter(System.id == host.system_id_snapshot).first()
     if system is None:
         return reboot_evidence_service.not_collected(
             reason="system is no longer managed", now=now
         )
+    existing = _existing_evidence(existing_row)
+    if reboot_evidence_service.is_reusable(
+        existing,
+        family=reboot_evidence_service.resolve_family(db, system),
+        now=now,
+        not_before=host.completed_at,
+    ):
+        return existing
     return reboot_evidence_service.collect(db, system, runner=runner, now=now)
+
+
+# States that only a row whose reboot has been sent reaches.
+SENT_REBOOT_STATES = frozenset({"rebooting", "verifying", "healthy"})
+
+
+def reboot_was_sent(row: "PatchUpdateExecutionReboot") -> bool:
+    """Whether a reboot was ever claimed for sending on this row.
+
+    The dispatch claim stamps ``started_at`` before the command leaves and
+    nothing clears it, so the history survives a failed dispatch and a failed
+    verification. Such a row is never queued again.
+    """
+    return row.started_at is not None or row.state in SENT_REBOOT_STATES
+
+
+def reboot_is_settled(row: "PatchUpdateExecutionReboot") -> bool:
+    """Whether a reconcile must leave the row as it is."""
+    return reboot_was_sent(row) or row.decision_code in OPERATOR_DECISIONS
 
 
 def _reconcile_hosts_into_reboot_rows(
@@ -449,6 +543,7 @@ def _reconcile_hosts_into_reboot_rows(
     hosts: List[PatchUpdateExecutionHost],
     *,
     now: datetime,
+    before: Dict[int, Tuple[str, str]],
     evidence_runner: Optional[reboot_evidence_service.ProbeRunner] = None,
 ) -> List[PatchUpdateExecutionReboot]:
     """Shared per-host reconcile loop. Used by both the full
@@ -464,7 +559,10 @@ def _reconcile_hosts_into_reboot_rows(
     Under ``if_required`` each succeeded host is observed directly
     before its row is decided. ``evidence_runner`` lets a caller
     supply the transport that carries the probe; the default rides
-    the same dispatch path the package command used.
+    the same dispatch path the package command used. Every host is
+    observed before any row changes, and the rows are then locked for
+    the changes. ``before`` is filled with each row's state and decision
+    as locked.
     """
     policy_snapshot = dict(execution.policy_snapshot or {})
     policy_snapshot_value, policy_normalized = _resolve_policy(policy_snapshot)
@@ -473,32 +571,41 @@ def _reconcile_hosts_into_reboot_rows(
 
     host_ids = [h.id for h in hosts]
 
-    existing_rows: Dict[int, PatchUpdateExecutionReboot] = {}
-    if host_ids:
-        existing_rows = {
-            row.execution_host_id: row
-            for row in db.query(PatchUpdateExecutionReboot)
-            .filter(
-                PatchUpdateExecutionReboot.execution_id == execution.id,
-                PatchUpdateExecutionReboot.execution_host_id.in_(host_ids),
-            )
-            .all()
-        }
-
     # Only ``if_required`` reads the host's answer. ``never`` and
     # ``always`` decide from the policy alone, so probing would add
     # host load without changing any row.
     collects_evidence = policy_normalized == REBOOT_POLICY_IF_REQUIRED
     runner = evidence_runner or reboot_evidence_service.dispatch_runner(db)
 
+    # A probe commits the session, so a row changed between two probes would be
+    # committed apart from its audit, and one read before a probe may be out of
+    # date after it.
+    observed: Dict[int, reboot_evidence_service.RebootEvidence] = {}
+    if collects_evidence:
+        observed = _observe_unsettled_hosts(
+            db, execution.id, hosts, now=now, runner=runner
+        )
+
+    _lock_unsent_reboot_rows(db, execution.id)
+    existing_rows = _reboot_rows_by_host(db, execution.id, host_ids)
+    before.update(_row_states(db, execution.id))
+
     results: List[PatchUpdateExecutionReboot] = []
 
     for host in hosts:
         existing = existing_rows.get(host.id)
+        # A row whose reboot has been sent is settled, whatever became of it.
+        # Refreshing its decision would queue it again and reboot the host a
+        # second time. A row that was sent while the hosts were observed and has
+        # been refused since has no observation, and waits for the next pass.
+        if existing is not None and (
+            reboot_is_settled(existing)
+            or (collects_evidence and host.id not in observed)
+        ):
+            results.append(existing)
+            continue
         if collects_evidence:
-            evidence = _collect_host_evidence(
-                db, host, existing, now=now, runner=runner
-            )
+            evidence = observed[host.id]
         else:
             evidence = reboot_evidence_service.not_collected(
                 reason=f"reboot policy {policy_snapshot_value} does not "
@@ -506,70 +613,294 @@ def _reconcile_hosts_into_reboot_rows(
                 now=now,
             )
 
-        state, decision_code, decision_extras = _decide(
-            host_state=host.state,
-            policy_value=policy_normalized,
+        columns = _decision_columns(
+            execution,
+            host,
             evidence=evidence,
+            policy_value=policy_normalized,
+            policy_snapshot_value=policy_snapshot_value,
+            policy_raw=policy_raw,
+            reboot_window_id_snapshot=reboot_window_id_snapshot,
+            now=now,
         )
-
-        # Distinguish missing vs invalid policy at the decision-code
-        # level. _decide returns ``policy_missing`` whenever
-        # ``policy_normalized`` is None; reconcile owns the raw
-        # input so it can refine to ``policy_invalid`` when the raw
-        # value was present but malformed.
-        if decision_code == REBOOT_DECISION_POLICY_MISSING and policy_raw is not None:
-            decision_code = REBOOT_DECISION_POLICY_INVALID
-
-        reboot_required_fact = _evidence_value(evidence)
-
-        decision_details: Dict[str, Any] = {
-            "reboot_policy_raw": policy_raw,
-            "reboot_window_status": (
-                "set" if reboot_window_id_snapshot is not None else "unset"
-            ),
-            "evaluated_at": utc_iso(now),
-            EVIDENCE_DETAIL_KEY: evidence.to_dict(),
-        }
-        decision_details.update(decision_extras)
-
         if existing is None:
             row = PatchUpdateExecutionReboot(
                 execution_id=execution.id,
                 execution_host_id=host.id,
-                plan_id_snapshot=execution.plan_id,
-                system_id_snapshot=host.system_id_snapshot,
-                system_hostname_snapshot=host.system_hostname_snapshot,
-                wave_index=host.wave_index,
-                state=state,
-                reboot_policy_snapshot=policy_snapshot_value,
-                reboot_window_id_snapshot=reboot_window_id_snapshot,
-                reboot_required_fact=reboot_required_fact,
-                decision_code=decision_code,
-                decision_details=decision_details,
+                **columns,
             )
             db.add(row)
             results.append(row)
         else:
-            # Preserve any scheduling context a prior promote pass
-            # recorded; the decision refresh owns the decision keys
-            # only.
-            scheduling = (existing.decision_details or {}).get("scheduling")
-            if scheduling is not None:
-                decision_details["scheduling"] = scheduling
-            existing.plan_id_snapshot = execution.plan_id
-            existing.system_id_snapshot = host.system_id_snapshot
-            existing.system_hostname_snapshot = host.system_hostname_snapshot
-            existing.wave_index = host.wave_index
-            existing.state = state
-            existing.reboot_policy_snapshot = policy_snapshot_value
-            existing.reboot_window_id_snapshot = reboot_window_id_snapshot
-            existing.reboot_required_fact = reboot_required_fact
-            existing.decision_code = decision_code
-            existing.decision_details = decision_details
+            _refresh_reboot_row(db, existing, columns, now=now)
             results.append(existing)
 
     db.flush()
+
+    from . import patch_reboot_batch
+
+    # A canceled batch takes in no further reboots.
+    patch_reboot_batch.apply_cancellation(
+        db, execution.id, [r for r in results if r.id not in before], now=now
+    )
     return results
+
+
+def _observe_unsettled_hosts(
+    db: Session,
+    execution_id: int,
+    hosts: List[PatchUpdateExecutionHost],
+    *,
+    now: datetime,
+    runner: reboot_evidence_service.ProbeRunner,
+) -> Dict[int, reboot_evidence_service.RebootEvidence]:
+    """Probe each host whose reboot row is missing or not yet settled, keyed by
+    execution-host id."""
+    seen = _reboot_rows_by_host(db, execution_id, [h.id for h in hosts])
+    observed: Dict[int, reboot_evidence_service.RebootEvidence] = {}
+    for host in hosts:
+        row = seen.get(host.id)
+        if row is None or not reboot_is_settled(row):
+            observed[host.id] = _collect_host_evidence(
+                db, host, row, now=now, runner=runner
+            )
+    return observed
+
+
+def _decision_columns(
+    execution: PatchUpdateExecution,
+    host: PatchUpdateExecutionHost,
+    *,
+    evidence: reboot_evidence_service.RebootEvidence,
+    policy_value: Optional[str],
+    policy_snapshot_value: str,
+    policy_raw: Any,
+    reboot_window_id_snapshot: Optional[int],
+    now: datetime,
+) -> Dict[str, Any]:
+    """The columns a reconcile owns on a host's reboot row, new or refreshed."""
+    state, decision_code, decision_extras = _decide(
+        host_state=host.state,
+        policy_value=policy_value,
+        evidence=evidence,
+    )
+
+    # Distinguish missing vs invalid policy at the decision-code level.
+    # _decide returns ``policy_missing`` whenever ``policy_value`` is None;
+    # reconcile owns the raw input so it can refine to ``policy_invalid`` when
+    # the raw value was present but malformed.
+    if decision_code == REBOOT_DECISION_POLICY_MISSING and policy_raw is not None:
+        decision_code = REBOOT_DECISION_POLICY_INVALID
+
+    reboot_required_fact = _evidence_value(evidence)
+
+    decision_details: Dict[str, Any] = {
+        "reboot_policy_raw": policy_raw,
+        "reboot_window_status": (
+            "set" if reboot_window_id_snapshot is not None else "unset"
+        ),
+        "evaluated_at": utc_iso(now),
+        EVIDENCE_DETAIL_KEY: evidence.to_dict(),
+    }
+    decision_details.update(decision_extras)
+
+    return {
+        "plan_id_snapshot": execution.plan_id,
+        "system_id_snapshot": host.system_id_snapshot,
+        "system_hostname_snapshot": host.system_hostname_snapshot,
+        "wave_index": host.wave_index,
+        "state": state,
+        "reboot_policy_snapshot": policy_snapshot_value,
+        "reboot_window_id_snapshot": reboot_window_id_snapshot,
+        "reboot_required_fact": reboot_required_fact,
+        "decision_code": decision_code,
+        "decision_details": decision_details,
+    }
+
+
+def _refresh_reboot_row(
+    db: Session,
+    row: PatchUpdateExecutionReboot,
+    columns: Dict[str, Any],
+    *,
+    now: datetime,
+) -> None:
+    """Apply a fresh decision to an unsent row, keeping what the decision does
+    not own."""
+    previous_details = row.decision_details or {}
+    decision_details = dict(columns["decision_details"])
+    # Preserve any scheduling context a prior promote pass recorded; the
+    # decision refresh owns the decision keys only.
+    scheduling = previous_details.get("scheduling")
+    if scheduling is not None:
+        decision_details["scheduling"] = scheduling
+    # An acknowledgement of an unanswered question stands while the question
+    # does.
+    acknowledged = previous_details.get(ACKNOWLEDGEMENT_DETAIL_KEY)
+    if (
+        acknowledged is not None
+        and columns["decision_code"] == REBOOT_DECISION_EVIDENCE_UNKNOWN
+    ):
+        decision_details[ACKNOWLEDGEMENT_DETAIL_KEY] = acknowledged
+    previous_state = row.state
+    for name, value in {**columns, "decision_details": decision_details}.items():
+        setattr(row, name, value)
+    # A failed row that reaches here was refused before it was sent.
+    if scheduling is not None and previous_state in (
+        REBOOT_STATE_PENDING,
+        REBOOT_STATE_SCHEDULED,
+        REBOOT_STATE_FAILED,
+    ):
+        if previous_state == REBOOT_STATE_FAILED:
+            row.completed_at = None
+        _restore_schedule(
+            db,
+            row,
+            was_scheduled=previous_state == REBOOT_STATE_SCHEDULED,
+            now=now,
+        )
+
+
+def _reboot_rows_by_host(
+    db: Session, execution_id: int, host_ids: List[int]
+) -> Dict[int, PatchUpdateExecutionReboot]:
+    if not host_ids:
+        return {}
+    return {
+        row.execution_host_id: row
+        for row in db.query(PatchUpdateExecutionReboot)
+        .filter(
+            PatchUpdateExecutionReboot.execution_id == execution_id,
+            PatchUpdateExecutionReboot.execution_host_id.in_(host_ids),
+        )
+        .populate_existing()
+        .all()
+    }
+
+
+def _lock_unsent_reboot_rows(db: Session, execution_id: int) -> None:
+    """Hold, until commit, the rows a reconcile may change. The execution is
+    locked first so passes over one execution apply their answers one at a time,
+    including the rows they create. A sent row is left to dispatch and
+    verification."""
+    db.query(PatchUpdateExecution.id).filter(
+        PatchUpdateExecution.id == execution_id
+    ).with_for_update(key_share=True).one()
+    db.query(PatchUpdateExecutionReboot).filter(
+        PatchUpdateExecutionReboot.execution_id == execution_id,
+        PatchUpdateExecutionReboot.started_at.is_(None),
+    ).order_by(
+        PatchUpdateExecutionReboot.id
+    ).populate_existing().with_for_update().all()
+
+
+def _hold_unknown(row: "PatchUpdateExecutionReboot", *, now: datetime) -> None:
+    """Keep a row whose reboot question is unanswered out of the schedule."""
+    row.state = REBOOT_STATE_PENDING
+    row.scheduled_for_at = None
+    row.decision_details = {
+        **(row.decision_details or {}),
+        "scheduling": {
+            "outcome": SCHEDULING_OUTCOME_EVIDENCE_UNKNOWN,
+            "evaluated_at": utc_iso(now),
+        },
+    }
+
+
+def schedule_next_opening(
+    db: Session, row: "PatchUpdateExecutionReboot", *, now: datetime
+) -> None:
+    """Schedule a ``pending`` row whose reboot is now known to be needed, as a
+    reconcile would."""
+    _restore_schedule(db, row, was_scheduled=False, now=now)
+
+
+def _restore_schedule(
+    db: Session,
+    row: "PatchUpdateExecutionReboot",
+    *,
+    was_scheduled: bool,
+    now: datetime,
+) -> None:
+    """Schedule a refreshed row again when its reboot is known to be needed.
+
+    Only rows a promote pass has already tried to schedule reach this. A row
+    that was scheduled keeps its time. A row left pending, because its answer
+    was unknown or its window unusable, takes the next opening. An unknown
+    answer takes the row out of the schedule.
+    """
+    if row.decision_code == REBOOT_DECISION_EVIDENCE_UNKNOWN:
+        _hold_unknown(row, now=now)
+        return
+    if row.state != REBOOT_STATE_PENDING:
+        return
+    if not was_scheduled or row.scheduled_for_at is None:
+        scheduled_for_at, outcome, ctx = _resolve_window_for_row(db, row, now=now)
+        row.decision_details = {
+            **row.decision_details,
+            "scheduling": {"outcome": outcome, "evaluated_at": utc_iso(now), **ctx},
+        }
+        if outcome != SCHEDULING_OUTCOME_SCHEDULED:
+            return
+        row.scheduled_for_at = scheduled_for_at
+    row.state = REBOOT_STATE_SCHEDULED
+
+
+def completed_wave_indexes(db: Session, execution_id: int) -> List[int]:
+    """The waves of an execution in which every host has reached a terminal
+    state. Their reboots can proceed while later waves have not run."""
+    # Lazy-import the dispatcher helpers to avoid a circular reference.
+    from .patch_execution_dispatch_service import (
+        _wave_indexes_for_execution,
+        _wave_is_complete,
+    )
+
+    return [
+        wave
+        for wave in _wave_indexes_for_execution(db, execution_id)
+        if _wave_is_complete(db, execution_id, wave)
+    ]
+
+
+def require_reboot_phase(
+    db: Session,
+    execution: PatchUpdateExecution,
+    *,
+    open_states: Tuple[str, ...],
+    action: str,
+) -> Optional[List[int]]:
+    """Refuse reboot work an execution is not ready for.
+
+    A terminal execution is ready as a whole and returns ``None``. An execution
+    in one of ``open_states`` is ready for its completed waves, which are
+    returned, so a staged rollout can finish one ring's reboots before the next
+    ring runs.
+    """
+    if execution.state in TERMINAL_EXECUTION_STATES:
+        return None
+    waves = (
+        completed_wave_indexes(db, execution.id)
+        if execution.state in open_states
+        else []
+    )
+    if not waves:
+        raise PatchUpdateRebootError(
+            f"execution {execution.id} is in state {execution.state!r}; only "
+            f"terminal executions, or completed rollout waves of an execution "
+            f"in state {' or '.join(repr(s) for s in open_states)}, can {action}"
+        )
+    return waves
+
+
+def _row_states(db: Session, execution_id: int) -> Dict[int, Tuple[str, str]]:
+    return {
+        row_id: (state, code)
+        for row_id, state, code in db.query(
+            PatchUpdateExecutionReboot.id,
+            PatchUpdateExecutionReboot.state,
+            PatchUpdateExecutionReboot.decision_code,
+        ).filter(PatchUpdateExecutionReboot.execution_id == execution_id)
+    }
 
 
 def reconcile_reboot_queue(
@@ -578,8 +909,10 @@ def reconcile_reboot_queue(
     *,
     now: Optional[datetime] = None,
     evidence_runner: Optional[reboot_evidence_service.ProbeRunner] = None,
+    promote: bool = False,
+    actor: Optional[Dict[str, Any]] = None,
 ) -> List[PatchUpdateExecutionReboot]:
-    """Initialize or refresh the reboot queue for a terminal execution.
+    """Initialize or refresh the reboot queue for an execution.
 
     Idempotent: re-running after a prior call only refreshes the
     Slice-1 decision columns and never overwrites the
@@ -587,18 +920,18 @@ def reconcile_reboot_queue(
     / ``completed_at``) that later slices own. Existing rows are
     looked up by ``(execution_id, execution_host_id)``.
 
-    The execution must be in a terminal state (``succeeded`` /
-    ``failed`` / ``canceled``). Non-terminal executions raise so a
-    later slice doesn't accidentally queue reboots against a still-
-    running plan.
+    A terminal execution (``succeeded`` / ``failed`` / ``canceled``) is
+    reconciled as a whole. A running or paused one is reconciled for its
+    completed waves only, and a row new to the schedule is promoted into it.
+    ``promote`` schedules every eligible pending row in the same transaction.
     """
     execution = _require_execution(db, execution_id)
-    if execution.state not in TERMINAL_EXECUTION_STATES:
-        raise PatchUpdateRebootError(
-            f"execution {execution_id} is in state {execution.state!r}; only "
-            f"{sorted(TERMINAL_EXECUTION_STATES)} executions can have their "
-            f"reboot queue reconciled"
-        )
+    waves = require_reboot_phase(
+        db,
+        execution,
+        open_states=("running", "paused"),
+        action="have their reboot queue reconciled",
+    )
 
     plan = (
         db.query(PatchUpdatePlan)
@@ -617,16 +950,45 @@ def reconcile_reboot_queue(
         .all()
     )
 
+    if waves is not None:
+        hosts = [h for h in hosts if h.wave_index in waves]
+
     current_now = now or datetime.utcnow()
+    before: Dict[int, Tuple[str, str]] = {}
     results = _reconcile_hosts_into_reboot_rows(
-        db, execution, plan, hosts, now=current_now, evidence_runner=evidence_runner
+        db,
+        execution,
+        plan,
+        hosts,
+        now=current_now,
+        before=before,
+        evidence_runner=evidence_runner,
     )
+    if promote or waves is not None:
+        promote_pending_to_scheduled(
+            db, execution.id, now=current_now, only_unattempted=not promote
+        )
+    _commit_reconcile(db, execution, before, actor)
+    return results
+
+
+def _commit_reconcile(
+    db: Session,
+    execution: PatchUpdateExecution,
+    before: Dict[int, Tuple[str, str]],
+    actor: Optional[Dict[str, Any]],
+) -> None:
+    from . import direct_update_service
+
+    # A direct update records its reboot audit with the rows it describes.
+    direct = direct_update_service.stage_reboot_audit(db, execution, before, actor)
     # A pass that got this far rebuilt the rows it was asked for, so a
     # marker left by an earlier failed pass no longer describes the
     # queue and must not keep blocking dependent waves.
     clear_reconciliation_failure(db, execution.id)
     db.commit()
-    return results
+    if direct is not None:
+        direct_update_service.flush_audit(db, direct)
 
 
 def reconcile_wave_reboots(
@@ -636,6 +998,8 @@ def reconcile_wave_reboots(
     *,
     now: Optional[datetime] = None,
     evidence_runner: Optional[reboot_evidence_service.ProbeRunner] = None,
+    promote: bool = False,
+    actor: Optional[Dict[str, Any]] = None,
 ) -> List[PatchUpdateExecutionReboot]:
     """PRA-172 Slice 5: per-wave reboot queue reconcile.
 
@@ -687,14 +1051,21 @@ def reconcile_wave_reboots(
     )
 
     current_now = now or datetime.utcnow()
+    before: Dict[int, Tuple[str, str]] = {}
     results = _reconcile_hosts_into_reboot_rows(
-        db, execution, plan, hosts, now=current_now, evidence_runner=evidence_runner
+        db,
+        execution,
+        plan,
+        hosts,
+        now=current_now,
+        before=before,
+        evidence_runner=evidence_runner,
     )
-    # A pass that got this far rebuilt the rows it was asked for, so a
-    # marker left by an earlier failed pass no longer describes the
-    # queue and must not keep blocking dependent waves.
-    clear_reconciliation_failure(db, execution.id)
-    db.commit()
+    if promote:
+        promote_pending_to_scheduled(
+            db, execution.id, now=current_now, wave_index=wave_index
+        )
+    _commit_reconcile(db, execution, before, actor)
     return results
 
 
@@ -728,6 +1099,64 @@ WAVE_GATE_REASON_REBOOT_ROWS_MISSING = "prior_wave_reboot_rows_missing"
 # be present and still not reflect the run, so no prior wave can be
 # treated as proven safe until a clean pass clears the marker.
 WAVE_GATE_REASON_RECONCILE_FAILED = "reboot_reconcile_failed"
+# An operator canceled the reboot batch. Its unsent reboots never happened, so
+# the waves that depend on them do not start.
+WAVE_GATE_REASON_REBOOTS_CANCELED = "prior_wave_reboots_canceled"
+
+
+def _recorded_reconcile_failure(
+    db: Session, execution_id: int
+) -> Optional[Dict[str, Any]]:
+    """The reconcile failure recorded on an execution, if one stands."""
+    summary = (
+        db.query(PatchUpdateExecution.progress_summary)
+        .filter(PatchUpdateExecution.id == execution_id)
+        .scalar()
+    ) or {}
+    recorded = summary.get(RECONCILIATION_SUMMARY_KEY)
+    return recorded if isinstance(recorded, dict) else None
+
+
+def _prior_wave_counts(
+    db: Session, model: Any, execution_id: int, wave_index: int
+) -> Dict[int, int]:
+    """Rows of ``model`` per wave, for the execution's waves before
+    ``wave_index``."""
+    return dict(
+        db.query(model.wave_index, func_count(model.id))
+        .filter(model.execution_id == execution_id, model.wave_index < wave_index)
+        .group_by(model.wave_index)
+        .all()
+    )
+
+
+def _prior_waves_missing_reboot_rows(
+    db: Session, execution_id: int, wave_index: int
+) -> Dict[int, Dict[str, int]]:
+    """Fail-closed coverage check.
+
+    Compares the count of execution-host rows in each prior wave against the
+    count of reboot queue rows in that same wave. If any prior wave has fewer
+    reboot rows than execution-host rows, the gate must NOT pass: per-wave
+    reconcile likely failed (or never ran), so there is no complete picture of
+    the prior wave's reboot health.
+    """
+    host_counts = _prior_wave_counts(
+        db, PatchUpdateExecutionHost, execution_id, wave_index
+    )
+    row_counts = _prior_wave_counts(
+        db, PatchUpdateExecutionReboot, execution_id, wave_index
+    )
+    missing_by_wave: Dict[int, Dict[str, int]] = {}
+    for wave, host_count in host_counts.items():
+        rebooted = row_counts.get(wave, 0)
+        if rebooted < host_count:
+            missing_by_wave[wave] = {
+                "host_count": host_count,
+                "reboot_row_count": rebooted,
+                "missing_row_count": host_count - rebooted,
+            }
+    return missing_by_wave
 
 
 def is_wave_blocked_by_reboot_gate(
@@ -753,8 +1182,11 @@ def is_wave_blocked_by_reboot_gate(
       failure for this execution. The rows that do exist cannot
       be trusted to describe the run, so no prior wave counts as
       proven safe until a clean pass clears the marker.
+    * ``prior_wave_reboots_canceled``: a prior-wave reboot was
+      dropped by canceling the reboot batch.
 
-    Safe states: ``not_required`` / ``healthy`` / ``skipped``.
+    Safe states: ``not_required`` / ``healthy`` / ``skipped``,
+    except a skip made by canceling the batch.
 
     The blocker dict is the structured pause context the
     dispatcher records on the batch summary so the operator UI
@@ -766,13 +1198,8 @@ def is_wave_blocked_by_reboot_gate(
 
     # A reconcile pass that failed leaves the queue an unreliable
     # account of the run, whatever rows happen to be present.
-    recorded_failure = (
-        db.query(PatchUpdateExecution.progress_summary)
-        .filter(PatchUpdateExecution.id == execution_id)
-        .scalar()
-    ) or {}
-    recorded_failure = recorded_failure.get(RECONCILIATION_SUMMARY_KEY)
-    if isinstance(recorded_failure, dict):
+    recorded_failure = _recorded_reconcile_failure(db, execution_id)
+    if recorded_failure is not None:
         return {
             "reason": WAVE_GATE_REASON_RECONCILE_FAILED,
             "blocked_wave_index": wave_index,
@@ -780,53 +1207,7 @@ def is_wave_blocked_by_reboot_gate(
             "evaluated_at": utc_iso(datetime.utcnow()),
         }
 
-    # PRA-172 Slice 5a fail-closed coverage check: compare the
-    # count of execution-host rows in each prior wave against the
-    # count of reboot queue rows in that same wave. If any prior
-    # wave has fewer reboot rows than execution-host rows, the
-    # gate must NOT pass — per-wave reconcile likely failed (or
-    # never ran), so we don't have a complete picture of the
-    # prior wave's reboot health.
-    host_counts_by_wave: Dict[int, int] = {}
-    for wave, host_count in (
-        db.query(
-            PatchUpdateExecutionHost.wave_index,
-            func_count(PatchUpdateExecutionHost.id),
-        )
-        .filter(
-            PatchUpdateExecutionHost.execution_id == execution_id,
-            PatchUpdateExecutionHost.wave_index < wave_index,
-        )
-        .group_by(PatchUpdateExecutionHost.wave_index)
-        .all()
-    ):
-        host_counts_by_wave[wave] = host_count
-
-    row_counts_by_wave: Dict[int, int] = {}
-    for wave, row_count in (
-        db.query(
-            PatchUpdateExecutionReboot.wave_index,
-            func_count(PatchUpdateExecutionReboot.id),
-        )
-        .filter(
-            PatchUpdateExecutionReboot.execution_id == execution_id,
-            PatchUpdateExecutionReboot.wave_index < wave_index,
-        )
-        .group_by(PatchUpdateExecutionReboot.wave_index)
-        .all()
-    ):
-        row_counts_by_wave[wave] = row_count
-
-    missing_by_wave: Dict[int, Dict[str, int]] = {}
-    for wave, host_count in host_counts_by_wave.items():
-        rebooted = row_counts_by_wave.get(wave, 0)
-        if rebooted < host_count:
-            missing_by_wave[wave] = {
-                "host_count": host_count,
-                "reboot_row_count": rebooted,
-                "missing_row_count": host_count - rebooted,
-            }
-
+    missing_by_wave = _prior_waves_missing_reboot_rows(db, execution_id, wave_index)
     if missing_by_wave:
         return {
             "reason": WAVE_GATE_REASON_REBOOT_ROWS_MISSING,
@@ -838,10 +1219,11 @@ def is_wave_blocked_by_reboot_gate(
     # Coverage is complete (or every prior wave is genuinely
     # empty). Aggregate the reboot-row states across prior waves
     # to decide whether to block on in-progress / failed rows.
-    rows: List[Tuple[str, int]] = (
+    rows: List[Tuple[str, int, str]] = (
         db.query(
             PatchUpdateExecutionReboot.state,
             PatchUpdateExecutionReboot.id,
+            PatchUpdateExecutionReboot.decision_code,
         )
         .filter(
             PatchUpdateExecutionReboot.execution_id == execution_id,
@@ -858,8 +1240,11 @@ def is_wave_blocked_by_reboot_gate(
     state_counts: Dict[str, int] = {}
     failed_ids: List[int] = []
     in_progress_ids: List[int] = []
-    for state, row_id in rows:
+    canceled_ids: List[int] = []
+    for state, row_id, decision_code in rows:
         state_counts[state] = state_counts.get(state, 0) + 1
+        if decision_code == REBOOT_DECISION_OPERATOR_CANCELED:
+            canceled_ids.append(row_id)
         if state == REBOOT_STATE_FAILED:
             failed_ids.append(row_id)
         elif state in (
@@ -870,12 +1255,14 @@ def is_wave_blocked_by_reboot_gate(
         ):
             in_progress_ids.append(row_id)
 
-    if not failed_ids and not in_progress_ids:
+    if not failed_ids and not in_progress_ids and not canceled_ids:
         # All prior-wave rows are safe.
         return None
 
     if failed_ids:
         reason = WAVE_GATE_REASON_REBOOT_FAILURES
+    elif canceled_ids:
+        reason = WAVE_GATE_REASON_REBOOTS_CANCELED
     else:
         reason = WAVE_GATE_REASON_REBOOTS_IN_PROGRESS
     return {
@@ -884,6 +1271,7 @@ def is_wave_blocked_by_reboot_gate(
         "prior_wave_state_counts": state_counts,
         "in_progress_row_count": len(in_progress_ids),
         "failed_row_count": len(failed_ids),
+        "canceled_row_count": len(canceled_ids),
         "evaluated_at": utc_iso(datetime.utcnow()),
     }
 
@@ -964,6 +1352,13 @@ def record_reconciliation_failure(
             pass
         return None
     return marker
+
+
+def reconciliation_failed(execution: PatchUpdateExecution) -> bool:
+    """Whether a recorded reconcile failure leaves the queue untrustworthy."""
+    return isinstance(
+        (execution.progress_summary or {}).get(RECONCILIATION_SUMMARY_KEY), dict
+    )
 
 
 def clear_reconciliation_failure(db: Session, execution_id: int) -> None:
@@ -1243,8 +1638,11 @@ def get_plan_reboot_queue(db: Session, plan_id: int) -> Tuple[
 # ---------------------------------------------------------------------------
 
 
-def _parse_window_schedule(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+def parse_window_schedule(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     """Parse a ``MaintenanceWindow.schedule`` JSON blob.
+
+    Returns ``None`` for an absent or unparseable schedule. A dict is
+    returned as is, not copied.
 
     Mirrors the parsing in ``maintenance_window_service._parse_schedule``;
     factored locally so PRA-172's narrow scheduling use case doesn't
@@ -1275,7 +1673,7 @@ def next_window_start(
     """
     if not window.enabled:
         return None
-    schedule = _parse_window_schedule(window.schedule)
+    schedule = parse_window_schedule(window.schedule)
     if not schedule:
         return None
     day_of_week = schedule.get("day_of_week") or []
@@ -1351,6 +1749,16 @@ def _resolve_window_for_row(
             {"window_id": window_id, "window_name": window.name},
         )
 
+    from . import direct_update_service
+
+    change = direct_update_service.reboot_window_change(db, row, window)
+    if change is not None:
+        return (
+            None,
+            SCHEDULING_OUTCOME_WINDOW_CHANGED,
+            {"window_id": window_id, "window_name": window.name, "message": change},
+        )
+
     next_start = next_window_start(window, now=now)
     if next_start is None:
         return (
@@ -1371,7 +1779,7 @@ def _resolve_window_for_row(
     )
 
 
-def _emit_reboot_audit(
+def reboot_audit_event(
     *,
     action: str,
     row: PatchUpdateExecutionReboot,
@@ -1379,14 +1787,8 @@ def _emit_reboot_audit(
     actor_username: Optional[str],
     actor_ip: Optional[str],
     extra: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Emit a reboot lifecycle audit via ``safe_emit`` no ``db=``.
-
-    Session-boundary lock (``feedback_safe_emit_session_boundary``):
-    the caller has already committed its own DB work, so safe_emit
-    opens its own ``SessionLocal()`` and is independent of the
-    reboot reconcile commit. We never pass ``db=`` here.
-    """
+) -> Dict[str, Any]:
+    """The audit event describing a reboot row as it is now."""
     context: Dict[str, Any] = {
         "execution_id": row.execution_id,
         "execution_host_id": row.execution_host_id,
@@ -1404,17 +1806,28 @@ def _emit_reboot_audit(
     }
     if extra:
         context.update(extra)
-    safe_emit(
-        action=action,
-        outcome="success",
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-        target_system_id=row.system_id_snapshot,
-        target_kind="patch_update_execution_reboot",
-        target_id=str(row.id),
-        context=context,
-    )
+    return {
+        "action": action,
+        "outcome": "success",
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+        "target_system_id": row.system_id_snapshot,
+        "target_kind": "patch_update_execution_reboot",
+        "target_id": str(row.id),
+        "context": context,
+    }
+
+
+def _emit_reboot_audit(**kwargs: Any) -> None:
+    """Emit a reboot lifecycle audit via ``safe_emit`` no ``db=``.
+
+    Session-boundary lock (``feedback_safe_emit_session_boundary``):
+    the caller has already committed its own DB work, so safe_emit
+    opens its own ``SessionLocal()`` and is independent of the
+    reboot reconcile commit. We never pass ``db=`` here.
+    """
+    safe_emit(**reboot_audit_event(**kwargs))
 
 
 def promote_pending_to_scheduled(
@@ -1422,6 +1835,8 @@ def promote_pending_to_scheduled(
     execution_id: int,
     *,
     now: Optional[datetime] = None,
+    wave_index: Optional[int] = None,
+    only_unattempted: bool = False,
 ) -> List[PatchUpdateExecutionReboot]:
     """Promote eligible ``pending`` queue rows to ``scheduled``.
 
@@ -1430,7 +1845,9 @@ def promote_pending_to_scheduled(
     transition to ``scheduled``. Rows with no usable window stay
     ``pending`` and gain structured ``decision_details.scheduling``
     context so later slices / UI can render the "why no schedule"
-    reason without re-querying.
+    reason without re-querying. A row whose reboot evidence is unknown is
+    never promoted. ``wave_index`` limits the pass to one wave and
+    ``only_unattempted`` to rows no earlier pass has considered.
 
     Returns the rows the call touched (both promoted-to-scheduled
     and pending-with-updated-scheduling-context); the caller decides
@@ -1439,16 +1856,22 @@ def promote_pending_to_scheduled(
     via the session-boundary convention).
     """
     current_now = now or datetime.utcnow()
-    rows: List[PatchUpdateExecutionReboot] = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(
-            PatchUpdateExecutionReboot.execution_id == execution_id,
-            PatchUpdateExecutionReboot.state == REBOOT_STATE_PENDING,
-        )
-        .all()
+    query = db.query(PatchUpdateExecutionReboot).filter(
+        PatchUpdateExecutionReboot.execution_id == execution_id,
+        PatchUpdateExecutionReboot.state == REBOOT_STATE_PENDING,
+        PatchUpdateExecutionReboot.started_at.is_(None),
     )
+    if wave_index is not None:
+        query = query.filter(PatchUpdateExecutionReboot.wave_index == wave_index)
+    rows: List[PatchUpdateExecutionReboot] = query.all()
     touched: List[PatchUpdateExecutionReboot] = []
     for row in rows:
+        if only_unattempted and (row.decision_details or {}).get("scheduling"):
+            continue
+        if row.decision_code == REBOOT_DECISION_EVIDENCE_UNKNOWN:
+            _hold_unknown(row, now=current_now)
+            touched.append(row)
+            continue
         scheduled_for_at, outcome, ctx = _resolve_window_for_row(
             db, row, now=current_now
         )
@@ -1468,6 +1891,66 @@ def promote_pending_to_scheduled(
         touched.append(row)
     db.flush()
     return touched
+
+
+def _announce_reconciled_rows(
+    db: Session,
+    rows: List[PatchUpdateExecutionReboot],
+    *,
+    existing_ids: Set[int],
+    promoted_ids: Set[int],
+    direct: bool,
+    actor: Dict[str, Any],
+) -> None:
+    """Emit the lifecycle audits and notifications for the rows an automatic
+    reconcile created or promoted. Call only after that work is committed."""
+    for row in rows:
+        if row.id in existing_ids and row.id not in promoted_ids:
+            continue
+        db.refresh(row)
+        newly_created = row.id not in existing_ids
+
+        # A newly-created row that the promote pass also touched
+        # was pending at promote time (promote filters strictly by
+        # state == pending). Emit ``queued`` first, then
+        # ``scheduled`` so the audit trail mirrors the actual
+        # lifecycle transitions even when they collapse into a
+        # single auto-reconcile pass.
+        if newly_created and (
+            row.id in promoted_ids
+            or row.state in (REBOOT_STATE_PENDING, REBOOT_STATE_SCHEDULED)
+        ):
+            if not direct:
+                _emit_reboot_audit(
+                    action=AUDIT_REBOOT_QUEUED,
+                    row=row,
+                    **actor,
+                )
+            # Emit patch.reboot_required beside the
+            # ``queued`` audit so operators get one notification per
+            # newly-queued host. Fires only for new rows so repeated
+            # reconciles do not re-notify.
+            notification_events.emit_patch_reboot_required(
+                db,
+                execution_id=row.execution_id,
+                system_id=row.system_id_snapshot,
+                system_hostname=row.system_hostname_snapshot,
+                evidence_unknown=(
+                    row.decision_code == REBOOT_DECISION_EVIDENCE_UNKNOWN
+                ),
+            )
+        elif newly_created and row.state == REBOOT_STATE_SKIPPED and not direct:
+            _emit_reboot_audit(
+                action=AUDIT_REBOOT_SKIPPED,
+                row=row,
+                **actor,
+            )
+        if row.id in promoted_ids and row.state == REBOOT_STATE_SCHEDULED:
+            _emit_reboot_audit(
+                action=AUDIT_REBOOT_SCHEDULED,
+                row=row,
+                **actor,
+            )
 
 
 def auto_reconcile_on_terminal(
@@ -1539,64 +2022,37 @@ def auto_reconcile_on_terminal(
             .all()
         }
 
-        rows = reconcile_reboot_queue(db, execution_id, evidence_runner=evidence_runner)
-        promoted = promote_pending_to_scheduled(db, execution_id)
+        from . import direct_update_service
+
+        # A direct update schedules and records its audit in the reconcile
+        # transaction itself, so there is nothing left to promote or emit here.
+        direct = direct_update_service.is_direct_execution(db, execution)
+        rows = reconcile_reboot_queue(
+            db,
+            execution_id,
+            evidence_runner=evidence_runner,
+            promote=direct,
+            actor={
+                "actor_user_id": actor_user_id,
+                "actor_username": actor_username,
+                "actor_ip": actor_ip,
+            },
+        )
+        promoted = [] if direct else promote_pending_to_scheduled(db, execution_id)
         db.commit()
 
-        promoted_ids = {r.id for r in promoted}
-        for row in rows:
-            if row.id in existing_ids and row.id not in promoted_ids:
-                continue
-            db.refresh(row)
-            newly_created = row.id not in existing_ids
-
-            # A newly-created row that the promote pass also touched
-            # was pending at promote time (promote filters strictly by
-            # state == pending). Emit ``queued`` first, then
-            # ``scheduled`` so the audit trail mirrors the actual
-            # lifecycle transitions even when they collapse into a
-            # single auto-reconcile pass.
-            if newly_created and (
-                row.id in promoted_ids or row.state == REBOOT_STATE_PENDING
-            ):
-                _emit_reboot_audit(
-                    action=AUDIT_REBOOT_QUEUED,
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    actor_username=actor_username,
-                    actor_ip=actor_ip,
-                )
-                # PRA-178 Slice 3: emit patch.reboot_required beside the
-                # ``queued`` audit so operators get one notification per
-                # newly-queued host. Fires only for new rows so repeated
-                # reconciles do not re-notify.
-                from . import notification_events
-
-                notification_events.emit_patch_reboot_required(
-                    db,
-                    execution_id=row.execution_id,
-                    system_id=row.system_id_snapshot,
-                    system_hostname=row.system_hostname_snapshot,
-                    evidence_unknown=(
-                        row.decision_code == REBOOT_DECISION_EVIDENCE_UNKNOWN
-                    ),
-                )
-            elif newly_created and row.state == REBOOT_STATE_SKIPPED:
-                _emit_reboot_audit(
-                    action=AUDIT_REBOOT_SKIPPED,
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    actor_username=actor_username,
-                    actor_ip=actor_ip,
-                )
-            if row.id in promoted_ids and row.state == REBOOT_STATE_SCHEDULED:
-                _emit_reboot_audit(
-                    action=AUDIT_REBOOT_SCHEDULED,
-                    row=row,
-                    actor_user_id=actor_user_id,
-                    actor_username=actor_username,
-                    actor_ip=actor_ip,
-                )
+        _announce_reconciled_rows(
+            db,
+            rows,
+            existing_ids=existing_ids,
+            promoted_ids={r.id for r in promoted},
+            direct=direct,
+            actor={
+                "actor_user_id": actor_user_id,
+                "actor_username": actor_username,
+                "actor_ip": actor_ip,
+            },
+        )
     except Exception as exc:  # pylint: disable=broad-except
         # Category only. The operator-safe reason is redacted and then
         # recorded on the execution, audited, and notified below.
@@ -1672,8 +2128,6 @@ def surface_reconciliation_failure(
     )
 
     try:
-        from . import notification_events
-
         notification_events.emit_patch_reboot_reconcile_failed(
             db,
             execution_id=execution_id,

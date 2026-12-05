@@ -215,6 +215,37 @@ class IngestResult:
     preserved_keys: List[str] = field(default_factory=list)
 
 
+@dataclass
+class _SanitizedReport:
+    """One facts payload after sanitization."""
+
+    scalars: Dict[str, Any]
+    rejected_scalar_keys: List[str]
+    cloud_md: Optional[Dict[str, Any]]
+    rejected_cloud_keys: List[str]
+    disks: Optional[List[Dict[str, Any]]]
+    partial_errors: List[Dict[str, Any]]
+    schema_version: int
+    collected_at: datetime
+    collected_at_fallback: bool
+    attempted_facts: bool
+
+    @property
+    def rejected_keys(self) -> List[str]:
+        """Scrubbed key names, unknown scalars first; a new list on each read."""
+        return self.rejected_scalar_keys + self.rejected_cloud_keys
+
+    @property
+    def has_content(self) -> bool:
+        """Whether there is anything to persist or report on the row."""
+        return (
+            bool(self.scalars)
+            or self.cloud_md is not None
+            or self.disks is not None
+            or bool(self.partial_errors)
+        )
+
+
 # ----------------------------------------------------------------- helpers
 
 
@@ -484,26 +515,14 @@ def _coerce_collected_at(
 # ----------------------------------------------------------------- service
 
 
-def ingest(
+def _require_ingest_request(
     db: Session,
-    *,
     system_id: int,
     payload: Optional[Dict[str, Any]],
     source_transport: str,
-    force: bool = False,
-) -> IngestResult:
-    """Persist a single facts collection attempt.
-
-    ``system_id`` MUST come from a trusted caller (mTLS-extracted at
-    the broker, or the redeemed activation-token's resolved system).
-    The facts payload is treated as untrusted input even when produced
-    by a Praxis-shipped collector — sanitization happens here, not at
-    the caller.
-
-    Returns an ``IngestResult``. Audit row emitted in all paths
-    (``host_facts.ingest`` action) so every collection attempt is
-    visible regardless of outcome.
-    """
+) -> Dict[str, Any]:
+    """Return the payload as a dict, or raise ``FactsIngestError`` for a
+    caller-side mistake."""
     if source_transport not in VALID_TRANSPORTS:
         raise FactsIngestError(
             f"source_transport must be one of {sorted(VALID_TRANSPORTS)}, "
@@ -522,18 +541,23 @@ def ingest(
     payload = payload or {}
     if not isinstance(payload, dict):
         raise FactsIngestError("facts payload must be a dict")
+    return payload
 
-    partial_errors: List[Dict[str, Any]] = []
-    # Carry through any caller-supplied per-key errors (the SSH
-    # collector and agent collector both produce these).
-    caller_errors = payload.get("partial_errors")
-    if isinstance(caller_errors, list):
-        for entry in caller_errors:
-            if isinstance(entry, dict) and "key" in entry and "error" in entry:
-                partial_errors.append(
-                    {"key": str(entry["key"]), "error": str(entry["error"])}
-                )
 
+def _caller_partial_errors(raw: Any) -> List[Dict[str, Any]]:
+    """Carry through any caller-supplied per-key errors (the SSH collector and
+    agent collector both produce these)."""
+    if not isinstance(raw, list):
+        return []
+    return [
+        {"key": str(entry["key"]), "error": str(entry["error"])}
+        for entry in raw
+        if isinstance(entry, dict) and "key" in entry and "error" in entry
+    ]
+
+
+def _sanitize_report(payload: Dict[str, Any]) -> _SanitizedReport:
+    partial_errors = _caller_partial_errors(payload.get("partial_errors"))
     scalars, rejected_scalar_keys = _sanitize_scalars(payload, partial_errors)
     # Canonical form first: everything below decides "did this collection
     # report the value?" from ``scalars``, and a value that reduces to
@@ -548,17 +572,17 @@ def ingest(
     if not isinstance(schema_version, int) or schema_version < 1:
         schema_version = SCHEMA_VERSION_V1
 
-    # "Did the payload TRY to push facts?" — broader than "did valid
+    # "Did the payload TRY to push facts?" is broader than "did valid
     # facts land". Recognized-but-invalid scalar attempts, malformed
     # disk entries, rejected cloud keys, and unknown top-level keys
     # all count: in every one of those cases the agent meant to send
     # inventory and got it wrong. Only a truly empty payload (or one
     # carrying nothing but ``schema_version`` / ``collected_at``)
     # falls through to the ``noop_empty`` path. This is also the gate
-    # for the fallback-timestamp rejection below, so an
-    # invalid-only payload like ``{"cpu_cores":"x","collected_at":"bad"}``
-    # cannot slip past as ``utcnow()`` and overwrite a real row.
-    payload_attempted_facts = (
+    # for the fallback-timestamp rejection, so an invalid-only payload
+    # like ``{"cpu_cores":"x","collected_at":"bad"}`` cannot slip past
+    # as ``utcnow()`` and overwrite a real row.
+    attempted_facts = (
         bool(scalars)
         or cloud_md is not None
         or disks is not None
@@ -570,131 +594,92 @@ def ingest(
     collected_at, collected_at_fallback = _coerce_collected_at(
         payload.get("collected_at"), timestamp_errors
     )
-    if payload_attempted_facts:
+    if attempted_facts:
         partial_errors.extend(timestamp_errors)
 
-    existing = (
-        db.query(HostFacts).filter(HostFacts.system_id == system_id).one_or_none()
+    return _SanitizedReport(
+        scalars=scalars,
+        rejected_scalar_keys=rejected_scalar_keys,
+        cloud_md=cloud_md,
+        rejected_cloud_keys=rejected_cloud_keys,
+        disks=disks,
+        partial_errors=partial_errors,
+        schema_version=schema_version,
+        collected_at=collected_at,
+        collected_at_fallback=collected_at_fallback,
+        attempted_facts=attempted_facts,
     )
 
-    # Reject fallback-timestamp ingests when a row already exists AND
-    # the payload tried to push facts. Without this, a malformed
-    # ``collected_at`` paired with anything fact-shaped (valid OR
-    # invalid) would slip past as ``utcnow()`` and overwrite a row
-    # whose real timestamp is newer. Empty polls don't trigger this —
-    # they fall through to ``noop_empty`` below. ``force=`` overrides
-    # for debug/import.
-    if (
-        not force
-        and collected_at_fallback
-        and payload_attempted_facts
-        and existing is not None
-    ):
-        _emit(
-            db,
-            outcome="denied",
-            system_id=system_id,
-            source_transport=source_transport,
-            schema_version=schema_version,
-            collected_at=collected_at,
-            persisted_collected_at=existing.collected_at,
-            rejected_scalar_keys=rejected_scalar_keys,
-            rejected_cloud_keys=rejected_cloud_keys,
-            partial_error_count=len(partial_errors),
-            cloud_metadata=cloud_md,
-            reason="rejected_invalid_timestamp",
-        )
-        return IngestResult(
-            status="rejected_invalid_timestamp",
-            row=existing,
-            rejected_keys=rejected_scalar_keys + rejected_cloud_keys,
-            partial_errors=partial_errors,
-        )
 
-    # Stale-write rejection: incoming older than persisted. The equal
-    # case is allowed (idempotent retry of the same report).
-    if (
-        not force
-        and existing is not None
-        and existing.collected_at is not None
-        and collected_at < existing.collected_at
-    ):
-        _emit(
-            db,
-            outcome="denied",
-            system_id=system_id,
-            source_transport=source_transport,
-            schema_version=schema_version,
-            collected_at=collected_at,
-            persisted_collected_at=existing.collected_at,
-            rejected_scalar_keys=rejected_scalar_keys,
-            rejected_cloud_keys=rejected_cloud_keys,
-            partial_error_count=len(partial_errors),
-            cloud_metadata=cloud_md,
-            reason="rejected_stale",
-        )
-        return IngestResult(
-            status="rejected_stale",
-            row=existing,
-            rejected_keys=rejected_scalar_keys + rejected_cloud_keys,
-            partial_errors=partial_errors,
-        )
+def _declined_status(
+    existing: Optional[HostFacts], report: _SanitizedReport, force: bool
+) -> Optional[str]:
+    """The ``IngestResult`` status for a report that must not be written, or
+    None when it should be upserted."""
+    if not force and existing is not None:
+        # Reject fallback-timestamp ingests when a row already exists AND
+        # the payload tried to push facts. Without this, a malformed
+        # ``collected_at`` paired with anything fact-shaped (valid OR
+        # invalid) would slip past as ``utcnow()`` and overwrite a row
+        # whose real timestamp is newer. Empty polls don't trigger this;
+        # they fall through to ``noop_empty`` below. ``force=`` overrides
+        # for debug/import.
+        if report.collected_at_fallback and report.attempted_facts:
+            return "rejected_invalid_timestamp"
+        # Stale-write rejection: incoming older than persisted. The equal
+        # case is allowed (idempotent retry of the same report).
+        if (
+            existing.collected_at is not None
+            and report.collected_at < existing.collected_at
+        ):
+            return "rejected_stale"
+    # No-op for empty payloads (a heartbeat-shaped poll with nothing new).
+    if not report.has_content:
+        return "noop_empty"
+    return None
 
-    # No-op for empty payloads (a heartbeat-shaped poll with nothing
-    # new). Still audit so the collection attempt is visible.
-    has_anything = (
-        bool(scalars)
-        or cloud_md is not None
-        or disks is not None
-        or bool(partial_errors)
-    )
-    if not has_anything:
-        _emit(
-            db,
-            outcome="success",
-            system_id=system_id,
-            source_transport=source_transport,
-            schema_version=schema_version,
-            collected_at=collected_at,
-            persisted_collected_at=existing.collected_at if existing else None,
-            rejected_scalar_keys=rejected_scalar_keys,
-            rejected_cloud_keys=rejected_cloud_keys,
-            partial_error_count=0,
-            cloud_metadata=None,
-            reason="noop_empty",
-        )
-        return IngestResult(
-            status="noop_empty",
-            row=existing,
-            rejected_keys=rejected_scalar_keys + rejected_cloud_keys,
-            partial_errors=partial_errors,
-        )
 
-    # SSH baseline carry-forward. Read before any assignment below,
-    # because ``row`` and ``existing`` are the same object on the update
-    # path and the prior values would otherwise already be gone.
-    # ``force`` skips it so an out-of-band correction can clear a value.
-    preserved = {} if force else _preserved_evidence(existing, scalars)
-    # A lower-coverage collector omits a value without saying it could not
-    # establish one. Ingestion supplies the missing per-key coverage so an
-    # unreported setting is never read as something this collection observed,
-    # and never as a host that has simply not been scanned.
-    partial_errors.extend(
-        _evidence_coverage_markers(scalars, preserved, partial_errors)
+def _emit_report(
+    db: Session,
+    report: _SanitizedReport,
+    *,
+    outcome: str,
+    reason: str,
+    system_id: int,
+    source_transport: str,
+    persisted_collected_at: Optional[datetime],
+    preserved_keys: Optional[List[str]] = None,
+) -> None:
+    _emit(
+        db,
+        outcome=outcome,
+        system_id=system_id,
+        source_transport=source_transport,
+        schema_version=report.schema_version,
+        collected_at=report.collected_at,
+        persisted_collected_at=persisted_collected_at,
+        rejected_scalar_keys=report.rejected_scalar_keys,
+        rejected_cloud_keys=report.rejected_cloud_keys,
+        partial_error_count=len(report.partial_errors),
+        cloud_metadata=report.cloud_md,
+        reason=reason,
+        preserved_keys=preserved_keys,
     )
 
-    # Upsert. Apart from the preserved SSH baseline scalars we
-    # deliberately do NOT carry forward fields from the prior row; each
-    # ingest represents one collection attempt and missing fields stay
-    # NULL.
-    if existing is None:
-        row = HostFacts(system_id=system_id)
-        db.add(row)
-    else:
-        row = existing
 
-    row.schema_version = schema_version
-    row.collected_at = collected_at
+def _assign_report(
+    row: HostFacts,
+    report: _SanitizedReport,
+    source_transport: str,
+    preserved: Dict[str, Any],
+) -> None:
+    """Write one collection attempt onto ``row``. Apart from the preserved SSH
+    baseline scalars nothing is carried forward from the prior contents: missing
+    fields stay NULL."""
+    scalars = report.scalars
+    cloud_md = report.cloud_md
+    row.schema_version = report.schema_version
+    row.collected_at = report.collected_at
     row.source_transport = source_transport
     row.cpu_model = scalars.get("cpu_model")
     row.cpu_cores = scalars.get("cpu_cores")
@@ -713,8 +698,8 @@ def ingest(
     # SSH baseline scalars. These back compliance verdicts, so an absent
     # value falls back to the last one a collection managed to establish
     # instead of erasing the evidence. Coverage metadata, from the
-    # collector or added above on its behalf, decides the verdict; the
-    # retained value is kept for traceability, not to be scored.
+    # collector or added by ingestion on its behalf, decides the verdict;
+    # the retained value is kept for traceability, not to be scored.
     for evidence_key in _PRESERVED_EVIDENCE_KEYS:
         value = scalars.get(evidence_key)
         if value is None:
@@ -731,42 +716,57 @@ def ingest(
         "sysctl_net_ipv4_conf_all_rp_filter"
     )
     row.cloud_instance_metadata = cloud_md
-    row.disks = disks
-    row.partial_errors = partial_errors or None
+    row.disks = report.disks
+    row.partial_errors = report.partial_errors or None
+
+
+def _upsert_report(
+    db: Session,
+    system_id: int,
+    existing: Optional[HostFacts],
+    report: _SanitizedReport,
+    source_transport: str,
+    preserved: Dict[str, Any],
+) -> HostFacts:
+    """Persist and commit the report as the system's current facts row."""
+    if existing is None:
+        row = HostFacts(system_id=system_id)
+        db.add(row)
+    else:
+        row = existing
+
+    previous_identity = (
+        (existing.distro_id_facts, existing.distro_release)
+        if existing is not None
+        else None
+    )
+    _assign_report(row, report, source_transport, preserved)
 
     db.flush()
     db.commit()
     db.refresh(row)
 
-    _emit(
-        db,
-        outcome="success",
-        system_id=system_id,
-        source_transport=source_transport,
-        schema_version=schema_version,
-        collected_at=collected_at,
-        persisted_collected_at=collected_at,
-        rejected_scalar_keys=rejected_scalar_keys,
-        rejected_cloud_keys=rejected_cloud_keys,
-        partial_error_count=len(partial_errors),
-        cloud_metadata=cloud_md,
-        reason="upserted",
-        preserved_keys=sorted(preserved),
-    )
+    if previous_identity != (row.distro_id_facts, row.distro_release):
+        # A new or changed distribution/release changes which vendor statements
+        # apply to the host. Best effort; the stored facts already committed.
+        from .patch_advisory_service import recompute_host_after_inventory_change
 
-    # PRA-155 #2d + PRA-156 #3c: ingest-time scoped recompute. Fires
-    # ONLY on a real successful upsert — rejected_stale /
-    # rejected_invalid_timestamp / noop_empty paths above already
-    # returned without reaching here. The combined helper walks the
-    # smart_groups table once and recomputes any group whose rule
-    # references EITHER ``facts.*`` (raw fact columns) OR
-    # ``lifecycle.*`` (derived from those facts). A mixed-predicate
-    # group is touched a single time, not twice.
-    #
-    # Failures are swallowed: a recompute crash must not fail the
-    # ingest (the sweeper is the catch-all).
+        recompute_host_after_inventory_change(db, system_id)
+    return row
+
+
+def _recompute_smart_groups(db: Session, system_id: int) -> None:
+    """Scoped smart-group recompute at ingest time, for a real successful
+    upsert only. The combined helper walks the smart_groups table once and
+    recomputes any group whose rule references EITHER ``facts.*`` (raw fact
+    columns) OR ``lifecycle.*`` (derived from those facts). A mixed-predicate
+    group is touched a single time, not twice.
+
+    Failures are swallowed: a recompute crash must not fail the ingest (the
+    sweeper is the catch-all).
+    """
     try:
-        # Lazy import — smart_group_service has its own DB-touching
+        # Lazy import: smart_group_service has its own DB-touching
         # imports and we don't want a circular load chain at module
         # import time.
         from . import smart_group_service
@@ -778,11 +778,83 @@ def ingest(
             system_id,
         )
 
+
+def ingest(
+    db: Session,
+    *,
+    system_id: int,
+    payload: Optional[Dict[str, Any]],
+    source_transport: str,
+    force: bool = False,
+) -> IngestResult:
+    """Persist a single facts collection attempt.
+
+    ``system_id`` MUST come from a trusted caller (mTLS-extracted at
+    the broker, or the redeemed activation-token's resolved system).
+    The facts payload is treated as untrusted input even when produced
+    by a Praxis-shipped collector; sanitization happens here, not at
+    the caller.
+
+    Returns an ``IngestResult``. Audit row emitted in all paths
+    (``host_facts.ingest`` action) so every collection attempt is
+    visible regardless of outcome.
+    """
+    payload = _require_ingest_request(db, system_id, payload, source_transport)
+    report = _sanitize_report(payload)
+    existing = (
+        db.query(HostFacts).filter(HostFacts.system_id == system_id).one_or_none()
+    )
+
+    declined = _declined_status(existing, report, force)
+    if declined is not None:
+        # Still audited, so the collection attempt is visible.
+        _emit_report(
+            db,
+            report,
+            outcome="success" if declined == "noop_empty" else "denied",
+            reason=declined,
+            system_id=system_id,
+            source_transport=source_transport,
+            persisted_collected_at=existing.collected_at if existing else None,
+        )
+        return IngestResult(
+            status=declined,
+            row=existing,
+            rejected_keys=report.rejected_keys,
+            partial_errors=report.partial_errors,
+        )
+
+    # SSH baseline carry-forward. Read before the upsert assigns anything,
+    # because ``row`` and ``existing`` are the same object on the update
+    # path and the prior values would otherwise already be gone.
+    # ``force`` skips it so an out-of-band correction can clear a value.
+    preserved = {} if force else _preserved_evidence(existing, report.scalars)
+    # A lower-coverage collector omits a value without saying it could not
+    # establish one. Ingestion supplies the missing per-key coverage so an
+    # unreported setting is never read as something this collection observed,
+    # and never as a host that has simply not been scanned.
+    report.partial_errors.extend(
+        _evidence_coverage_markers(report.scalars, preserved, report.partial_errors)
+    )
+
+    row = _upsert_report(db, system_id, existing, report, source_transport, preserved)
+    _emit_report(
+        db,
+        report,
+        outcome="success",
+        reason="upserted",
+        system_id=system_id,
+        source_transport=source_transport,
+        persisted_collected_at=report.collected_at,
+        preserved_keys=sorted(preserved),
+    )
+    _recompute_smart_groups(db, system_id)
+
     return IngestResult(
         status="upserted",
         row=row,
-        rejected_keys=rejected_scalar_keys + rejected_cloud_keys,
-        partial_errors=partial_errors,
+        rejected_keys=report.rejected_keys,
+        partial_errors=report.partial_errors,
         preserved_keys=sorted(preserved),
     )
 

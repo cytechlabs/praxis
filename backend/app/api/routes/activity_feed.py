@@ -4,11 +4,13 @@ Activity feed API routes (PRA-18).
 Unified chronological feed from multiple data sources.
 """
 
+import dataclasses
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Query as OrmQuery
 from sqlalchemy.orm import Session
 
 from ...core.auth import get_current_user, get_user_roles
@@ -24,6 +26,7 @@ from ...db.models import (
     User,
 )
 from ...db.session import get_db
+from ...services import operator_notice_service
 from ...services.access_authorization_service import scoped_system_ids
 
 router = APIRouter(redirect_slashes=False)
@@ -45,6 +48,245 @@ def _safe_json(raw: Optional[str]) -> Any:
         return raw
 
 
+@dataclasses.dataclass
+class _FeedQuery:
+    """The filters of one feed request, shared by every source collector."""
+
+    db: Session
+    system_id: Optional[int]
+    user_id: Optional[int]
+    from_date: Optional[datetime]
+    to_date: Optional[datetime]
+    fetch_limit: int
+    allowed_system_ids: Optional[set]
+    viewer_id: Optional[int]
+    user_map: Dict[int, str] = dataclasses.field(default_factory=dict)
+
+    def username(self, uid: Optional[int]) -> Optional[str]:
+        if uid is None:
+            return None
+        if uid not in self.user_map:
+            u = self.db.query(User).filter(User.id == uid).first()
+            self.user_map[uid] = u.username if u else None
+        return self.user_map.get(uid)
+
+    def hostname(self, system_id: Optional[int]) -> Optional[str]:
+        if not system_id:
+            return None
+        row = self.db.query(System).filter(System.id == system_id).first()
+        return row.hostname if row else None
+
+    def newest(self, query: OrmQuery, column: Any) -> List[Any]:
+        """Apply the requested date window and return the newest rows."""
+        if self.from_date:
+            query = query.filter(column >= self.from_date)
+        if self.to_date:
+            query = query.filter(column <= self.to_date)
+        return query.order_by(column.desc()).limit(self.fetch_limit).all()
+
+
+def _item(
+    item_id: str,
+    source: str,
+    *,
+    event_type: Any,
+    description: str,
+    timestamp: Optional[datetime],
+    details: Dict[str, Any],
+    user_id: Optional[int] = None,
+    username: Optional[str] = None,
+    system_id: Optional[int] = None,
+    system_hostname: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": item_id,
+        "source": source,
+        "event_type": event_type,
+        "description": description,
+        "user_id": user_id,
+        "username": username,
+        "system_id": system_id,
+        "system_hostname": system_hostname,
+        "timestamp": utc_iso(timestamp),
+        "details": details,
+    }
+
+
+def _audit_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
+    # PRA-281 / PRA-221: the audit source is intentionally tenant-wide for the
+    # audit-read roles (admin/auditor) -- it mirrors ``/audit/events``, the
+    # canonical compliance audit trail. It is NOT fleet-scoped; the role gate
+    # in the route is its access control. Only the ``package`` source below,
+    # which has no tenant-wide-reader design, is restricted to fleet scope.
+    q = feed.db.query(SystemAudit)
+    if feed.system_id is not None:
+        q = q.filter(SystemAudit.system_id == feed.system_id)
+    if feed.user_id is not None:
+        q = q.filter(SystemAudit.changed_by == feed.user_id)
+    items = []
+    for a in feed.newest(q, SystemAudit.changed_at):
+        hostname = feed.hostname(a.system_id)
+        items.append(
+            _item(
+                f"audit-{a.id}",
+                "audit",
+                event_type=a.audit_type,
+                description=f"{a.operation}: {a.audit_type}",
+                user_id=a.changed_by,
+                username=feed.username(a.changed_by),
+                system_id=a.system_id,
+                system_hostname=hostname,
+                timestamp=a.changed_at,
+                details={"old_value": a.old_value, "new_value": a.new_value},
+            )
+        )
+    return items
+
+
+def _fleet_op_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
+    q = feed.db.query(FleetOperation)
+    if feed.user_id is not None:
+        q = q.filter(FleetOperation.user_id == feed.user_id)
+    # fleet ops don't have a single system_id, skip filter if system_id set
+    if feed.system_id is not None:
+        q = q.filter(False)  # exclude fleet ops when filtering by system
+    return [
+        _item(
+            f"fleet_op-{o.id}",
+            "fleet_op",
+            event_type=o.operation_type,
+            description=f"Fleet operation: {o.operation_type} ({o.target_count} targets, {o.status})",
+            user_id=o.user_id,
+            username=feed.username(o.user_id),
+            timestamp=o.created_at,
+            details={
+                "status": o.status,
+                "target_count": o.target_count,
+                "success_count": o.success_count,
+                "failure_count": o.failure_count,
+                "parameters": _safe_json(o.parameters),
+            },
+        )
+        for o in feed.newest(q, FleetOperation.created_at)
+    ]
+
+
+def _job_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
+    q = feed.db.query(JobHistory)
+    if feed.system_id is not None or feed.user_id is not None:
+        q = q.filter(False)  # jobs don't have direct system/user FK
+    return [
+        _item(
+            f"job-{j.id}",
+            "job",
+            event_type=j.status,
+            description=f"Job #{j.job_id} {j.status} ({j.systems_targeted} targeted, {j.systems_completed} completed)",
+            timestamp=j.start_time,
+            details={
+                "job_id": j.job_id,
+                "status": j.status,
+                "systems_targeted": j.systems_targeted,
+                "systems_completed": j.systems_completed,
+                "systems_failed": j.systems_failed,
+                "error_message": j.error_message,
+            },
+        )
+        for j in feed.newest(q, JobHistory.start_time)
+    ]
+
+
+def _package_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
+    q = feed.db.query(PackageHistory)
+    if feed.allowed_system_ids is not None:
+        q = q.filter(PackageHistory.system_id.in_(feed.allowed_system_ids))
+    if feed.system_id is not None:
+        q = q.filter(PackageHistory.system_id == feed.system_id)
+    if feed.user_id is not None:
+        q = q.filter(PackageHistory.performed_by == feed.user_id)
+    items = []
+    for ph in feed.newest(q, PackageHistory.performed_at):
+        pkg = feed.db.query(Package).filter(Package.id == ph.package_id).first()
+        hostname = feed.hostname(ph.system_id)
+        pkg_name = pkg.name if pkg else f"pkg#{ph.package_id}"
+        items.append(
+            _item(
+                f"package-{ph.id}",
+                "package",
+                event_type=ph.operation,
+                description=f"Package {ph.operation}: {pkg_name} ({ph.old_version or '?'} -> {ph.new_version or '?'})",
+                user_id=ph.performed_by,
+                username=feed.username(ph.performed_by),
+                system_id=ph.system_id,
+                system_hostname=hostname,
+                timestamp=ph.performed_at,
+                details={
+                    "package_name": pkg_name,
+                    "old_version": ph.old_version,
+                    "new_version": ph.new_version,
+                    "status": ph.status,
+                },
+            )
+        )
+    return items
+
+
+def _notification_rows(
+    feed: _FeedQuery,
+) -> Tuple[List[Any], Dict[int, Any]]:
+    """The newest notifications the viewer may list, with the text projected
+    for that viewer."""
+    db = feed.db
+    q = db.query(Notification)
+    # A notification addressed to one operator can carry counts for that
+    # operator's own fleet scope, so no one else's rows are listed.
+    if feed.viewer_id is not None:
+        q = q.filter(
+            (Notification.user_id == feed.viewer_id) | (Notification.user_id.is_(None))
+        )
+    if feed.user_id is not None:
+        q = q.filter(
+            (Notification.user_id == feed.user_id) | (Notification.user_id.is_(None))
+        )
+    if feed.system_id is not None:
+        q = q.filter(False)  # notifications don't have system_id
+    viewer = db.get(User, feed.viewer_id) if feed.viewer_id is not None else None
+    if viewer is not None:
+        q = q.filter(operator_notice_service.visible_clause(db, viewer))
+    notifs = feed.newest(q, Notification.created_at)
+    text = (
+        operator_notice_service.project(db, viewer, notifs)
+        if viewer is not None
+        else {}
+    )
+    return notifs, text
+
+
+def _notification_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
+    notifs, text = _notification_rows(feed)
+    items = []
+    for n in notifs:
+        if text.get(n.id, True) is None:
+            continue
+        title, message = text.get(n.id) or (n.title, n.message)
+        items.append(
+            _item(
+                f"notification-{n.id}",
+                "notification",
+                event_type=n.type,
+                description=title,
+                user_id=n.user_id,
+                username=feed.username(n.user_id),
+                timestamp=n.created_at,
+                details={
+                    "message": message,
+                    "severity": n.severity,
+                    "is_read": n.is_read,
+                },
+            )
+        )
+    return items
+
+
 def _build_feed_items(
     db: Session,
     source: Optional[str],
@@ -55,215 +297,43 @@ def _build_feed_items(
     fetch_limit: int,
     include_audit: bool,
     allowed_system_ids: Optional[set],
+    viewer_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Query each source table and normalize into feed items.
 
-    PRA-281: ``allowed_system_ids`` is the caller's fleet scope — ``None`` for a
+    PRA-281: ``allowed_system_ids`` is the caller's fleet scope -- ``None`` for a
     tenant-wide admin (no restriction), otherwise the set of grantable system ids
     (possibly empty). The ``package`` source is host-attributed operational data
     (system_id + hostname + package/version detail) and is restricted to that
     set. The ``audit`` source is intentionally tenant-wide for audit-read roles
-    (see below). The remaining sources (``fleet_op``, ``job``, ``notification``)
-    are not per-host attributed (``system_id`` is always ``None`` on their items).
+    (see ``_audit_items``). The remaining sources (``fleet_op``, ``job``,
+    ``notification``) are not per-host attributed (``system_id`` is always
+    ``None`` on their items).
     """
+    feed = _FeedQuery(
+        db=db,
+        system_id=system_id,
+        user_id=user_id,
+        from_date=from_date,
+        to_date=to_date,
+        fetch_limit=fetch_limit,
+        allowed_system_ids=allowed_system_ids,
+        viewer_id=viewer_id,
+    )
+    collectors = (
+        # PRA-180 AUDIT-05: only emit audit rows for audit-read roles.
+        # Lower-privilege callers still get the rest of the mixed feed, just
+        # without audit detail.
+        ("audit", _audit_items if include_audit else None),
+        ("fleet_op", _fleet_op_items),
+        ("job", _job_items),
+        ("package", _package_items),
+        ("notification", _notification_items),
+    )
     items: List[Dict[str, Any]] = []
-
-    user_map: Dict[int, str] = {}
-
-    def _username(uid: Optional[int]) -> Optional[str]:
-        if uid is None:
-            return None
-        if uid not in user_map:
-            u = db.query(User).filter(User.id == uid).first()
-            user_map[uid] = u.username if u else None
-        return user_map.get(uid)
-
-    # --- SystemAudit ---
-    # PRA-180 AUDIT-05: only emit audit rows for audit-read roles. Lower-privilege
-    # callers still get the rest of the mixed feed, just without audit detail.
-    if (source is None or source == "audit") and include_audit:
-        # PRA-281 / PRA-221: the audit source is intentionally tenant-wide for the
-        # audit-read roles (admin/auditor) — it mirrors ``/audit/events``, the
-        # canonical compliance audit trail. It is NOT fleet-scoped; the role gate
-        # in the route is its access control. Only the ``package`` source below,
-        # which has no tenant-wide-reader design, is restricted to fleet scope.
-        q = db.query(SystemAudit)
-        if system_id is not None:
-            q = q.filter(SystemAudit.system_id == system_id)
-        if user_id is not None:
-            q = q.filter(SystemAudit.changed_by == user_id)
-        if from_date:
-            q = q.filter(SystemAudit.changed_at >= from_date)
-        if to_date:
-            q = q.filter(SystemAudit.changed_at <= to_date)
-        audits = q.order_by(SystemAudit.changed_at.desc()).limit(fetch_limit).all()
-        for a in audits:
-            sys = (
-                db.query(System).filter(System.id == a.system_id).first()
-                if a.system_id
-                else None
-            )
-            items.append(
-                {
-                    "id": f"audit-{a.id}",
-                    "source": "audit",
-                    "event_type": a.audit_type,
-                    "description": f"{a.operation}: {a.audit_type}",
-                    "user_id": a.changed_by,
-                    "username": _username(a.changed_by),
-                    "system_id": a.system_id,
-                    "system_hostname": sys.hostname if sys else None,
-                    "timestamp": utc_iso(a.changed_at),
-                    "details": {"old_value": a.old_value, "new_value": a.new_value},
-                }
-            )
-
-    # --- FleetOperation ---
-    if source is None or source == "fleet_op":
-        q = db.query(FleetOperation)
-        if user_id is not None:
-            q = q.filter(FleetOperation.user_id == user_id)
-        if from_date:
-            q = q.filter(FleetOperation.created_at >= from_date)
-        if to_date:
-            q = q.filter(FleetOperation.created_at <= to_date)
-        # fleet ops don't have a single system_id, skip filter if system_id set
-        if system_id is not None:
-            q = q.filter(False)  # exclude fleet ops when filtering by system
-        ops = q.order_by(FleetOperation.created_at.desc()).limit(fetch_limit).all()
-        for o in ops:
-            items.append(
-                {
-                    "id": f"fleet_op-{o.id}",
-                    "source": "fleet_op",
-                    "event_type": o.operation_type,
-                    "description": f"Fleet operation: {o.operation_type} ({o.target_count} targets, {o.status})",
-                    "user_id": o.user_id,
-                    "username": _username(o.user_id),
-                    "system_id": None,
-                    "system_hostname": None,
-                    "timestamp": utc_iso(o.created_at),
-                    "details": {
-                        "status": o.status,
-                        "target_count": o.target_count,
-                        "success_count": o.success_count,
-                        "failure_count": o.failure_count,
-                        "parameters": _safe_json(o.parameters),
-                    },
-                }
-            )
-
-    # --- JobHistory ---
-    if source is None or source == "job":
-        q = db.query(JobHistory)
-        if from_date:
-            q = q.filter(JobHistory.start_time >= from_date)
-        if to_date:
-            q = q.filter(JobHistory.start_time <= to_date)
-        if system_id is not None or user_id is not None:
-            q = q.filter(False)  # jobs don't have direct system/user FK
-        jobs = q.order_by(JobHistory.start_time.desc()).limit(fetch_limit).all()
-        for j in jobs:
-            items.append(
-                {
-                    "id": f"job-{j.id}",
-                    "source": "job",
-                    "event_type": j.status,
-                    "description": f"Job #{j.job_id} {j.status} ({j.systems_targeted} targeted, {j.systems_completed} completed)",
-                    "user_id": None,
-                    "username": None,
-                    "system_id": None,
-                    "system_hostname": None,
-                    "timestamp": utc_iso(j.start_time),
-                    "details": {
-                        "job_id": j.job_id,
-                        "status": j.status,
-                        "systems_targeted": j.systems_targeted,
-                        "systems_completed": j.systems_completed,
-                        "systems_failed": j.systems_failed,
-                        "error_message": j.error_message,
-                    },
-                }
-            )
-
-    # --- PackageHistory ---
-    if source is None or source == "package":
-        q = db.query(PackageHistory)
-        if allowed_system_ids is not None:
-            q = q.filter(PackageHistory.system_id.in_(allowed_system_ids))
-        if system_id is not None:
-            q = q.filter(PackageHistory.system_id == system_id)
-        if user_id is not None:
-            q = q.filter(PackageHistory.performed_by == user_id)
-        if from_date:
-            q = q.filter(PackageHistory.performed_at >= from_date)
-        if to_date:
-            q = q.filter(PackageHistory.performed_at <= to_date)
-        pkg_hist = (
-            q.order_by(PackageHistory.performed_at.desc()).limit(fetch_limit).all()
-        )
-        for ph in pkg_hist:
-            pkg = db.query(Package).filter(Package.id == ph.package_id).first()
-            sys = (
-                db.query(System).filter(System.id == ph.system_id).first()
-                if ph.system_id
-                else None
-            )
-            pkg_name = pkg.name if pkg else f"pkg#{ph.package_id}"
-            items.append(
-                {
-                    "id": f"package-{ph.id}",
-                    "source": "package",
-                    "event_type": ph.operation,
-                    "description": f"Package {ph.operation}: {pkg_name} ({ph.old_version or '?'} -> {ph.new_version or '?'})",
-                    "user_id": ph.performed_by,
-                    "username": _username(ph.performed_by),
-                    "system_id": ph.system_id,
-                    "system_hostname": sys.hostname if sys else None,
-                    "timestamp": utc_iso(ph.performed_at),
-                    "details": {
-                        "package_name": pkg_name,
-                        "old_version": ph.old_version,
-                        "new_version": ph.new_version,
-                        "status": ph.status,
-                    },
-                }
-            )
-
-    # --- Notification ---
-    if source is None or source == "notification":
-        q = db.query(Notification)
-        if user_id is not None:
-            q = q.filter(
-                (Notification.user_id == user_id) | (Notification.user_id.is_(None))
-            )
-        if from_date:
-            q = q.filter(Notification.created_at >= from_date)
-        if to_date:
-            q = q.filter(Notification.created_at <= to_date)
-        if system_id is not None:
-            q = q.filter(False)  # notifications don't have system_id
-        notifs = q.order_by(Notification.created_at.desc()).limit(fetch_limit).all()
-        for n in notifs:
-            items.append(
-                {
-                    "id": f"notification-{n.id}",
-                    "source": "notification",
-                    "event_type": n.type,
-                    "description": n.title,
-                    "user_id": n.user_id,
-                    "username": _username(n.user_id),
-                    "system_id": None,
-                    "system_hostname": None,
-                    "timestamp": utc_iso(n.created_at),
-                    "details": {
-                        "message": n.message,
-                        "severity": n.severity,
-                        "is_read": n.is_read,
-                    },
-                }
-            )
-
+    for name, collect in collectors:
+        if collect is not None and source in (None, name):
+            items.extend(collect(feed))
     return items
 
 
@@ -311,6 +381,7 @@ async def activity_feed(
         fetch_limit,
         include_audit=can_read_audit,
         allowed_system_ids=allowed_system_ids,
+        viewer_id=current_user.id,
     )
 
     # Sort by timestamp descending

@@ -29,11 +29,13 @@ from app.api.schemas.patch_advisories import (
     ApplicabilityResultRead,
     HostAdvisoryCountsRead,
     HostAdvisoryRowRead,
+    HostCveMatchRead,
 )
 from app.core.auth import get_current_user, require_role, require_system_access
 from app.db.models import HostFacts, PatchAdvisory, System
 from app.db.session import get_db
-from app.services import patch_advisory_service
+from app.services import cve_enrichment_service, patch_advisory_service
+from app.services.advisory_feeds import kev
 from app.services.patch_advisory_service import (
     VALID_APPLICABILITY_STATES,
     PatchAdvisoryError,
@@ -60,23 +62,33 @@ def _advisory_to_read(advisory: PatchAdvisory) -> dict:
         "external_refs": list(advisory.external_refs or []) or None,
         "raw": advisory.raw,
         "digest": advisory.digest,
+        "origin": advisory.origin,
+        "source_revision": advisory.source_revision,
+        "withdrawn_at": advisory.withdrawn_at,
+        "withdrawn_reason": advisory.withdrawn_reason,
         "created_at": advisory.created_at,
         "updated_at": advisory.updated_at,
     }
 
 
-def _row_to_read(row, advisory: PatchAdvisory) -> dict:
+def _row_to_read(
+    row, advisory: PatchAdvisory, evidence=None, prioritization=None
+) -> dict:
     return {
         "id": row.id,
         "system_id": row.system_id,
         "advisory_id": row.advisory_id,
         "fixed_package_id": row.fixed_package_id,
         "package_name": row.package_name,
+        "package_arch": row.package_arch or None,
         "installed_version": row.installed_version,
         "required_version": row.required_version,
         "state": row.state,
         "reason": row.reason,
         "evaluated_at": row.evaluated_at,
+        "advisory_revision": row.advisory_revision,
+        "evidence": evidence,
+        "prioritization": prioritization,
         "advisory": _advisory_to_read(advisory),
     }
 
@@ -194,16 +206,78 @@ def list_host_advisories(
         .filter(PatchAdvisory.id.in_(advisory_ids))
         .all()
     }
-    out = []
-    for r in rows:
-        adv = advisories.get(r.advisory_id)
-        if adv is None:
-            # Defensive: applicability row references a missing
-            # advisory (CASCADE would normally remove it; surfaces
-            # only in race conditions). Skip rather than 500.
-            continue
-        out.append(_row_to_read(r, adv))
-    return out
+    evidence = patch_advisory_service.build_host_evidence(db, system_id, rows)
+    present = [r for r in rows if advisories.get(r.advisory_id) is not None]
+    standing = kev.prioritization_for_cves(
+        db, [advisories[r.advisory_id].cve_ids for r in present]
+    )
+    return [
+        _row_to_read(r, advisories[r.advisory_id], evidence.get(r.id), extra)
+        # Defensive: an applicability row that references a missing advisory
+        # (CASCADE would normally remove it; surfaces only in race conditions)
+        # is skipped rather than failing the list.
+        for r, extra in zip(present, standing)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Upstream CVE record evidence for the host. Never a vendor verdict: a match
+# describes what a published CVE record says about an installed package, with
+# the identity and range evidence behind it.
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/{system_id}/cve-matches/counts",
+    dependencies=[Depends(require_system_access())],
+)
+def get_host_cve_match_counts(
+    system_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),  # pylint: disable=unused-argument
+) -> Any:
+    _require_system(db, system_id)
+    return {
+        "system_id": system_id,
+        "counts": cve_enrichment_service.count_host_matches(db, system_id),
+    }
+
+
+@router.get(
+    "/{system_id}/cve-matches",
+    response_model=List[HostCveMatchRead],
+    dependencies=[Depends(require_system_access())],
+)
+def list_host_cve_matches(
+    system_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),  # pylint: disable=unused-argument
+    state: Optional[str] = None,
+    offset: int = 0,
+    limit: int = 200,
+) -> Any:
+    _require_system(db, system_id)
+    if offset < 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="offset must be >= 0",
+        )
+    if not 1 <= limit <= 1000:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="limit must be 1..1000",
+        )
+    if state is not None and state not in cve_enrichment_service.VALID_MATCH_STATES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="state must be one of "
+            f"{sorted(cve_enrichment_service.VALID_MATCH_STATES)}",
+        )
+    rows = cve_enrichment_service.list_host_matches(
+        db, system_id, state=state, limit=limit, offset=offset
+    )
+    standing = kev.prioritization_for_cves(db, [[r["cve_id"]] for r in rows])
+    return [{**row, "prioritization": extra} for row, extra in zip(rows, standing)]
 
 
 # ---------------------------------------------------------------------------

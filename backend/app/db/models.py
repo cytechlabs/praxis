@@ -251,6 +251,14 @@ class System(Base):  # pylint: disable=too-few-public-methods
     apt_metadata_refreshed_at = Column(DateTime, nullable=True)
     apt_metadata_checked_at = Column(DateTime, nullable=True)
     apt_metadata_detail = Column(String(500), nullable=True)
+    # Latest available-updates listing observation for any package manager.
+    # ``update_listing_state`` is ``fresh`` only when the listing succeeded
+    # against verified repository metadata; ``update_listing_observed_at`` is
+    # the last such fresh observation and only moves forward. NULL means no
+    # observation, so repository candidates for the host stay unknown.
+    update_listing_state = Column(String(20), nullable=True)
+    update_listing_observed_at = Column(DateTime, nullable=True)
+    update_listing_checked_at = Column(DateTime, nullable=True)
     status = Column(String(50), nullable=False)  # Active, Decommissioned
     group_id = Column(Integer, ForeignKey("groups.id"), nullable=False)
     credentials_id = Column(Integer, ForeignKey("credentials.id"), nullable=False)
@@ -386,6 +394,24 @@ class Package(Base):  # pylint: disable=too-few-public-methods
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     name = Column(String(255), nullable=False, index=True)
     installed_version = Column(String(50), nullable=False)
+    # Identity needed to map vendor advisories onto the installed revision:
+    # RPM epoch, package architecture, and the Debian source package (with the
+    # source version when it differs from the binary version). NULL means the
+    # inventory predates collection of the field, never "none".
+    epoch = Column(Integer, nullable=True)
+    architecture = Column(String(32), nullable=True)
+    source_name = Column(String(255), nullable=True)
+    source_version = Column(String(255), nullable=True)
+    # Where the installed revision came from, only when the package manager
+    # itself recorded it (``dnf_from_repo``). A revision that merely also
+    # appears in a repository says nothing about how it was installed, so APT
+    # hosts, which keep no such record, leave both columns NULL (unknown).
+    install_origin_repo = Column(String(500), nullable=True)
+    install_origin_evidence = Column(String(32), nullable=True)
+    # The exact package identity (epoch, version-release and architecture) the
+    # record was made for. A record is used only while it still names the
+    # installed identity, so an upgrade invalidates it.
+    install_origin_identity = Column(String(300), nullable=True)
     installation_date = Column(DateTime)
     package_type = Column(String(50))
     is_security_critical = Column(Boolean, default=False)
@@ -413,6 +439,37 @@ class PackageUpdate(Base):  # pylint: disable=too-few-public-methods
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False)
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     available_version = Column(String(50), nullable=False)
+    # Candidate identity and provenance as the listing reported it. The epoch and
+    # architecture are the candidate's own and are never inferred from the
+    # installed package. ``listing_state`` is the verification state of the
+    # listing that produced the row (``fresh`` only for a verified full listing);
+    # ``observed_at`` is when that listing ran; ``source`` is ``listing`` for a
+    # full available-updates listing and ``security_scan`` for the security scan.
+    available_epoch = Column(Integer, nullable=True)
+    available_arch = Column(String(32), nullable=True)
+    observed_at = Column(DateTime, nullable=True)
+    listing_state = Column(String(20), nullable=True)
+    source = Column(String(16), nullable=True)
+    # Where the candidate comes from, as the host's package manager reported it:
+    # the repository (an APT source URL without credentials, or an RPM
+    # repository id), the channel (an APT ``suite/component``) and the APT pin
+    # priority. NULL means the origin was not collected, never "no origin".
+    origin_repo = Column(String(500), nullable=True)
+    origin_channel = Column(String(255), nullable=True)
+    origin_priority = Column(Integer, nullable=True)
+    # How many distinct repository and channel instances offer exactly this
+    # version. More than one is ambiguous whatever their priorities are.
+    origin_instances = Column(Integer, nullable=True)
+    # Every repository and channel instance that offers exactly this version,
+    # highest priority first: ``[{"repo", "channel", "priority"}]``. The columns
+    # above describe the first; this keeps the others, so what names the
+    # candidate does not depend on which source happens to be listed first.
+    origin_sources = Column(JSONB, nullable=True)
+    # Whether ``origin_sources`` is the full set. False means the scan could not
+    # establish every offering instance (more than the cap, a source line it could
+    # not read, a lookup it cut short or never made), so no listed subset may
+    # stand for the whole. NULL means the origin was not collected.
+    origin_sources_complete = Column(Boolean, nullable=True)
     update_type = Column(String(50), nullable=False)  # security, normal
     discovered_on = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -421,6 +478,51 @@ class PackageUpdate(Base):  # pylint: disable=too-few-public-methods
     # Relationships
     package = relationship("Package", back_populates="updates")
     system = relationship("System", back_populates="package_updates")
+
+
+class UpdateOriginTrust(Base):  # pylint: disable=too-few-public-methods
+    """A repository an operator trusts as a source of package updates.
+
+    Trust is only ever granted here, by an administrator. Application mappings
+    and observed hosts can suggest an origin but never create or enable an
+    entry. ``origin`` is an APT repository URL prefix (no credentials, query or
+    fragment) or an RPM repository id; ``channels`` optionally limits an APT
+    entry to named suites.
+    """
+
+    __tablename__ = "update_origin_trusts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    label = Column(String(120), nullable=False)
+    package_manager = Column(String(8), nullable=False)
+    origin = Column(String(500), nullable=False)
+    channels = Column(JSONB, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Review of the installed origin. When false (the default), a candidate from
+    # this repository is selected only if the installed package is recorded as
+    # coming from the same repository. When true, an administrator has reviewed
+    # the repository and accepts candidates whose installed origin is unknown
+    # or different.
+    allow_installed_origin_change = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    notes = Column(String(500), nullable=True)
+    created_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    updated_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "package_manager", "origin", name="uq_update_origin_trusts_origin"
+        ),
+        CheckConstraint(
+            "package_manager IN ('apt', 'rpm')",
+            name="update_origin_trusts_manager_vocab",
+        ),
+    )
 
 
 class PackageHistory(Base):  # pylint: disable=too-few-public-methods
@@ -432,8 +534,9 @@ class PackageHistory(Base):  # pylint: disable=too-few-public-methods
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False)
     system_id = Column(Integer, ForeignKey("systems.id"), nullable=False)
     operation = Column(String(50), nullable=False)  # install, update, remove
-    old_version = Column(String(50))
-    new_version = Column(String(50))
+    # Wide enough for a listed version with an RPM epoch in front of it.
+    old_version = Column(String(64))
+    new_version = Column(String(64))
     status = Column(String(50), nullable=False, server_default="completed")
     error_message = Column(Text, nullable=True)
     performed_at = Column(DateTime, nullable=False)
@@ -1593,6 +1696,23 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
     external_refs = Column(JSONB, nullable=True)
     raw = Column(JSONB, nullable=True)
     digest = Column(String(64), nullable=False)
+    # ``manual`` rows come from operator JSON import; ``feed`` rows are owned by
+    # a publisher sync and are the only ones a sync may withdraw.
+    origin = Column(
+        String(16), nullable=False, default="manual", server_default="manual"
+    )
+    # Publisher revision identifier (CSAF tracking version, OVAL generator
+    # timestamp, tracker snapshot digest) at the time the row was last written.
+    source_revision = Column(String(128), nullable=True)
+    # Set when the publisher withdrew the advisory. A withdrawn advisory keeps
+    # its row for history but contributes no applicability.
+    withdrawn_at = Column(DateTime, nullable=True)
+    withdrawn_reason = Column(String(255), nullable=True)
+    # When this advisory's publisher statement was last committed by a refresh
+    # that read it. Per advisory, so a partial incremental run that failed later
+    # still dates the statements it did commit, and it is separate from the
+    # source-wide freshness (``PatchAdvisoryFeedSource.last_success_at``).
+    vendor_observed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -1627,6 +1747,10 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
             "distro_family IN ('debian', 'rhel')",
             name="patch_advisories_distro_family_vocab",
         ),
+        CheckConstraint(
+            "origin IN ('manual', 'feed')",
+            name="patch_advisories_origin_vocab",
+        ),
         Index(
             "ix_patch_advisories_source_kind_severity",
             "source_kind",
@@ -1634,6 +1758,7 @@ class PatchAdvisory(Base):  # pylint: disable=too-few-public-methods
         ),
         Index("ix_patch_advisories_advisory_class", "advisory_class"),
         Index("ix_patch_advisories_distro_family", "distro_family"),
+        Index("ix_patch_advisories_origin_kind", "origin", "source_kind"),
     )
 
 
@@ -1662,6 +1787,28 @@ class PatchAdvisoryFixedPackage(Base):  # pylint: disable=too-few-public-methods
     distro_release = Column(String(64), nullable=False)
     package_name = Column(String(255), nullable=False)
     fixed_version = Column(String(255), nullable=True)
+    # ``binary`` targets name an installable package; ``source`` targets name the
+    # source package the vendor tracks and are joined through the host's
+    # recorded source package. ``arch`` is empty when the vendor statement is
+    # not architecture specific.
+    package_kind = Column(
+        String(8), nullable=False, default="binary", server_default="binary"
+    )
+    arch = Column(String(32), nullable=False, default="", server_default="")
+    # RPM module stream the fix applies to (``name:stream``), empty for a
+    # non-modular package. A host's enabled module streams are not inventoried,
+    # so a modular target is never matched affirmatively.
+    module = Column(String(128), nullable=False, default="", server_default="")
+    # Vendor statement for this release: ``fixed`` (fixed_version published),
+    # ``affected`` (confirmed affected, no fix published) or ``not_affected``.
+    vendor_state = Column(
+        String(16), nullable=False, default="fixed", server_default="fixed"
+    )
+    # ``vendor_backport`` when the vendor's release fix differs from its
+    # upstream fix, ``upstream`` when it is the upstream fix, NULL when the
+    # vendor does not identify it.
+    backport = Column(String(16), nullable=True)
+    evidence = Column(JSONB, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -1675,7 +1822,22 @@ class PatchAdvisoryFixedPackage(Base):  # pylint: disable=too-few-public-methods
             "distro_id",
             "distro_release",
             "package_name",
+            "package_kind",
+            "arch",
+            "module",
             name="uq_patch_advisory_fixed_packages_target",
+        ),
+        CheckConstraint(
+            "package_kind IN ('binary', 'source')",
+            name="patch_advisory_fixed_packages_kind_vocab",
+        ),
+        CheckConstraint(
+            "vendor_state IN ('fixed', 'affected', 'not_affected')",
+            name="patch_advisory_fixed_packages_vendor_state_vocab",
+        ),
+        CheckConstraint(
+            "backport IS NULL OR backport IN ('vendor_backport', 'upstream')",
+            name="patch_advisory_fixed_packages_backport_vocab",
         ),
         Index(
             "ix_patch_advisory_fixed_packages_target",
@@ -1744,6 +1906,221 @@ class PatchAdvisoryImport(Base):  # pylint: disable=too-few-public-methods
     )
 
 
+class PatchAdvisoryFeedSource(Base):  # pylint: disable=too-few-public-methods
+    """Operator configuration and observed state for one publisher feed.
+
+    One row per advisory ``source_kind``. ``enabled`` is off by default so a
+    fresh or air-gapped install never reaches out. ``last_success_at`` is the
+    only input to freshness: it moves only when a refresh completed and its
+    snapshot was applied, so a failed or interrupted refresh leaves the last
+    good snapshot and its age intact.
+
+    ``freshness_state`` is a persisted cache of the derived state (``never``,
+    ``fresh``, ``stale``, ``disabled``) so a transition can be recorded exactly
+    once; readers recompute it from the timestamps and never trust the cache
+    alone.
+    """
+
+    __tablename__ = "patch_advisory_feed_sources"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_kind = Column(String(32), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    interval_hours = Column(Integer, nullable=False, default=24, server_default="24")
+    # Publisher scope: ``{"releases": [...], "options": {...}}``.
+    scope = Column(JSONB, nullable=True)
+    # Bumped by every scope change. A refresh remembers the generation it read
+    # its scope under and discards its results, validators and cursor if the
+    # generation moved while it ran.
+    config_generation = Column(
+        BigInteger, nullable=False, default=1, server_default="1"
+    )
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime, nullable=True)
+    last_source_timestamp = Column(DateTime, nullable=True)
+    last_revision = Column(String(128), nullable=True)
+    last_status = Column(String(24), nullable=True)
+    last_error = Column(String(500), nullable=True)
+    last_run_id = Column(Integer, nullable=True)
+    # Resume position for sources that publish incrementally.
+    cursor = Column(JSONB, nullable=True)
+    # Conditional-request validators keyed by URL (ETag / Last-Modified).
+    validators = Column(JSONB, nullable=True)
+    advisory_count = Column(Integer, nullable=False, default=0, server_default="0")
+    withdrawn_count = Column(Integer, nullable=False, default=0, server_default="0")
+    coverage = Column(JSONB, nullable=True)
+    freshness_state = Column(
+        String(16), nullable=False, default="disabled", server_default="disabled"
+    )
+    freshness_changed_at = Column(DateTime, nullable=True)
+    # When the feed was last switched on. The freshness deadline of a feed that
+    # has never succeeded is anchored here, so it stays stale until a success.
+    enabled_at = Column(DateTime, nullable=True)
+    stale_since = Column(DateTime, nullable=True)
+    recovered_at = Column(DateTime, nullable=True)
+    next_due_at = Column(DateTime, nullable=True)
+    config_updated_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    config_updated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("source_kind", name="uq_patch_advisory_feed_sources_kind"),
+        CheckConstraint(
+            "source_kind IN ('ubuntu_usn', 'debian_security', 'redhat_updateinfo', "
+            "'cisa_kev', 'cve_list_v5')",
+            name="patch_advisory_feed_sources_kind_vocab",
+        ),
+        CheckConstraint(
+            "interval_hours >= 1 AND interval_hours <= 168",
+            name="patch_advisory_feed_sources_interval_range",
+        ),
+        CheckConstraint(
+            "freshness_state IN ('disabled', 'never', 'fresh', 'stale')",
+            name="patch_advisory_feed_sources_freshness_vocab",
+        ),
+    )
+
+
+class PatchAdvisoryFeedRun(Base):  # pylint: disable=too-few-public-methods
+    """One refresh attempt for a publisher feed.
+
+    ``status`` ``running`` rows carry a heartbeat; a run whose heartbeat has
+    lapsed is closed as ``interrupted`` by the next claim so a crashed worker
+    never blocks the source. At most one run per source can be ``running``,
+    enforced by a partial unique index in addition to the advisory lock.
+    """
+
+    __tablename__ = "patch_advisory_feed_runs"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_id = Column(
+        Integer,
+        ForeignKey("patch_advisory_feed_sources.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    trigger = Column(String(16), nullable=False)
+    triggered_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    status = Column(String(24), nullable=False)
+    started_at = Column(DateTime, nullable=False)
+    heartbeat_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    source_timestamp = Column(DateTime, nullable=True)
+    revision = Column(String(128), nullable=True)
+    imported_count = Column(Integer, nullable=False, default=0, server_default="0")
+    refreshed_count = Column(Integer, nullable=False, default=0, server_default="0")
+    unchanged_count = Column(Integer, nullable=False, default=0, server_default="0")
+    withdrawn_count = Column(Integer, nullable=False, default=0, server_default="0")
+    error_count = Column(Integer, nullable=False, default=0, server_default="0")
+    bytes_fetched = Column(BigInteger, nullable=False, default=0, server_default="0")
+    error = Column(String(500), nullable=True)
+    details = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    source = relationship("PatchAdvisoryFeedSource", foreign_keys=[source_id])
+
+    __table_args__ = (
+        CheckConstraint(
+            "trigger IN ('scheduled', 'manual')",
+            name="patch_advisory_feed_runs_trigger_vocab",
+        ),
+        CheckConstraint(
+            "status IN ('running', 'success', 'unchanged', 'failed', "
+            "'interrupted', 'skipped_offline')",
+            name="patch_advisory_feed_runs_status_vocab",
+        ),
+        Index(
+            "ix_patch_advisory_feed_runs_source_started",
+            "source_id",
+            sa_text("started_at DESC"),
+        ),
+        Index(
+            "uq_patch_advisory_feed_runs_one_running",
+            "source_id",
+            unique=True,
+            postgresql_where=sa_text("status = 'running'"),
+        ),
+    )
+
+
+class PatchAdvisoryRecomputeQueue(Base):  # pylint: disable=too-few-public-methods
+    """Hosts whose advisory applicability must be recomputed.
+
+    A catalog change enqueues the affected hosts in the same transaction that
+    commits it, and a host leaves the queue in the transaction that commits its
+    recomputed rows, but only if no newer enqueue arrived meanwhile. A crash, or a worker that stops part way through a
+    multi-host fanout, therefore leaves exactly the unfinished hosts queued, and
+    the next refresh (even one that finds nothing new) drains them.
+    """
+
+    __tablename__ = "patch_advisory_recompute_queue"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    reason = Column(String(32), nullable=False, default="catalog")
+    # Bumped by every enqueue of an already queued host. A drain acknowledges
+    # (deletes) only the generation it read before computing, so work queued
+    # while a recompute was running stays queued.
+    generation = Column(BigInteger, nullable=False, default=1, server_default="1")
+    queued_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("system_id", name="uq_patch_advisory_recompute_queue_system"),
+    )
+
+
+class PatchAdvisoryHostAssessment(Base):  # pylint: disable=too-few-public-methods
+    """The latest completed advisory assessment of one host.
+
+    Written whenever the resolver finishes for a host, including a run that
+    produced no findings. ``covered`` is true only when the catalog holds at
+    least one active target for the host's distribution and release, so a host
+    whose release no publisher or import covers is not counted as assessed. A
+    host counts only if ``inventory_at`` shows a completed package inventory.
+    """
+
+    __tablename__ = "patch_advisory_host_assessments"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    assessed_at = Column(DateTime, nullable=False)
+    # ``systems.last_audited`` when the assessment ran: the completed package
+    # inventory it was made from. NULL means the host had never completed an
+    # inventory scan, so the assessment saw no package evidence at all.
+    inventory_at = Column(DateTime, nullable=True)
+    distro_id = Column(String(64), nullable=True)
+    release = Column(String(64), nullable=True)
+    covered = Column(Boolean, nullable=False, default=False, server_default="false")
+    counts = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("system_id", name="uq_patch_advisory_host_assessments_system"),
+    )
+
+
 class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-methods
     """Per-(host, advisory, package) materialized applicability state
     (PRA-163 slice 2).
@@ -1793,10 +2170,18 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
         nullable=True,
     )
     package_name = Column(String(255), nullable=False)
+    # Architecture of the installed package this row is about; empty when the
+    # inventory did not record one. A multilib host holds one row per arch.
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
     installed_version = Column(String(255), nullable=True)
     required_version = Column(String(255), nullable=True)
     state = Column(String(32), nullable=False)
     reason = Column(String(255), nullable=True)
+    # Separate vendor, repository and installed evidence behind ``state``,
+    # including distro/release/architecture and observation times.
+    evidence = Column(JSONB, nullable=True)
+    # Advisory ``source_revision`` this row was evaluated against.
+    advisory_revision = Column(String(128), nullable=True)
     evaluated_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
@@ -1814,6 +2199,7 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
             "system_id",
             "advisory_id",
             "package_name",
+            "package_arch",
             name="uq_patch_advisory_host_applicability_target",
         ),
         CheckConstraint(
@@ -1829,6 +2215,737 @@ class PatchAdvisoryHostApplicability(Base):  # pylint: disable=too-few-public-me
             "ix_patch_advisory_host_applicability_advisory",
             "advisory_id",
         ),
+    )
+
+
+class CisaKevEntry(Base):  # pylint: disable=too-few-public-methods
+    """One CISA Known Exploited Vulnerabilities catalog entry.
+
+    Keyed by the exact CVE identifier. A listing informs prioritization only:
+    it never changes whether a host is affected, which stays with the vendor
+    package evidence. An entry the catalog no longer lists keeps its row with
+    ``removed_at`` set, so history is preserved and a re-listing restores it.
+    """
+
+    __tablename__ = "cisa_kev_entries"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    cve_id = Column(String(32), nullable=False)
+    vendor_project = Column(String(255), nullable=True)
+    product = Column(String(255), nullable=True)
+    vulnerability_name = Column(String(512), nullable=True)
+    date_added = Column(DateTime, nullable=True)
+    short_description = Column(Text, nullable=True)
+    required_action = Column(Text, nullable=True)
+    due_date = Column(DateTime, nullable=True)
+    known_ransomware_use = Column(String(16), nullable=True)
+    notes = Column(Text, nullable=True)
+    cwes = Column(JSONB, nullable=True)
+    digest = Column(String(64), nullable=False)
+    # ``feed`` rows came from a scheduled or manual refresh, ``import`` rows from
+    # an operator-supplied catalog file.
+    origin = Column(String(16), nullable=False, default="feed", server_default="feed")
+    # The catalog version this entry was last written under.
+    catalog_revision = Column(String(128), nullable=True)
+    first_seen_at = Column(DateTime, nullable=False)
+    # The last snapshot that listed the entry.
+    last_seen_at = Column(DateTime, nullable=False)
+    removed_at = Column(DateTime, nullable=True)
+    removed_reason = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("cve_id", name="uq_cisa_kev_entries_cve"),
+        CheckConstraint(
+            "origin IN ('feed', 'import')", name="cisa_kev_entries_origin_vocab"
+        ),
+        Index("ix_cisa_kev_entries_active", "removed_at"),
+    )
+
+
+class CveRecord(Base):  # pylint: disable=too-few-public-methods
+    """A published or rejected CVE record (CVE List V5 shape).
+
+    ``affected`` holds the normalized product/version statements of the record's
+    CNA container. ``state`` is ``published`` or ``rejected``; a rejected record
+    contributes no host match and keeps its row, with the reason and any
+    replacement, as history. ``record_revision`` is the publisher's own
+    last-modified stamp for the record.
+    """
+
+    __tablename__ = "cve_records"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    cve_id = Column(String(32), nullable=False)
+    state = Column(String(16), nullable=False)
+    record_revision = Column(String(64), nullable=True)
+    assigner = Column(String(255), nullable=True)
+    title = Column(String(512), nullable=True)
+    description = Column(Text, nullable=True)
+    date_published = Column(DateTime, nullable=True)
+    date_updated = Column(DateTime, nullable=True)
+    date_rejected = Column(DateTime, nullable=True)
+    rejected_reason = Column(Text, nullable=True)
+    replaced_by = Column(JSONB, nullable=True)
+    aliases = Column(JSONB, nullable=True)
+    affected = Column(JSONB, nullable=True)
+    digest = Column(String(64), nullable=False)
+    origin = Column(String(16), nullable=False, default="feed", server_default="feed")
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    products = relationship(
+        "CveRecordProduct", cascade="all, delete-orphan", back_populates="record"
+    )
+
+    __table_args__ = (
+        UniqueConstraint("cve_id", name="uq_cve_records_cve"),
+        CheckConstraint(
+            "state IN ('published', 'rejected')", name="cve_records_state_vocab"
+        ),
+        CheckConstraint(
+            "origin IN ('feed', 'import')", name="cve_records_origin_vocab"
+        ),
+        Index("ix_cve_records_state", "state"),
+    )
+
+
+class CveRecordProduct(Base):  # pylint: disable=too-few-public-methods
+    """Candidate-discovery key for a CVE record.
+
+    One row per normalized product keyword a record's ``affected`` statement
+    carries. A key only nominates a candidate; a host finding additionally
+    requires a credible installed-package identity match.
+    """
+
+    __tablename__ = "cve_record_products"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    record_id = Column(
+        Integer, ForeignKey("cve_records.id", ondelete="CASCADE"), nullable=False
+    )
+    key = Column(String(255), nullable=False)
+    key_kind = Column(String(16), nullable=False)
+    affected_index = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    record = relationship("CveRecord", back_populates="products")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "record_id",
+            "key",
+            "key_kind",
+            "affected_index",
+            name="uq_cve_record_products_key",
+        ),
+        CheckConstraint(
+            "key_kind IN ('package_name', 'cpe_product', 'product')",
+            name="cve_record_products_kind_vocab",
+        ),
+        Index("ix_cve_record_products_key", "key"),
+    )
+
+
+class VendorReleaseNotice(Base):  # pylint: disable=too-few-public-methods
+    """One official vendor release notice (a patch release announcement).
+
+    ``versions`` and ``editions`` are what the notice announces; ``fixes`` holds
+    one statement per security fix (CVE id, severity, the editions the vendor
+    names, the affected ranges and whether the prose was read unambiguously).
+    ``digest`` is over the normalized reading, so a repeated notice is a no-op.
+    ``effective_at`` orders revisions of one notice. Only ``origin`` ``fetch``
+    (retrieved from the vendor's own address) can corroborate a fix; an unsigned
+    ``import`` is kept for the operator and never used as evidence.
+    """
+
+    __tablename__ = "vendor_release_notices"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    vendor = Column(String(32), nullable=False)
+    notice_id = Column(String(512), nullable=False)
+    title = Column(String(512), nullable=False)
+    url = Column(String(1024), nullable=False)
+    published_at = Column(DateTime, nullable=False)
+    effective_at = Column(DateTime, nullable=False)
+    revision = Column(String(64), nullable=True)
+    versions = Column(JSONB, nullable=False)
+    editions = Column(JSONB, nullable=False)
+    fixes = Column(JSONB, nullable=False)
+    digest = Column(String(64), nullable=False)
+    origin = Column(String(16), nullable=False)
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("vendor", "notice_id", name="uq_vendor_release_notices_id"),
+        CheckConstraint(
+            "origin IN ('import', 'fetch')", name="vendor_release_notices_origin_vocab"
+        ),
+        Index("ix_vendor_release_notices_effective", "vendor", "effective_at"),
+    )
+
+
+class PackageAcquisitionRevocation(Base):  # pylint: disable=too-few-public-methods
+    """A governed installation that no longer vouches for what is installed.
+
+    Written by the package scan when, after a succeeded governed run finished, it
+    observes the package at another revision or not at all. It is keyed by the
+    run (``execution_package_id``), not by the package row, so it survives the row
+    being deleted and recreated, and a later scan that finds the exact approved
+    revision again cannot restore the run's authority: only a newer successful
+    governed installation, which is a different run, can. ``observed_identity`` is
+    null when the package was absent.
+    """
+
+    __tablename__ = "package_acquisition_revocations"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    architecture = Column(String(32), nullable=True)
+    execution_package_id = Column(
+        Integer,
+        ForeignKey("patch_update_execution_host_packages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    reason = Column(String(32), nullable=False)
+    observed_identity = Column(String(300), nullable=True)
+    observed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_package_id", name="uq_package_acquisition_revocations_run"
+        ),
+        CheckConstraint(
+            "reason IN ('different_revision', 'removed')",
+            name="package_acquisition_revocations_reason_vocab",
+        ),
+        Index("ix_package_acquisition_revocations_system", "system_id"),
+    )
+
+
+class CveHostMatch(Base):  # pylint: disable=too-few-public-methods
+    """What a published CVE record says about one installed package of a host.
+
+    ``state`` describes the evidence, not a vendor verdict: ``in_range`` (the
+    installed version is inside an affected range of the record), ``out_of_range``,
+    ``unknown`` (identity or comparison not credible) or ``superseded`` (a
+    distribution verdict for this exact installed build exists and wins).
+    ``evidence`` carries the upstream revision, the matched identity, the range
+    comparison and the missing evidence.
+    """
+
+    __tablename__ = "cve_host_matches"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    record_id = Column(
+        Integer, ForeignKey("cve_records.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    installed_version = Column(String(255), nullable=True)
+    state = Column(String(16), nullable=False)
+    reason = Column(String(255), nullable=True)
+    evidence = Column(JSONB, nullable=True)
+    record_revision = Column(String(64), nullable=True)
+    evaluated_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    record = relationship("CveRecord", foreign_keys=[record_id])
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "record_id",
+            "package_name",
+            "package_arch",
+            name="uq_cve_host_matches_target",
+        ),
+        CheckConstraint(
+            "state IN ('in_range', 'out_of_range', 'unknown', 'superseded')",
+            name="cve_host_matches_state_vocab",
+        ),
+        Index("ix_cve_host_matches_system_state", "system_id", "state"),
+        Index("ix_cve_host_matches_record", "record_id"),
+    )
+
+
+class PatchFindingTimeline(Base):  # pylint: disable=too-few-public-methods
+    """Praxis's own observations about one finding on one host.
+
+    ``finding_key`` is the exact CVE identifier, or an advisory marker for an
+    advisory that names no CVE. Every time is when Praxis observed something, not
+    a vendor or publisher date. A row is one package and architecture; the
+    host-and-CVE earliest detection and earliest fix are the minimums across the
+    host's rows for that CVE and are never moved later by a second package or a
+    recurrence. On this row:
+
+    * ``first_detected_at`` is the first evaluation that found this package
+      affected (or potentially vulnerable) and is never moved.
+    * ``fix_first_available_at`` is the first fresh listing of the host's own
+      repositories that offered this package a qualifying candidate, and is
+      likewise kept for good.
+    * ``episode_started_at`` and ``episode_fix_first_available_at`` belong to the
+      current episode. A finding that stops applying is marked resolved; if it
+      applies again the episode number advances and only the episode fields are
+      taken again.
+    """
+
+    __tablename__ = "patch_finding_timelines"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    episode = Column(Integer, nullable=False, default=1, server_default="1")
+    first_detected_at = Column(DateTime, nullable=False)
+    # When the current episode began, and the first fresh listing that offered a
+    # fix during it. Both are retaken when a resolved finding returns.
+    episode_started_at = Column(DateTime, nullable=True)
+    fix_first_available_at = Column(DateTime, nullable=True)
+    fix_available_version = Column(String(255), nullable=True)
+    fix_last_observed_at = Column(DateTime, nullable=True)
+    episode_fix_first_available_at = Column(DateTime, nullable=True)
+    episode_fix_available_version = Column(String(255), nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+            name="uq_patch_finding_timelines_target",
+        ),
+        CheckConstraint("episode >= 1", name="patch_finding_timelines_episode_min"),
+        Index("ix_patch_finding_timelines_system", "system_id"),
+        Index("ix_patch_finding_timelines_key", "finding_key"),
+    )
+
+
+class PatchCveTransition(Base):  # pylint: disable=too-few-public-methods
+    """One durable change in what Praxis observes about a CVE on one host.
+
+    A row records the first time an observation became true, so the time and
+    meaning of the original transition survive later changes: the current state
+    is read from the live findings, never from this history. ``kind`` is the
+    meaning (``exposure_confirmed``, ``vendor_fix_published``,
+    ``update_available``, ``verification_pending``, ``verified_fixed``,
+    ``still_affected``); ``basis`` separates distinct occurrences of the same
+    meaning (a fixed or candidate version, a remediation run) and ``episode`` is
+    the finding's episode, so a repeated evaluation or inventory scan finds its
+    row already present and writes nothing.
+
+    ``baseline`` rows hold the state a host already had when it was first
+    observed. They are never listed or announced. ``notified_at`` is set by the
+    one dispatcher run that announced the row to operators.
+    """
+
+    __tablename__ = "patch_cve_transitions"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    kind = Column(String(24), nullable=False)
+    basis = Column(String(255), nullable=False, default="", server_default="")
+    episode = Column(Integer, nullable=False, default=1, server_default="1")
+    occurred_at = Column(DateTime, nullable=False)
+    detail = Column(JSONB, nullable=True)
+    baseline = Column(Boolean, nullable=False, default=False, server_default="false")
+    notified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "kind",
+            "basis",
+            "episode",
+            name="uq_patch_cve_transitions_occurrence",
+        ),
+        CheckConstraint(
+            "kind IN ('host_baseline', 'exposure_confirmed', "
+            "'vendor_fix_published', 'update_available', 'verification_pending', "
+            "'verified_fixed', 'still_affected')",
+            name="patch_cve_transitions_kind_vocab",
+        ),
+        CheckConstraint("episode >= 1", name="patch_cve_transitions_episode_min"),
+        Index("ix_patch_cve_transitions_key", "finding_key", "occurred_at"),
+        Index("ix_patch_cve_transitions_system", "system_id"),
+        Index(
+            "ix_patch_cve_transitions_unnotified",
+            "created_at",
+            postgresql_where=sa_text("notified_at IS NULL AND baseline = false"),
+        ),
+    )
+
+
+class PatchFindingReview(Base):  # pylint: disable=too-few-public-methods
+    """An operator's reasoned review of one potential match.
+
+    A review annotates the finding and never decides it: it cannot mark a
+    package fixed, change the verdict, or authorize remediation. It is scoped to
+    the evidence it was written against: ``evidence_fingerprint`` holds the
+    installed package identity, the record and advisory revisions and the host's
+    distribution at that time, and the review reopens when any of them changes.
+    """
+
+    __tablename__ = "patch_finding_reviews"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    decision = Column(String(24), nullable=False)
+    reason = Column(Text, nullable=False)
+    evidence_fingerprint = Column(JSONB, nullable=False)
+    reviewed_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    reviewer_username = Column(String(150), nullable=True)
+    reviewed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+            name="uq_patch_finding_reviews_target",
+        ),
+        CheckConstraint(
+            "decision IN ('likely_affected', 'likely_not_affected', "
+            "'needs_investigation')",
+            name="patch_finding_reviews_decision_vocab",
+        ),
+        Index("ix_patch_finding_reviews_system", "system_id"),
+    )
+
+
+class PatchFindingReviewEvent(Base):  # pylint: disable=too-few-public-methods
+    """Append-only record of every review submitted for a potential match.
+
+    ``PatchFindingReview`` holds the current review for a finding; this table
+    keeps each decision, its reason and the evidence fingerprint it was bound to,
+    so replacing a review never discards what an earlier reviewer decided.
+    Rows are never updated or deleted by the application.
+    """
+
+    __tablename__ = "patch_finding_review_events"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False)
+    package_name = Column(String(255), nullable=False)
+    package_arch = Column(String(32), nullable=False, default="", server_default="")
+    decision = Column(String(24), nullable=False)
+    reason = Column(Text, nullable=False)
+    evidence_fingerprint = Column(JSONB, nullable=False)
+    evidence_basis = Column(String(64), nullable=False)
+    supersedes_event_id = Column(Integer, nullable=True)
+    reviewed_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    reviewer_username = Column(String(150), nullable=True)
+    reviewed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('likely_affected', 'likely_not_affected', "
+            "'needs_investigation')",
+            name="patch_finding_review_events_decision_vocab",
+        ),
+        Index(
+            "ix_patch_finding_review_events_target",
+            "system_id",
+            "finding_key",
+            "package_name",
+            "package_arch",
+        ),
+    )
+
+
+REMEDIATION_ACTIVE_STATUSES = (
+    "staged",
+    "awaiting_approval",
+    "approved",
+    "in_progress",
+    "verifying",
+    "held",
+)
+REMEDIATION_STATUSES = REMEDIATION_ACTIVE_STATUSES + (
+    "verified_fixed",
+    "still_affected",
+    "failed",
+    "canceled",
+    "superseded",
+)
+
+
+class PatchRemediationRule(Base):  # pylint: disable=too-few-public-methods
+    """An operator-enabled rule that remediates matching findings.
+
+    A rule selects findings (criteria) on hosts (fleet scope selector) and
+    either stages a plan for review (``mode='stage'``) or dispatches it
+    automatically when the effective policy and approval allow
+    (``mode='dispatch'``). A rule carries no policy of its own: every host
+    keeps the effective patch policy that governs approval, rings, windows,
+    failure limits and reboots. Rules are created disabled; enabling one
+    requires a current preview of its matches.
+    """
+
+    __tablename__ = "patch_remediation_rules"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    name = Column(String(128), nullable=False)
+    description = Column(Text, nullable=True)
+    enabled = Column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
+    mode = Column(String(16), nullable=False, default="stage", server_default="stage")
+    scope_kind = Column(String(16), nullable=False, default="all")
+    scope_id = Column(Integer, nullable=True)
+    criteria = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    created_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    updated_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    enabled_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    enabled_at = Column(DateTime, nullable=True)
+    disabled_at = Column(DateTime, nullable=True)
+    last_evaluated_at = Column(DateTime, nullable=True)
+    last_evaluation = Column(JSONB, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uq_patch_remediation_rules_name"),
+        CheckConstraint(
+            "mode IN ('stage', 'dispatch')", name="patch_remediation_rules_mode_vocab"
+        ),
+        CheckConstraint(
+            "scope_kind IN ('all', 'system', 'group', 'smart_group')",
+            name="patch_remediation_rules_scope_kind_vocab",
+        ),
+    )
+
+
+class PatchRemediationItem(Base):  # pylint: disable=too-few-public-methods
+    """One reviewable package change on one host, and where it stands.
+
+    The unit of deduplication: at most one active item exists for a host and
+    package, whoever asked for it (an operator, or any number of overlapping
+    rules), however many times evaluation repeats, and across restarts. It
+    names the CVEs the update is expected to fix, the actor or rules behind it,
+    the plan and execution that carry it and the verification result, so the
+    audit trail can link them. Verdicts are never stored here; they stay with
+    the evaluated evidence.
+    """
+
+    __tablename__ = "patch_remediation_items"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    package_name = Column(String(255), nullable=False)
+    status = Column(String(24), nullable=False)
+    origin = Column(String(16), nullable=False)
+    rule_ids = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    actor_user_id = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    actor_username = Column(String(150), nullable=True)
+    plan_id = Column(
+        Integer, ForeignKey("patch_update_plans.id", ondelete="SET NULL"), nullable=True
+    )
+    plan_host_id = Column(
+        Integer,
+        ForeignKey("patch_update_plan_hosts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    execution_id = Column(
+        Integer,
+        ForeignKey("patch_update_executions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    installed_version = Column(String(255), nullable=True)
+    candidate_version = Column(String(255), nullable=True)
+    cves = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    rationale = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    waiting = Column(JSONB, nullable=True)
+    verification = Column(JSONB, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_evaluated_at = Column(DateTime, nullable=True)
+    reconcile_checked_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('staged', 'awaiting_approval', 'approved', 'in_progress', "
+            "'verifying', 'held', 'verified_fixed', 'still_affected', 'failed', "
+            "'canceled', 'superseded')",
+            name="patch_remediation_items_status_vocab",
+        ),
+        CheckConstraint(
+            "origin IN ('manual', 'rule')", name="patch_remediation_items_origin_vocab"
+        ),
+        Index(
+            "uq_patch_remediation_items_active",
+            "system_id",
+            "package_name",
+            unique=True,
+            postgresql_where=sa_text(
+                "status IN ('staged', 'awaiting_approval', 'approved', "
+                "'in_progress', 'verifying', 'held')"
+            ),
+        ),
+        Index("ix_patch_remediation_items_plan", "plan_id"),
+        Index("ix_patch_remediation_items_status", "status"),
+    )
+
+
+class DirectPackageOperation(Base):  # pylint: disable=too-few-public-methods
+    """One accepted direct or bulk package update request.
+
+    The work itself is carried by ordinary patch plans, whose ids are in
+    ``plan_ids``. ``request`` and ``hosts`` freeze what was asked for and what
+    the caller was shown, including hosts for which no work was planned.
+    Progress, approval and reboot state are read from the plans and never copied
+    here.
+    """
+
+    __tablename__ = "direct_package_operations"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    requested_by = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    requested_username = Column(String(150), nullable=True)
+    actor_ip = Column(String(64), nullable=True)
+    request_digest = Column(String(64), nullable=False)
+    request = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    hosts = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    plan_ids = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class DirectPackageRequestKey(Base):  # pylint: disable=too-few-public-methods
+    """The operation that answered one caller's request key. A submission that
+    joined work already open has its own, so its caller can find that work even
+    when the response was lost."""
+
+    __tablename__ = "direct_package_request_keys"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    requested_by = Column(
+        Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    request_key = Column(String(64), nullable=False)
+    request_digest = Column(String(64), nullable=False)
+    operation_id = Column(
+        Integer,
+        ForeignKey("direct_package_operations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "requested_by",
+            "request_key",
+            name="uq_direct_package_request_keys_caller_key",
+        ),
+    )
+
+
+class DirectPackageAuditOutbox(Base):  # pylint: disable=too-few-public-methods
+    """An audit event of a direct update, stored with the state change it
+    describes and removed in the transaction that writes it to the audit log."""
+
+    __tablename__ = "direct_package_audit_outbox"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    operation_id = Column(
+        Integer,
+        ForeignKey("direct_package_operations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    event = Column(JSONB, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
 
 
@@ -1890,6 +3007,10 @@ class PatchUpdatePlan(Base):  # pylint: disable=too-few-public-methods
     request_snapshot = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # The reboot window, by id and definition, that approval of the plan covers.
+    # Null where the plan has none or its approval did not record it; no reboot
+    # is sent on the strength of such a plan.
+    approval_reboot_window = Column(JSONB(none_as_null=True), nullable=True)
     block_reasons = Column(
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
@@ -2419,6 +3540,10 @@ class PatchUpdateExecutionHost(Base):  # pylint: disable=too-few-public-methods
     error_details = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # What the dispatcher is about to submit, committed with the claim and
+    # before the remote call. Present on a host that never finished means a
+    # mutation may have happened.
+    mutation_intent = Column(JSONB, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -2621,6 +3746,22 @@ class PatchUpdateExecutionReboot(Base):  # pylint: disable=too-few-public-method
     verification_details = Column(
         JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
+    # Reboot commands claimed for sending and verification probes run over the
+    # row's whole life, including those before an operator reset.
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    verification_attempt_count = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Until the deadline an unanswered or unproven verification is tried again.
+    verification_deadline_at = Column(DateTime, nullable=True)
+    next_verification_at = Column(DateTime, nullable=True)
+    # When the background worker last considered the row, so held rows take
+    # turns and never starve the rows behind them.
+    last_automation_at = Column(DateTime, nullable=True)
+    # Bounded, ordered record of sends, verifications and operator actions.
+    history = Column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -2671,6 +3812,85 @@ class PatchUpdateExecutionReboot(Base):  # pylint: disable=too-few-public-method
             "ix_patch_update_execution_reboots_plan",
             "plan_id_snapshot",
         ),
+        Index(
+            "ix_patch_update_execution_reboots_state_due",
+            "state",
+            "scheduled_for_at",
+        ),
+    )
+
+
+class PatchRebootBatchControl(Base):  # pylint: disable=too-few-public-methods
+    """Pause or cancellation of one execution's pending reboots. An execution
+    with no row is active."""
+
+    __tablename__ = "patch_reboot_batch_controls"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    execution_id = Column(
+        Integer,
+        ForeignKey("patch_update_executions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    state = Column(String(16), nullable=False)
+    source = Column(String(16), nullable=False)
+    reason = Column(Text, nullable=False)
+    actor_user_id = Column(
+        Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_username = Column(String(255), nullable=True)
+    # The attempts, by row id, whose verdicts an operator accepted when
+    # resuming, so the same ones do not pause the batch again.
+    acknowledged_attempts = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    details = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    changed_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("execution_id", name="uq_patch_reboot_batch_controls_exec"),
+        CheckConstraint(
+            "state IN ('active', 'paused', 'canceled')",
+            name="patch_reboot_batch_controls_state_vocab",
+        ),
+        CheckConstraint(
+            "source IN ('operator', 'threshold')",
+            name="patch_reboot_batch_controls_source_vocab",
+        ),
+    )
+
+
+class PatchRebootWorkerStatus(Base):  # pylint: disable=too-few-public-methods
+    """Health of one part of the background reboot worker, shared by every
+    backend process."""
+
+    __tablename__ = "patch_reboot_worker_status"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    name = Column(String(32), nullable=False)
+    last_started_at = Column(DateTime, nullable=True)
+    last_succeeded_at = Column(DateTime, nullable=True)
+    last_failed_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    consecutive_failures = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_report = Column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uq_patch_reboot_worker_status_name"),
     )
 
 
@@ -3353,11 +4573,175 @@ class Notification(Base):  # pylint: disable=too-few-public-methods
     is_read = Column(Boolean, default=False)
     user_id = Column(Integer, ForeignKey("user.id"), nullable=True)  # null = all users
     related_job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
+    # A notification about fleet state points at its notice. Its text is then
+    # projected for the reader's current fleet scope each time it is read, so what
+    # is stored names no host, count or CVE.
+    notice_id = Column(
+        Integer,
+        ForeignKey("operator_notices.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
     user = relationship("User")
     job = relationship("Job")
+
+
+class OperatorNotice(Base):  # pylint: disable=too-few-public-methods
+    """One announcement about fleet state, shared by every operator it reaches.
+
+    ``kind`` is ``cve`` (a batch of CVE status changes) or ``feed`` (an advisory
+    feed going stale or recovering). The hosts it concerns are rows of
+    ``OperatorNoticeHost``; each operator's notification points here and is read
+    through the operator's current fleet scope, so a revoked or expired grant
+    stops showing it. ``dedupe_key`` makes creating the same announcement twice a
+    no-op. External delivery is tracked per channel in ``OperatorNoticeDelivery``;
+    ``fanned_out_at`` is set once those rows exist.
+    """
+
+    __tablename__ = "operator_notices"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    kind = Column(String(16), nullable=False)
+    event_type = Column(String(50), nullable=False)
+    dedupe_key = Column(String(255), nullable=False)
+    source_kind = Column(String(32), nullable=True)
+    payload = Column(JSONB, nullable=True)
+    # Set once the external channels it concerns were recorded as deliveries.
+    fanned_out_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_operator_notices_dedupe"),
+        CheckConstraint("kind IN ('cve', 'feed')", name="operator_notices_kind_vocab"),
+        Index(
+            "ix_operator_notices_unfanned",
+            "created_at",
+            postgresql_where=sa_text("fanned_out_at IS NULL"),
+        ),
+    )
+
+
+class OperatorNoticeDelivery(Base):  # pylint: disable=too-few-public-methods
+    """One external channel's delivery of one operator notice.
+
+    The unique key (notice, channel) makes recording a delivery idempotent. A
+    worker owns a delivery only while it holds an unexpired claim
+    (``claimed_at``), so two workers never send the same one. ``alert_history_id``
+    is the channel's own delivery record, whose retries are per channel; a
+    delivery is ``handed_off`` once that record exists and was attempted.
+    """
+
+    __tablename__ = "operator_notice_deliveries"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notice_id = Column(
+        Integer, ForeignKey("operator_notices.id", ondelete="CASCADE"), nullable=False
+    )
+    alert_config_id = Column(
+        Integer, ForeignKey("alert_configs.id", ondelete="CASCADE"), nullable=False
+    )
+    state = Column(String(16), nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    claimed_at = Column(DateTime, nullable=True)
+    # Fencing token of the current claim: new on every claim, so a worker whose
+    # lease was taken over cannot send or finish under the new owner's claim.
+    claim_token = Column(String(36), nullable=True)
+    last_error = Column(String(255), nullable=True)
+    alert_history_id = Column(
+        Integer, ForeignKey("alert_history.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "notice_id", "alert_config_id", name="uq_operator_notice_deliveries"
+        ),
+        CheckConstraint(
+            "state IN ('pending', 'in_flight', 'handed_off', 'abandoned')",
+            name="operator_notice_deliveries_state_vocab",
+        ),
+        Index(
+            "ix_operator_notice_deliveries_open",
+            "state",
+            "claimed_at",
+            postgresql_where=sa_text("state IN ('pending', 'in_flight')"),
+        ),
+    )
+
+
+class OperatorNoticeHost(Base):  # pylint: disable=too-few-public-methods
+    """A host (and, for a CVE notice, a CVE) an operator notice concerns."""
+
+    __tablename__ = "operator_notice_hosts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notice_id = Column(
+        Integer, ForeignKey("operator_notices.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_key = Column(String(160), nullable=False, default="", server_default="")
+    system_id = Column(
+        Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "notice_id", "finding_key", "system_id", name="uq_operator_notice_hosts"
+        ),
+        Index("ix_operator_notice_hosts_system", "system_id"),
+    )
+
+
+class AdvisoryFeedOutage(Base):  # pylint: disable=too-few-public-methods
+    """One stretch during which an enabled feed was stale.
+
+    ``started_at`` is when the stale transition was recorded and
+    ``last_success_at`` the source's last success then. ``notified_at`` is
+    when operators were told, and ``closed_at`` when the outage ended, with
+    ``closed_by`` saying how: ``recovered`` (operators told), or silently when the
+    feed was switched off, restored while offline, or recovered before anyone was
+    told. A recovery is announced only for an outage operators were told about.
+    """
+
+    __tablename__ = "advisory_feed_outages"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_kind = Column(String(32), nullable=False)
+    started_at = Column(DateTime, nullable=False)
+    # The source's last successful refresh when the outage began. A recovery
+    # needs a success newer than this: a longer interval makes a source read as
+    # fresh again without new data, and that is not a recovery.
+    last_success_at = Column(DateTime, nullable=True)
+    notified_at = Column(DateTime, nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    closed_by = Column(String(16), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "source_kind", "started_at", name="uq_advisory_feed_outages_start"
+        ),
+        CheckConstraint(
+            "closed_by IS NULL OR closed_by IN ('recovered', 'disabled', "
+            "'offline', 'unannounced', 'superseded')",
+            name="advisory_feed_outages_closed_by_vocab",
+        ),
+    )
 
 
 class NotificationPreference(Base):  # pylint: disable=too-few-public-methods

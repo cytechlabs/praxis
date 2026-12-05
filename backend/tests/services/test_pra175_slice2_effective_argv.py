@@ -39,6 +39,7 @@ from app.db.models import (
     Credential,
     Group,
     PatchPolicy,
+    PatchPolicyHostBinding,
     PatchRollbackDispatchHost,
     PatchRollbackDispatchHostPackage,
     PatchUpdateExecution,
@@ -51,6 +52,7 @@ from app.db.models import (
 )
 from app.services import (
     patch_execution_service,
+    patch_reboot_authority,
     patch_reboot_service,
     patch_rollback_dispatch_service,
     patch_rollback_service,
@@ -74,6 +76,7 @@ from app.services.patch_reboot_dispatch_service import (
     default_reboot_dispatch,
     dispatch_due_reboots,
 )
+from tests.helpers.reboots import make_window
 
 # ---------------------------------------------------------------------------
 # Vault stub (shared with Slice 1 tests, redefined locally for isolation)
@@ -831,13 +834,14 @@ def _seed_scheduled_reboot_row(
     db, admin_user, host_factory
 ) -> Tuple[PatchUpdateExecution, PatchUpdateExecutionReboot]:
     host = host_factory()
+    window = make_window(db, admin_user, "pra175s2-rb-window")
     pol = PatchPolicy(
         slug="pra175s2-rb-pol",
         name="pra175s2-rb-pol",
         scope_kind="full",
         scope_packages=[],
         reboot_policy="always",
-        reboot_window_id=None,
+        reboot_window_id=window.id,
         maintenance_window_id=None,
         rollout_cadence="immediate",
         failure_policy="continue",
@@ -849,11 +853,23 @@ def _seed_scheduled_reboot_row(
     )
     db.add(pol)
     db.flush()
+    db.add(
+        PatchPolicyHostBinding(
+            policy_id=pol.id, system_id=host.id, created_by=admin_user.id
+        )
+    )
+    scope = {
+        "id": pol.id,
+        "slug": pol.slug,
+        "name": pol.name,
+        "reboot_policy": "always",
+        "reboot_window_id": window.id,
+    }
     plan = PatchUpdatePlan(
         policy_id=pol.id,
         name="plan-pra175s2-reboot",
         state=patch_update_plan_service.PLAN_STATE_APPROVED,
-        policy_snapshot={"id": pol.id, "slug": pol.slug, "name": pol.name},
+        policy_snapshot=scope,
         ring_sequence_snapshot=[],
         request_snapshot={},
         block_reasons=[],
@@ -861,6 +877,7 @@ def _seed_scheduled_reboot_row(
     )
     db.add(plan)
     db.flush()
+    plan.approval_reboot_window = patch_reboot_authority.window_to_approve(db, plan)
     plan_host = PatchUpdatePlanHost(
         plan_id=plan.id,
         system_id=host.id,
@@ -914,6 +931,7 @@ def _seed_scheduled_reboot_row(
         wave_index=0,
         state=patch_reboot_service.REBOOT_STATE_SCHEDULED,
         reboot_policy_snapshot="always",
+        reboot_window_id_snapshot=window.id,
         decision_code="policy_always",
         scheduled_for_at=now,
     )

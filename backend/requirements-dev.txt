@@ -1,0 +1,22 @@
+# Backend development, test and lint tooling. Not installed in the production
+# image. Includes the runtime set so one install gives a working development
+# environment:
+#
+#   pip install -r requirements-dev.txt && pip install -e .
+#
+# Versions are pinned exactly as they were when these tools shared a file with
+# the runtime dependencies; CI and the release test gate install from here.
+-r requirements.txt
+
+# Testing
+pytest==9.1.1
+# pytest-asyncio 0.23.x caps pytest below 9, so the runner bump carries this
+# plugin with it.
+pytest-asyncio==1.4.0
+# Integration tests spawn disposable SSH containers through the Docker SDK.
+docker==7.2.0
+
+# Code Quality
+black==26.5.1
+pylint==3.0.3
+isort==5.13.2

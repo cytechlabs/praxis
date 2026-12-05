@@ -1,0 +1,3 @@
+vendorapp	1.0.0-1	install ok installed	amd64
+vendorlib	1.0.0-1	install ok installed	amd64
+vendorlib	1.0.0-1	install ok installed	i386

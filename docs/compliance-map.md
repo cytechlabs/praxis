@@ -99,7 +99,7 @@ Frameworks covered:
 
 ## Remediation workflow as compliance evidence
 
-Praxis records a structured remediation workflow on top of compliance evidence: a failing evidence row can become a tracked remediation request, that request can be approved or rejected by a separate operator, an approved request can produce a structured plan preview, the plan can be explicitly acknowledged, and the read layer exposes a `ready_for_execution` gate. The whole workflow is **non-executing**: no host mutation, no command dispatch, no approval auto-execution. See [`remediation-workflow.md`](remediation-workflow.md) for the operator-facing walkthrough; see [`audit-schema.md`](audit-schema.md) for the wire format.
+Praxis records a structured remediation workflow on top of compliance evidence: a failing evidence row can become a tracked remediation request, that request can be approved or rejected by a separate operator, an approved request can produce a structured plan preview, the plan can be explicitly acknowledged, and the read layer exposes a `ready_for_execution` gate. Approving and acknowledging never touch a host. An administrator can then dispatch one package change per execution attempt through the governed patch transport, with the gate checked again at dispatch; nothing executes automatically after approval. See [`remediation-workflow.md`](remediation-workflow.md) for the operator-facing walkthrough; see [`audit-schema.md`](audit-schema.md) for the wire format.
 
 The workflow produces audit-trail evidence for the control families below. All events fire via the same `safe_emit` pipeline as the rest of the schema; consumers should not need a new sink configuration.
 
@@ -130,9 +130,9 @@ The workflow produces audit-trail evidence for the control families below. All e
 
 ### Limitations specific to the remediation workflow
 
-- The remediation workflow is **non-executing**: the audit trail proves intent and approval, not execution outcome. Pair it with your own change records when a control asks for proof that the fix was applied.
+- Approval and acknowledgement are non-executing: they prove intent and authorization. A dispatched attempt records that the package manager exited cleanly or failed, with a stable reason, but a successful dispatch does not by itself prove the check now passes. The next compliance evaluation does. Pair the trail with your own change records when a control asks for proof that the fix was applied.
 - Plans for `file_*`, `command_*`, and `fact_*` check kinds resolve to `*_review_required` previews because Praxis does not currently store the source content or operator-defined remediation steps needed to automate them. Auditors should treat those plans as documented operator intent, not as automated controls.
-- `ready_for_execution=true` indicates a plan has cleared every metadata gate (current + acknowledged + not stale + executable plan kind + approved request) but does not by itself prove remediation occurred, only that the operator authorized it.
+- `ready_for_execution=true` indicates a plan has cleared every metadata gate (current + acknowledged + not stale + executable plan kind + approved request) but does not by itself prove remediation occurred, only that an attempt may be created and dispatched.
 
 ---
 

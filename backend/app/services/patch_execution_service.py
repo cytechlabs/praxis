@@ -175,6 +175,7 @@ START_REFUSAL_APPROVAL_REQUIRED = "approval_required_not_satisfied"
 START_REFUSAL_NO_HOSTS = "no_materializable_hosts"
 START_REFUSAL_FUTURE_SCHEDULE = "scheduled_start_at_in_future"
 START_REFUSAL_ACTIVE_EXECUTION_EXISTS = "active_execution_exists"
+START_REFUSAL_DIRECT_ALREADY_EXECUTED = "direct_update_already_executed"
 # Deliberately the same token as the per-host skip reason above: both mean
 # "there is no selected package work here". The per-host code annotates one
 # skipped host inside a mixed run; this one refuses a run whose every host
@@ -287,6 +288,28 @@ def _normalize_failure_threshold(value: Optional[int]) -> Optional[int]:
             "failure_threshold_percent must be between 0 and 100 inclusive"
         )
     return value
+
+
+def _refuse_direct_override(
+    confirmed: Dict[str, Any],
+    max_parallel: Optional[int],
+    failure_threshold: Optional[int],
+) -> None:
+    """A direct update runs under the limits it was confirmed with. A start may
+    restate them and may not change them."""
+    for name, requested, frozen in (
+        ("max_parallel_per_wave", max_parallel, confirmed["max_parallel"]),
+        (
+            "failure_threshold_percent",
+            failure_threshold,
+            confirmed.get("failure_threshold_percent"),
+        ),
+    ):
+        if requested is not None and requested != frozen:
+            raise PatchUpdateExecutionError(
+                f"{name} cannot be overridden for a direct update: it was "
+                f"confirmed as {frozen if frozen is not None else 'unset'}"
+            )
 
 
 def _selected_package_counts(db: Session, plan_host_ids: List[int]) -> Dict[int, int]:
@@ -733,6 +756,19 @@ def _evaluate_start_gate(
             },
         }
 
+    if (plan.request_snapshot or {}).get("direct_update") is not None:
+        earlier = (
+            db.query(PatchUpdateExecution.id)
+            .filter(PatchUpdateExecution.plan_id == plan.id)
+            .first()
+        )
+        if earlier is not None:
+            return {
+                "code": START_REFUSAL_DIRECT_ALREADY_EXECUTED,
+                "details": {"execution_id": earlier[0]},
+                "message": "a direct update runs once; submit a new direct update",
+            }
+
     return None
 
 
@@ -939,6 +975,13 @@ def start_execution(
     )
 
     policy_snapshot = dict(plan.policy_snapshot or {})
+    direct = (plan.request_snapshot or {}).get("direct_update")
+    if direct is not None:
+        _refuse_direct_override(
+            direct, max_parallel_per_wave, failure_threshold_percent
+        )
+        max_parallel_per_wave = direct["max_parallel"]
+        failure_threshold_percent = direct.get("failure_threshold_percent")
     resolved_max_parallel = _normalize_max_parallel(
         max_parallel_per_wave, policy_snapshot
     )
@@ -948,13 +991,17 @@ def start_execution(
         "max_parallel_per_wave": resolved_max_parallel,
         "failure_threshold_percent": resolved_threshold,
         "max_parallel_source": (
-            "request"
-            if max_parallel_per_wave is not None
+            "direct_update"
+            if direct is not None
             else (
-                "policy_snapshot"
-                if policy_snapshot.get("max_parallel_per_wave")
-                or policy_snapshot.get("concurrency")
-                else "default"
+                "request"
+                if max_parallel_per_wave is not None
+                else (
+                    "policy_snapshot"
+                    if policy_snapshot.get("max_parallel_per_wave")
+                    or policy_snapshot.get("concurrency")
+                    else "default"
+                )
             )
         ),
         "scheduled_start_at": (
@@ -1209,8 +1256,14 @@ def cancel_execution(
     # retroactively roll back the cancel. Lazy import to avoid a
     # circular reference (patch_reboot_service imports vocab constants
     # from this module).
-    from . import patch_reboot_service
+    from . import patch_cve_changes_service, patch_reboot_service
 
+    # Hosts that finished before the cancel still await verification.
+    try:
+        patch_cve_changes_service.record_execution(db, execution.id)
+    except Exception:  # pylint: disable=broad-except
+        db.rollback()
+        logger.exception("could not record CVE status for execution %s", execution.id)
     patch_reboot_service.auto_reconcile_on_terminal(
         db,
         execution.id,

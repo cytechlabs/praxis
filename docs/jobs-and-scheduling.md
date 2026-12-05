@@ -25,6 +25,8 @@ A **Job** is a defined unit of work that runs against one or more systems. Every
 
 Toggle `is_recurring` off and the job becomes a one-shot queued for immediate run when you click **Save**.
 
+Reboots queued by patch update plans are not jobs. A background worker sends and verifies them inside the policy's reboot window; see [reboot scheduling](patch-workflows.md#reboot-scheduling).
+
 > **For OS patching, prefer the patch lifecycle over raw update jobs.** Ad-hoc update jobs run immediately against their target. Staged rings/waves, approvals, reboot control, and rollback come from **Patch Policies** and **Update Plans** - which bind the **Maintenance Windows** you define here. See the **Patch Workflows** help entry.
 
 ### Targeting

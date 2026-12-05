@@ -308,13 +308,20 @@ def _resolve_probe(
     return _impl
 
 
+@dataclass(frozen=True)
+class _Actor:
+    """Identity attached to every audit event a verify batch emits."""
+
+    user_id: int
+    username: Optional[str]
+    ip: Optional[str]
+
+
 def _emit_host_verified_audit(
     *,
     run: PatchRollbackDispatchRun,
     host_row: PatchRollbackDispatchHost,
-    actor_user_id: int,
-    actor_username: Optional[str],
-    actor_ip: Optional[str],
+    actor: _Actor,
     extra: Dict[str, Any],
 ) -> None:
     context: Dict[str, Any] = {
@@ -329,9 +336,9 @@ def _emit_host_verified_audit(
     safe_emit(
         action=AUDIT_ROLLBACK_HOST_VERIFIED,
         outcome="success",
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
+        actor_user_id=actor.user_id,
+        actor_username=actor.username,
+        actor_ip=actor.ip,
         target_system_id=host_row.system_id_snapshot,
         target_kind="patch_rollback_dispatch_host",
         target_id=str(host_row.id),
@@ -342,9 +349,7 @@ def _emit_host_verified_audit(
 def _emit_verification_complete_audit(
     *,
     run: PatchRollbackDispatchRun,
-    actor_user_id: int,
-    actor_username: Optional[str],
-    actor_ip: Optional[str],
+    actor: _Actor,
     extra: Dict[str, Any],
 ) -> None:
     context: Dict[str, Any] = {
@@ -355,9 +360,9 @@ def _emit_verification_complete_audit(
     safe_emit(
         action=AUDIT_ROLLBACK_VERIFICATION_COMPLETE,
         outcome="success",
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
+        actor_user_id=actor.user_id,
+        actor_username=actor.username,
+        actor_ip=actor.ip,
         target_kind="patch_rollback_dispatch_run",
         target_id=str(run.id),
         context=context,
@@ -481,6 +486,266 @@ def _record_package_history(
     return True
 
 
+def _host_outcome(
+    host: PatchRollbackDispatchHost,
+    *,
+    reachable: bool,
+    verified_package_count: int,
+    package_history_written_count: int,
+    reason: Optional[str],
+) -> Dict[str, Any]:
+    return {
+        "rollback_dispatch_host_id": host.id,
+        "system_id": host.system_id_snapshot,
+        "reachable": reachable,
+        "verified_package_count": verified_package_count,
+        "package_history_written_count": package_history_written_count,
+        "reason": reason,
+    }
+
+
+def _finalize_verification(
+    db: Session,
+    run: PatchRollbackDispatchRun,
+    summary: RollbackVerifyBatchSummary,
+    actor: _Actor,
+    current_now: datetime,
+) -> None:
+    """Record whether the run is fully verified and emit the completion
+    event the first time it is. The ``progress_summary`` marker is
+    committed before the event is emitted, so a repeat batch never
+    emits it again."""
+    complete = _verification_is_complete(db, run.id)
+    summary.verification_complete = complete
+    if not complete or (run.progress_summary or {}).get(
+        "verification_complete_emitted"
+    ):
+        return
+    run.progress_summary = {
+        **(run.progress_summary or {}),
+        "verification_complete_emitted": True,
+        "verification_complete_at": utc_iso(current_now),
+    }
+    db.commit()
+    db.refresh(run)
+    _emit_verification_complete_audit(
+        run=run,
+        actor=actor,
+        extra={"completed_at": utc_iso(current_now)},
+    )
+
+
+def _refuse_host(
+    db: Session,
+    run: PatchRollbackDispatchRun,
+    host: PatchRollbackDispatchHost,
+    summary: RollbackVerifyBatchSummary,
+    actor: _Actor,
+    *,
+    refusal: Dict[str, Any],
+    outcome_reason: Optional[str],
+    audit_extra: Dict[str, Any],
+) -> None:
+    """Persist a ``verification_refusal`` on the host, then report the
+    host as unreachable in the batch summary and the audit trail."""
+    host.error_details = {
+        **(host.error_details or {}),
+        "verification_refusal": refusal,
+    }
+    db.flush()
+    db.commit()
+    summary.unreachable_host_count += 1
+    summary.host_outcomes.append(
+        _host_outcome(
+            host,
+            reachable=False,
+            verified_package_count=0,
+            package_history_written_count=0,
+            reason=outcome_reason,
+        )
+    )
+    _emit_host_verified_audit(
+        run=run,
+        host_row=host,
+        actor=actor,
+        extra={"reachable": False, "reason": outcome_reason, **audit_extra},
+    )
+
+
+def _run_probe(
+    probe: RollbackPackageProbeCallable,
+    host: PatchRollbackDispatchHost,
+    system: System,
+    package_names: List[str],
+) -> RollbackPackageProbeResult:
+    """Call the probe; an exception becomes an unreachable result."""
+    try:
+        return probe(system, package_names)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("rollback verify probe raised for host=%d: %s", host.id, exc)
+        return RollbackPackageProbeResult(
+            reachable=False,
+            reason=VERIFY_REASON_TRANSPORT_ERROR,
+            error=str(exc),
+        )
+
+
+def _apply_observation(
+    db: Session,
+    host: PatchRollbackDispatchHost,
+    pkg: PatchRollbackDispatchHostPackage,
+    observed: Optional[str],
+    *,
+    actor_user_id: int,
+    now: datetime,
+) -> bool:
+    """Record one observed version on a package row and write its
+    ``PackageHistory`` row. Returns True when history was written.
+
+    ``verified_at`` is the explicit "this row has been verified" marker.
+    NULL means not yet verified; non-null means the verifier observed
+    the host at that moment and ``installed_version_after`` is
+    authoritative, including ``None`` for "host reports the package is
+    not installed"."""
+    pkg.installed_version_after = observed
+    pkg.verified_at = now
+    pkg.details = {
+        **(pkg.details or {}),
+        "verification": {
+            "observed_version": observed,
+            "verified_at": utc_iso(now),
+        },
+    }
+    return _record_package_history(
+        db,
+        host_row=host,
+        package_row=pkg,
+        observed_version=observed,
+        actor_user_id=actor_user_id,
+        now=now,
+    )
+
+
+def _record_host_observations(
+    db: Session,
+    run: PatchRollbackDispatchRun,
+    host: PatchRollbackDispatchHost,
+    summary: RollbackVerifyBatchSummary,
+    actor: _Actor,
+    *,
+    pending_packages: List[PatchRollbackDispatchHostPackage],
+    probe_result: RollbackPackageProbeResult,
+    now: datetime,
+) -> None:
+    """Write a reachable host's observations, clear any stale refusal,
+    commit, then report the host as verified."""
+    verified_count = 0
+    history_count = 0
+    for pkg in pending_packages:
+        observed = probe_result.observed_versions.get(pkg.package_name)
+        verified_count += 1
+        if _apply_observation(
+            db,
+            host,
+            pkg,
+            observed,
+            actor_user_id=actor.user_id,
+            now=now,
+        ):
+            history_count += 1
+    # A transient probe failure followed by a successful re-verify must
+    # not leave a stale refusal block on the host.
+    if host_refusal_already_recorded(host):
+        new_details = dict(host.error_details or {})
+        new_details.pop("verification_refusal", None)
+        host.error_details = new_details
+    db.flush()
+    db.commit()
+    summary.reachable_host_count += 1
+    summary.host_outcomes.append(
+        _host_outcome(
+            host,
+            reachable=True,
+            verified_package_count=verified_count,
+            package_history_written_count=history_count,
+            reason=None,
+        )
+    )
+    _emit_host_verified_audit(
+        run=run,
+        host_row=host,
+        actor=actor,
+        extra={
+            "reachable": True,
+            "verified_package_count": verified_count,
+            "package_history_written_count": history_count,
+        },
+    )
+
+
+def _verify_host(
+    db: Session,
+    run: PatchRollbackDispatchRun,
+    host: PatchRollbackDispatchHost,
+    summary: RollbackVerifyBatchSummary,
+    actor: _Actor,
+    *,
+    probe: RollbackPackageProbeCallable,
+    now: datetime,
+) -> None:
+    """Verify one due host: refuse it when its system is gone or the
+    probe cannot reach it, otherwise record the observed versions."""
+    pending_packages = _packages_pending_verification(db, host.id)
+    system = _resolve_system(db, host.system_id_snapshot)
+
+    if system is None:
+        _refuse_host(
+            db,
+            run,
+            host,
+            summary,
+            actor,
+            refusal={
+                "reason": VERIFY_REASON_SYSTEM_DELETED,
+                "verified_at": utc_iso(now),
+            },
+            outcome_reason=VERIFY_REASON_SYSTEM_DELETED,
+            audit_extra={},
+        )
+        return
+
+    probe_result = _run_probe(
+        probe, host, system, [p.package_name for p in pending_packages]
+    )
+    if not probe_result.reachable:
+        _refuse_host(
+            db,
+            run,
+            host,
+            summary,
+            actor,
+            refusal={
+                "reason": probe_result.reason or VERIFY_REASON_TRANSPORT_UNAVAILABLE,
+                "error": probe_result.error,
+                "verified_at": utc_iso(now),
+            },
+            outcome_reason=probe_result.reason,
+            audit_extra={"error": probe_result.error},
+        )
+        return
+
+    _record_host_observations(
+        db,
+        run,
+        host,
+        summary,
+        actor,
+        pending_packages=pending_packages,
+        probe_result=probe_result,
+        now=now,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -500,7 +765,7 @@ def verify_due_rollbacks(
 
     Walks dispatch hosts whose state is ``succeeded`` or
     ``failed`` and whose package rows still have
-    ``installed_version_after IS NULL``. For each due host:
+    ``verified_at IS NULL``. For each due host:
 
     1. Resolve the System ORM row from the snapshot id. Missing
        system → record ``verification_refusal`` of
@@ -528,214 +793,29 @@ def verify_due_rollbacks(
     run = _require_run(db, run_id)
     current_now = now or datetime.utcnow()
     probe = _resolve_probe(db, probe_callable)
+    actor = _Actor(user_id=actor_user_id, username=actor_username, ip=actor_ip)
     summary = RollbackVerifyBatchSummary(rollback_dispatch_run_id=run.id)
 
     # Due hosts are those whose dispatch is terminal AND at least
-    # one package row still lacks ``installed_version_after``. A
-    # host with a prior recorded refusal IS re-tried on subsequent
-    # batches so a transient transport outage doesn't permanently
-    # disable verification — the verifier clears the refusal block
-    # on a successful re-probe (see "Clear any prior refusal"
-    # below).
+    # one package row still lacks a verification. A host with a prior
+    # recorded refusal IS re-tried on subsequent batches so a transient
+    # transport outage doesn't permanently disable verification; a
+    # successful re-probe clears the refusal block.
     due_hosts = [
         h for h in _due_hosts(db, run.id) if _packages_pending_verification(db, h.id)
     ]
     if not due_hosts:
         # Either nothing was due, OR everything is already verified
-        # / refused. Compute completion and emit if newly complete.
+        # / refused. Report completion, emitting it if newly complete.
         summary.no_due = True
-        complete = _verification_is_complete(db, run.id)
-        summary.verification_complete = complete
-        if complete and not (run.progress_summary or {}).get(
-            "verification_complete_emitted"
-        ):
-            run.progress_summary = {
-                **(run.progress_summary or {}),
-                "verification_complete_emitted": True,
-                "verification_complete_at": utc_iso(current_now),
-            }
-            db.commit()
-            db.refresh(run)
-            _emit_verification_complete_audit(
-                run=run,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
-                extra={"completed_at": utc_iso(current_now)},
-            )
+        _finalize_verification(db, run, summary, actor, current_now)
         return summary
 
     for host in due_hosts:
         summary.attempted_host_count += 1
-        pending_packages = _packages_pending_verification(db, host.id)
-        package_names = [p.package_name for p in pending_packages]
-        system = _resolve_system(db, host.system_id_snapshot)
+        _verify_host(db, run, host, summary, actor, probe=probe, now=current_now)
 
-        if system is None:
-            host.error_details = {
-                **(host.error_details or {}),
-                "verification_refusal": {
-                    "reason": VERIFY_REASON_SYSTEM_DELETED,
-                    "verified_at": utc_iso(current_now),
-                },
-            }
-            db.flush()
-            db.commit()
-            summary.unreachable_host_count += 1
-            summary.host_outcomes.append(
-                {
-                    "rollback_dispatch_host_id": host.id,
-                    "system_id": host.system_id_snapshot,
-                    "reachable": False,
-                    "verified_package_count": 0,
-                    "package_history_written_count": 0,
-                    "reason": VERIFY_REASON_SYSTEM_DELETED,
-                }
-            )
-            _emit_host_verified_audit(
-                run=run,
-                host_row=host,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
-                extra={
-                    "reachable": False,
-                    "reason": VERIFY_REASON_SYSTEM_DELETED,
-                },
-            )
-            continue
-
-        try:
-            probe_result = probe(system, package_names)
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning("rollback verify probe raised for host=%d: %s", host.id, exc)
-            probe_result = RollbackPackageProbeResult(
-                reachable=False,
-                reason=VERIFY_REASON_TRANSPORT_ERROR,
-                error=str(exc),
-            )
-
-        if not probe_result.reachable:
-            host.error_details = {
-                **(host.error_details or {}),
-                "verification_refusal": {
-                    "reason": probe_result.reason
-                    or VERIFY_REASON_TRANSPORT_UNAVAILABLE,
-                    "error": probe_result.error,
-                    "verified_at": utc_iso(current_now),
-                },
-            }
-            db.flush()
-            db.commit()
-            summary.unreachable_host_count += 1
-            summary.host_outcomes.append(
-                {
-                    "rollback_dispatch_host_id": host.id,
-                    "system_id": host.system_id_snapshot,
-                    "reachable": False,
-                    "verified_package_count": 0,
-                    "package_history_written_count": 0,
-                    "reason": probe_result.reason,
-                }
-            )
-            _emit_host_verified_audit(
-                run=run,
-                host_row=host,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
-                extra={
-                    "reachable": False,
-                    "reason": probe_result.reason,
-                    "error": probe_result.error,
-                },
-            )
-            continue
-
-        # Reachable: record observed versions and write PackageHistory.
-        verified_count = 0
-        history_count = 0
-        for pkg in pending_packages:
-            observed = probe_result.observed_versions.get(pkg.package_name)
-            pkg.installed_version_after = observed
-            # Slice 4a: explicit "this row has been
-            # verified" marker. NULL means "not yet verified";
-            # non-null means the verifier observed the host state at
-            # this moment, and ``installed_version_after`` is
-            # authoritative (including None = "host reports package
-            # not installed").
-            pkg.verified_at = current_now
-            pkg.details = {
-                **(pkg.details or {}),
-                "verification": {
-                    "observed_version": observed,
-                    "verified_at": utc_iso(current_now),
-                },
-            }
-            verified_count += 1
-            if _record_package_history(
-                db,
-                host_row=host,
-                package_row=pkg,
-                observed_version=observed,
-                actor_user_id=actor_user_id,
-                now=current_now,
-            ):
-                history_count += 1
-        # Clear any prior refusal so a transient probe failure
-        # followed by a successful re-verify doesn't leave a stale
-        # refusal block on the host.
-        if (host.error_details or {}).get("verification_refusal") is not None:
-            new_details = dict(host.error_details or {})
-            new_details.pop("verification_refusal", None)
-            host.error_details = new_details
-        db.flush()
-        db.commit()
-        summary.reachable_host_count += 1
-        summary.host_outcomes.append(
-            {
-                "rollback_dispatch_host_id": host.id,
-                "system_id": host.system_id_snapshot,
-                "reachable": True,
-                "verified_package_count": verified_count,
-                "package_history_written_count": history_count,
-                "reason": None,
-            }
-        )
-        _emit_host_verified_audit(
-            run=run,
-            host_row=host,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={
-                "reachable": True,
-                "verified_package_count": verified_count,
-                "package_history_written_count": history_count,
-            },
-        )
-
-    # Completion check after the batch.
-    complete = _verification_is_complete(db, run.id)
-    summary.verification_complete = complete
-    if complete and not (run.progress_summary or {}).get(
-        "verification_complete_emitted"
-    ):
-        run.progress_summary = {
-            **(run.progress_summary or {}),
-            "verification_complete_emitted": True,
-            "verification_complete_at": utc_iso(current_now),
-        }
-        db.commit()
-        db.refresh(run)
-        _emit_verification_complete_audit(
-            run=run,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
-            extra={"completed_at": utc_iso(current_now)},
-        )
-
+    _finalize_verification(db, run, summary, actor, current_now)
     return summary
 
 

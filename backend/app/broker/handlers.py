@@ -25,7 +25,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import WebSocketServerProtocol
@@ -162,7 +162,52 @@ async def tunnel_handler(
         await ws.close(code=4404, reason="unknown path")
         return
 
-    # ---------- mTLS identity ----------
+    peer = await _authenticate_tunnel_peer(ws, identity_validator, audit_emit)
+    if peer is None:
+        return
+
+    session = await _negotiate_tunnel_session(ws, *peer, audit_emit)
+    if session is None:
+        return
+
+    entry = await _register_tunnel(
+        ws,
+        peer,
+        session,
+        identity_validator=identity_validator,
+        registry=registry,
+        manager=manager,
+        last_seen_writer=last_seen_writer,
+        last_seen_throttle_seconds=last_seen_throttle_seconds,
+        audit_emit=audit_emit,
+    )
+
+    try:
+        await _run_lifecycle(
+            entry,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            heartbeat_dead_seconds=heartbeat_dead_seconds,
+            last_seen_writer=last_seen_writer,
+            last_seen_throttle_seconds=last_seen_throttle_seconds,
+            manager=manager,
+            audit_emit=audit_emit,
+            facts_writer=facts_writer,
+            revalidate_interval_seconds=revalidate_interval_seconds,
+        )
+    finally:
+        await _teardown_tunnel(entry, ws, registry, manager, audit_emit)
+
+
+async def _authenticate_tunnel_peer(
+    ws: WebSocketServerProtocol,
+    identity_validator,
+    audit_emit: AuditEmit,
+) -> Optional[Tuple[PeerIdentity, Dict[str, Any]]]:
+    """Extract and validate the peer certificate identity.
+
+    Returns ``(identity, accepted)`` on success. On any failure the socket is
+    closed, a ``TUNNEL_REJECTED`` event is emitted, and ``None`` is returned.
+    """
     identity: Optional[PeerIdentity] = None
     try:
         identity = _extract(ws)
@@ -179,7 +224,7 @@ async def tunnel_handler(
             outcome="denied",
             reason=rej.code,
         )
-        return
+        return None
     except PeerCertError as e:
         logger.warning("tunnel rejected: bad peer cert: %s", e)
         await ws.close(code=4001, reason=REJECT_BAD_CERT)
@@ -192,7 +237,7 @@ async def tunnel_handler(
             reason=REJECT_BAD_CERT,
             extra={"detail": str(e)},
         )
-        return
+        return None
     except Exception:  # pylint: disable=broad-except
         logger.exception("tunnel handler crashed during validation")
         await ws.close(code=1011, reason="internal error")
@@ -204,14 +249,27 @@ async def tunnel_handler(
             outcome="failure",
             reason="internal_error",
         )
-        return
+        return None
+    return identity, accepted
 
-    # ---------- protocol handshake ----------
+
+async def _negotiate_tunnel_session(
+    ws: WebSocketServerProtocol,
+    identity: PeerIdentity,
+    accepted: Dict[str, Any],
+    audit_emit: AuditEmit,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Read the agent's ``hello`` and answer with ``welcome``.
+
+    Returns ``(hello, welcome)``, or ``None`` when the peer disconnects or
+    sends an invalid hello (the latter closes the socket and emits a
+    ``TUNNEL_REJECTED`` event).
+    """
     try:
         raw = await ws.recv()
     except ConnectionClosed:
         logger.info("tunnel closed before hello (system_id=%s)", identity.system_id)
-        return
+        return None
 
     try:
         hello = parse_hello(raw, expected_fingerprint=identity.fingerprint_sha256)
@@ -231,7 +289,7 @@ async def tunnel_handler(
             outcome="denied",
             reason=e.code,
         )
-        return
+        return None
 
     accepted_caps = negotiate_capabilities(hello["capabilities"])
 
@@ -249,15 +307,39 @@ async def tunnel_handler(
     try:
         await ws.send(json.dumps(welcome))
     except ConnectionClosed:
-        return
+        return None
+    return hello, welcome
 
-    # ---------- registration + lifecycle loops ----------
+
+async def _register_tunnel(
+    ws: WebSocketServerProtocol,
+    peer: Tuple[PeerIdentity, Dict[str, Any]],
+    session: Tuple[Dict[str, Any], Dict[str, Any]],
+    *,
+    identity_validator,
+    registry: AgentRegistry,
+    manager: Optional[OperationManager],
+    last_seen_writer,
+    last_seen_throttle_seconds: float,
+    audit_emit: AuditEmit,
+) -> TunnelEntry:
+    """Register the negotiated session and announce it.
+
+    The newest valid tunnel for a system wins: a displaced predecessor is
+    closed, its in-flight ops are terminalised, and ``TUNNEL_REPLACED`` is
+    emitted before ``TUNNEL_CONNECTED``.
+
+    ``peer`` is the ``(identity, accepted)`` pair from authentication and
+    ``session`` the ``(hello, welcome)`` pair from the handshake.
+    """
+    identity, accepted = peer
+    hello, welcome = session
     entry = TunnelEntry(
         system_id=accepted["system_id"],
         tunnel_session_id=welcome["tunnel_session_id"],
         ws=ws,
         identity=identity,
-        capabilities=accepted_caps,
+        capabilities=welcome["accepted_capabilities"],
         agent_version=hello["agent_version"],
         authorize=_make_authorizer(identity_validator, identity),
     )
@@ -276,27 +358,12 @@ async def tunnel_handler(
         identity.system_id,
         entry.tunnel_session_id,
         hello["agent_version"],
-        accepted_caps,
+        welcome["accepted_capabilities"],
         f" (replaced session={displaced.tunnel_session_id})" if displaced else "",
     )
 
     if displaced is not None:
-        asyncio.create_task(_close_displaced(displaced))
-        if manager is not None:
-            asyncio.create_task(
-                manager.terminalize_for_session(
-                    displaced.tunnel_session_id, reason="tunnel_replaced"
-                ),
-                name=f"orphan_ops:{displaced.tunnel_session_id}",
-            )
-        emit_tunnel_event(
-            audit_emit,
-            TUNNEL_REPLACED,
-            system_id=displaced.system_id,
-            tunnel_session_id=displaced.tunnel_session_id,
-            reason="replaced",
-            extra={"replaced_by_session": entry.tunnel_session_id},
-        )
+        _retire_displaced(displaced, entry, manager, audit_emit)
 
     emit_tunnel_event(
         audit_emit,
@@ -305,45 +372,70 @@ async def tunnel_handler(
         tunnel_session_id=entry.tunnel_session_id,
         extra={"agent_version": hello["agent_version"]},
     )
+    return entry
 
-    try:
-        await _run_lifecycle(
-            entry,
-            heartbeat_interval_seconds=heartbeat_interval_seconds,
-            heartbeat_dead_seconds=heartbeat_dead_seconds,
-            last_seen_writer=last_seen_writer,
-            last_seen_throttle_seconds=last_seen_throttle_seconds,
-            manager=manager,
-            audit_emit=audit_emit,
-            facts_writer=facts_writer,
-            revalidate_interval_seconds=revalidate_interval_seconds,
+
+def _retire_displaced(
+    displaced: TunnelEntry,
+    entry: TunnelEntry,
+    manager: Optional[OperationManager],
+    audit_emit: AuditEmit,
+) -> None:
+    """Close a predecessor tunnel replaced by ``entry`` and record the event."""
+    asyncio.create_task(_close_displaced(displaced))
+    if manager is not None:
+        asyncio.create_task(
+            manager.terminalize_for_session(
+                displaced.tunnel_session_id, reason="tunnel_replaced"
+            ),
+            name=f"orphan_ops:{displaced.tunnel_session_id}",
         )
-    finally:
-        # Cleanup is scoped to OUR tunnel_session_id, never the
-        # system_id — that's the only way to avoid nuking ops belonging
-        # to a tunnel that replaced us. Safe to call even when we were
-        # already displaced; ops on the new session won't match.
-        await registry.unregister(entry.system_id, entry.tunnel_session_id)
-        if manager is not None:
-            await manager.terminalize_for_session(
-                entry.tunnel_session_id, reason="tunnel_closed"
-            )
-        if not ws.closed:
-            with contextlib.suppress(ConnectionClosed):
-                await ws.close(code=1000, reason="tunnel_done")
-        duration_ms = int((time.monotonic() - entry.connected_at_monotonic) * 1000)
-        emit_tunnel_event(
-            audit_emit,
-            TUNNEL_DISCONNECTED,
-            system_id=entry.system_id,
-            tunnel_session_id=entry.tunnel_session_id,
-            duration_ms=duration_ms,
+    emit_tunnel_event(
+        audit_emit,
+        TUNNEL_REPLACED,
+        system_id=displaced.system_id,
+        tunnel_session_id=displaced.tunnel_session_id,
+        reason="replaced",
+        extra={"replaced_by_session": entry.tunnel_session_id},
+    )
+
+
+async def _teardown_tunnel(
+    entry: TunnelEntry,
+    ws: WebSocketServerProtocol,
+    registry: AgentRegistry,
+    manager: Optional[OperationManager],
+    audit_emit: AuditEmit,
+) -> None:
+    """Release everything a finished tunnel holds, in a fixed order:
+    unregister, terminalise ops, close the socket, then emit the disconnect.
+
+    Cleanup is scoped to OUR tunnel_session_id, never the system_id: that is
+    the only way to avoid nuking ops belonging to a tunnel that replaced us.
+    It is safe to run even when we were already displaced; ops on the new
+    session will not match.
+    """
+    await registry.unregister(entry.system_id, entry.tunnel_session_id)
+    if manager is not None:
+        await manager.terminalize_for_session(
+            entry.tunnel_session_id, reason="tunnel_closed"
         )
-        logger.info(
-            "tunnel closed: system_id=%s session=%s",
-            entry.system_id,
-            entry.tunnel_session_id,
-        )
+    if not ws.closed:
+        with contextlib.suppress(ConnectionClosed):
+            await ws.close(code=1000, reason="tunnel_done")
+    duration_ms = int((time.monotonic() - entry.connected_at_monotonic) * 1000)
+    emit_tunnel_event(
+        audit_emit,
+        TUNNEL_DISCONNECTED,
+        system_id=entry.system_id,
+        tunnel_session_id=entry.tunnel_session_id,
+        duration_ms=duration_ms,
+    )
+    logger.info(
+        "tunnel closed: system_id=%s session=%s",
+        entry.system_id,
+        entry.tunnel_session_id,
+    )
 
 
 async def _reject(ws: WebSocketServerProtocol, code: str, detail: str) -> None:

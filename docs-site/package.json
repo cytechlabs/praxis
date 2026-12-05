@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@astrojs/starlight": "0.41.7",
-    "astro": "7.2.8"
+    "astro": "7.4.7"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.10",
@@ -24,5 +24,8 @@
     "playwright": "1.62.1",
     "rehype-mermaid": "3.0.0",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "katex": "^0.18.2"
   }
 }

@@ -23,33 +23,20 @@ Locked terminology (project_pra158_design_locks.md):
 
 Slice #2b ships these engines as pure functions; slice #2c plugs
 them into the fence-ordered orchestrator (sign in ``work/`` BEFORE
-``rsync work/ → live/``).
+it is published as ``live/``).
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Protocol
+from typing import Protocol
+
+from ..mirror_signing_contracts import SigningResult, containment_refusal
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class SigningResult:
-    """Outcome of a single ``SigningEngine.sign_native`` call.
-
-    ``signed_files`` is for logging only — the orchestrator records
-    which artifacts landed so a forensic ``error_text="signing failed
-    after writing X"`` is possible. Engine implementations append
-    files in the order they're written so a partial-failure log
-    reads naturally.
-    """
-
-    ok: bool
-    signed_files: List[Path] = field(default_factory=list)
-    error_text: Optional[str] = None
+__all__ = ["SigningEngine", "SigningResult", "containment_refusal", "engine_for"]
 
 
 class SigningEngine(Protocol):

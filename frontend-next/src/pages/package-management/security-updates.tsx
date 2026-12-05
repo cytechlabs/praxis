@@ -11,13 +11,17 @@ import {
   applyUpdates,
   fetchPackages,
   PackageUpdateItem,
-  ApplyUpdatesResult,
+  UpdateRequestSpec,
+  UpdateSubmitOptions,
 } from '@/services/packageService';
-import { notifyRebootStatus } from '@/utils/rebootStatus';
+import { notifyUpdateResult } from '@/utils/updateResult';
+import PendingSubmissionNotice from '@/components/packages/PendingSubmissionNotice';
+import UpdatePreviewDialog from '@/components/packages/UpdatePreviewDialog';
+import { useRouter } from 'next/router';
 import { ShieldCheck, Download } from 'lucide-react';
 import Head from 'next/head';
 import { useFormatTimestamp } from '@/context/TimestampPreferencesContext';
-import { PageHeader, Button, Card, CardBody, StatCard, ConfirmModal, EmptyState } from '@/components/ui';
+import { PageHeader, Button, Card, CardBody, StatCard, EmptyState } from '@/components/ui';
 import HelpLink from '@/components/help/HelpLink';
 import Link from 'next/link';
 import { usePackageScope } from '@/hooks/usePackageScope';
@@ -30,17 +34,17 @@ interface SystemOption {
   hostname: string;
 }
 
-interface ConfirmState {
-  open: boolean;
+interface PendingUpdate {
   title: string;
-  message: string;
-  confirmLabel: string;
-  variant: 'danger' | 'warning';
-  onConfirm: () => void;
+  systemId: number;
+  spec: UpdateRequestSpec;
+  /** The row being updated, or null for the page-level action. */
+  updateId: number | null;
 }
 
 const SecurityUpdates = () => {
   const formatTimestamp = useFormatTimestamp();
+  const router = useRouter();
   const [systems, setSystems] = useState<SystemOption[]>([]);
   // Cohort scope (all / system / group / smart group). Single-system
   // keeps the original per-host behavior; other scopes aggregate through the
@@ -64,11 +68,7 @@ const SecurityUpdates = () => {
   const [heldPackageNames, setHeldPackageNames] = useState<Set<string>>(new Set());
   const [pageOffset, setPageOffset] = useState(0);
   const pageLimit = 25;
-  const [confirm, setConfirm] = useState<ConfirmState>({
-    open: false, title: '', message: '', confirmLabel: 'Confirm', variant: 'danger', onConfirm: () => {},
-  });
-
-  const closeConfirm = () => setConfirm((prev) => ({ ...prev, open: false }));
+  const [pending, setPending] = useState<PendingUpdate | null>(null);
 
   useEffect(() => {
     fetchAllSystems()
@@ -151,49 +151,27 @@ const SecurityUpdates = () => {
     }
   };
 
-  const reportRebootStatus = (result: ApplyUpdatesResult) => {
-    notifyRebootStatus(result, toast);
+  const getSystemHostname = (systemId: number) => {
+    const sys = systems.find((s) => s.id === systemId);
+    return sys ? sys.hostname : String(systemId);
   };
 
   const handleApplyAll = () => {
     if (selectedSystem === 'all') return;
-    const hostname = getSystemHostname(selectedSystem);
     const unheldUpdates = updates.filter((u) => !heldPackageNames.has(u.package_name));
-    const heldCount = updates.length - unheldUpdates.length;
     if (unheldUpdates.length === 0) {
       toast.error('All packages are held. Unhold packages before applying updates.');
       return;
     }
-    setConfirm({
-      open: true,
-      title: 'Apply All Security Updates',
-      message: `Apply ${unheldUpdates.length} security updates on ${hostname}?${heldCount > 0 ? ` ${heldCount} held package(s) will be skipped.` : ''} This will run the security update command on the remote system.`,
-      confirmLabel: 'Apply All',
-      variant: 'danger',
-      onConfirm: async () => {
-        closeConfirm();
-        setApplying(true);
-        try {
-          const packageNames = unheldUpdates.map((u) => u.package_name);
-          const result = await applyUpdates(selectedSystem, packageNames);
-          if (result.status === 'success') {
-            toast.success(
-              `Applied ${result.packages_updated} security update(s) on ${result.hostname}`
-            );
-            reportRebootStatus(result);
-            if (heldCount > 0) {
-              toast.info(`${heldCount} held package(s) skipped`);
-            }
-            loadUpdates();
-          } else {
-            toast.error(result.message || 'Security update failed');
-          }
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : 'Security update failed');
-        } finally {
-          setApplying(false);
-        }
+    setPending({
+      title: `Apply all security updates on ${getSystemHostname(selectedSystem)}`,
+      systemId: selectedSystem,
+      spec: {
+        systemIds: [selectedSystem],
+        packageNames: unheldUpdates.map((u) => u.package_name),
+        securityOnly: true,
       },
+      updateId: null,
     });
   };
 
@@ -202,32 +180,28 @@ const SecurityUpdates = () => {
     systemId: number,
     packageName: string
   ) => {
-    const hostname = getSystemHostname(systemId);
-    setConfirm({
-      open: true,
-      title: 'Apply Security Update',
-      message: `Apply security update for ${packageName} on ${hostname}?`,
-      confirmLabel: 'Apply',
-      variant: 'danger',
-      onConfirm: async () => {
-        closeConfirm();
-        setApplyingPackage(updateId);
-        try {
-          const result = await applyUpdates(systemId, [packageName]);
-          if (result.status === 'success') {
-            toast.success(`Updated ${packageName} on ${result.hostname}`);
-            reportRebootStatus(result);
-            loadUpdates();
-          } else {
-            toast.error(result.message || `Failed to update ${packageName}`);
-          }
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : `Failed to update ${packageName}`);
-        } finally {
-          setApplyingPackage(null);
-        }
-      },
+    setPending({
+      title: `Apply security update for ${packageName} on ${getSystemHostname(systemId)}`,
+      systemId,
+      spec: { systemIds: [systemId], packageNames: [packageName], securityOnly: true },
+      updateId,
     });
+  };
+
+  const submitUpdate = async (options: UpdateSubmitOptions) => {
+    if (!pending) return;
+    const { systemId, spec, updateId } = pending;
+    if (updateId === null) setApplying(true);
+    else setApplyingPackage(updateId);
+    try {
+      const result = await applyUpdates(systemId, spec.packageNames, options);
+      setPending(null);
+      notifyUpdateResult(result, toast, (path) => router.push(path));
+      loadUpdates();
+    } finally {
+      setApplying(false);
+      setApplyingPackage(null);
+    }
   };
 
   const uniqueSystems = new Set(updates.map((u) => u.system_id)).size;
@@ -239,17 +213,13 @@ const SecurityUpdates = () => {
     [updates, pageOffset]
   );
 
-  const getSystemHostname = (systemId: number) => {
-    const sys = systems.find((s) => s.id === systemId);
-    return sys ? sys.hostname : String(systemId);
-  };
-
   return (
     <MainLayout>
         <Head>
           <title>Security Updates | Praxis</title>
         </Head>
       <PageHeader title="Security Updates" actions={<HelpLink slug="packages" />} />
+      <PendingSubmissionNotice />
       <Card>
         <CardBody>
           <div className="mb-6">
@@ -394,14 +364,11 @@ const SecurityUpdates = () => {
         </CardBody>
       </Card>
 
-      <ConfirmModal
-        open={confirm.open}
-        onClose={closeConfirm}
-        onConfirm={confirm.onConfirm}
-        title={confirm.title}
-        message={confirm.message}
-        confirmLabel={confirm.confirmLabel}
-        variant={confirm.variant}
+      <UpdatePreviewDialog
+        spec={pending?.spec ?? null}
+        title={pending?.title ?? 'Apply security updates'}
+        onClose={() => setPending(null)}
+        onConfirm={submitUpdate}
       />
     </MainLayout>
   );

@@ -76,7 +76,14 @@ def host_factory(db, seed_distro, static_group, credentials):
     return make
 
 
-def _make_policy(db, admin_user, slug: str, *, reboot_policy: str = "if_required"):
+def _make_policy(
+    db,
+    admin_user,
+    slug: str,
+    *,
+    reboot_policy: str = "if_required",
+    reboot_window_id=None,
+):
     return patch_policy_service.create_policy(
         db,
         actor_user_id=admin_user.id,
@@ -85,6 +92,7 @@ def _make_policy(db, admin_user, slug: str, *, reboot_policy: str = "if_required
         scope_kind="full",
         rollout_cadence="immediate",
         reboot_policy=reboot_policy,
+        reboot_window_id=reboot_window_id,
         requires_approval=False,
     )
 
@@ -455,21 +463,22 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
         EXIT_SIGNAL_EXIT_ZERO,
         RebootDispatchResult,
     )
+    from tests.helpers.reboots import make_window, queue_as_due
 
-    pol = _make_policy(db, admin_user, "rt-rb-dispatch-due")
+    window = make_window(db, admin_user, "rt-rb-dispatch-window")
+    pol = _make_policy(
+        db,
+        admin_user,
+        "rt-rb-dispatch-due",
+        reboot_policy="always",
+        reboot_window_id=window.id,
+    )
     h = _seed_host_for_plan(db, host_factory, "rd", reboot_required=True)
     plan = _create_approved_plan(authed_client, db, admin_user, h, pol)
     execution = _start_and_cancel(authed_client, plan["id"])
 
     # Stage a ``scheduled`` row whose ``scheduled_for_at`` is past.
-    row = (
-        db.query(PatchUpdateExecutionReboot)
-        .filter(PatchUpdateExecutionReboot.execution_id == execution["id"])
-        .one()
-    )
-    row.state = "scheduled"
-    row.scheduled_for_at = _dt.utcnow() - _td(seconds=60)
-    db.commit()
+    [_] = queue_as_due(db, execution["id"])
 
     # Mock the transport so no real reboot is issued. The route
     # invokes the default reboot dispatcher; patch
@@ -484,13 +493,21 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
     import app.services.patch_reboot_dispatch_service as _mod
 
     orig = _mod.default_reboot_dispatch
+    orig_facts = _mod.collect_fresh_facts
     _mod.default_reboot_dispatch = _fake_default
+    # The baseline the route reads from the host just before sending.
+    _mod.collect_fresh_facts = lambda _db, system: {
+        "system_id": system.id,
+        "uptime_seconds": 5000,
+        "kernel_version": "6.1.0",
+    }
     try:
         res = authed_client.post(
             f"/patch/update-executions/{execution['id']}/reboots/dispatch-due",
         )
     finally:
         _mod.default_reboot_dispatch = orig
+        _mod.collect_fresh_facts = orig_facts
 
     assert res.status_code == 200, res.text
     body = res.json()
@@ -526,6 +543,7 @@ def test_dispatch_due_route_serializes_rebooting_row_with_utc_z(
     dispatched_at = rb["dispatch_details"].get("dispatched_at")
     assert isinstance(dispatched_at, str)
     assert dispatched_at.endswith("Z")
+    assert rb["dispatch_details"]["pre_reboot_facts"]["uptime_seconds"] == 5000
 
 
 def test_dispatch_due_route_422_on_running_execution(

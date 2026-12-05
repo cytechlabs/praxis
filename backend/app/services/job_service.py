@@ -1127,10 +1127,10 @@ class JobService:
             raise ValueError(f"Unsupported job type: {job_type}")
 
     def dry_run_job(self, job_id: int) -> Dict[str, Any]:
-        """PRA-82: Preview what a job would do without executing it."""
+        """Preview what a job would do without executing it."""
         from .package_service import PackageService
 
-        # PRA-281: fail-closed for out-of-scope/mixed-scope jobs; a visible job's
+        # Fail closed for out-of-scope or mixed-scope jobs; a visible job's
         # resolved targets are all in scope, so the preview never exposes
         # out-of-scope hostnames or package operations.
         job = self._get_visible_job_or_raise(job_id)
@@ -1144,79 +1144,16 @@ class JobService:
                 pass
 
         pkg_service = PackageService(self.db)
-        preview = []
-        total_packages = 0
-
-        for system in systems:
-            sys_preview: Dict[str, Any] = {
+        preview = [
+            {
                 "system_id": system.id,
                 "hostname": system.hostname,
+                **self._preview_system(
+                    job.job_type, system, pkg_service, package_filter
+                ),
             }
-
-            if job.job_type in ("package_scan", "audit"):
-                pkg_count = (
-                    self.db.query(Package)
-                    .filter(Package.system_id == system.id)
-                    .count()
-                )
-                sys_preview["action"] = "Would scan packages"
-                sys_preview["installed_packages"] = pkg_count
-                sys_preview["packages_affected"] = []
-            elif job.job_type == "update":
-                updates = pkg_service.get_updates(system_id=system.id)
-                if package_filter and package_filter.get("names"):
-                    names_filter = set(package_filter["names"])
-                    updates = [u for u in updates if u["package_name"] in names_filter]
-                # Skip held packages
-                held = {
-                    p.name
-                    for p in self.db.query(Package)
-                    .filter(
-                        Package.system_id == system.id,
-                        Package.is_held.is_(True),
-                    )
-                    .all()
-                }
-                updates = [u for u in updates if u["package_name"] not in held]
-                sys_preview["action"] = "Would update packages"
-                sys_preview["packages_affected"] = [
-                    {
-                        "name": u["package_name"],
-                        "from_version": u["installed_version"],
-                        "to_version": u["available_version"],
-                        "type": u["update_type"],
-                    }
-                    for u in updates
-                ]
-                total_packages += len(updates)
-            elif job.job_type == "security_update":
-                updates = pkg_service.get_security_updates(system_id=system.id)
-                held = {
-                    p.name
-                    for p in self.db.query(Package)
-                    .filter(
-                        Package.system_id == system.id,
-                        Package.is_held.is_(True),
-                    )
-                    .all()
-                }
-                updates = [u for u in updates if u["package_name"] not in held]
-                sys_preview["action"] = "Would apply security updates"
-                sys_preview["packages_affected"] = [
-                    {
-                        "name": u["package_name"],
-                        "from_version": u["installed_version"],
-                        "to_version": u["available_version"],
-                        "type": "security",
-                    }
-                    for u in updates
-                ]
-                total_packages += len(updates)
-            else:
-                sys_preview["action"] = f"Unknown job type: {job.job_type}"
-                sys_preview["packages_affected"] = []
-
-            preview.append(sys_preview)
+            for system in systems
+        ]
 
         return {
             "status": "success",
@@ -1225,53 +1162,82 @@ class JobService:
             "job_name": job.name,
             "job_type": job.job_type,
             "systems_targeted": len(systems),
-            "total_packages_affected": total_packages,
+            "total_packages_affected": sum(
+                len(entry["packages_affected"]) for entry in preview
+            ),
             "preview": preview,
         }
 
+    def _preview_system(
+        self,
+        job_type: str,
+        system: System,
+        pkg_service: Any,
+        package_filter: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """What ``job_type`` would do on ``system``, read from stored inventory.
+
+        Never contacts the host and writes nothing. Held packages are never
+        previewed as affected.
+        """
+        if job_type in ("package_scan", "audit"):
+            return {
+                "action": "Would scan packages",
+                "installed_packages": (
+                    self.db.query(Package)
+                    .filter(Package.system_id == system.id)
+                    .count()
+                ),
+                "packages_affected": [],
+            }
+
+        if job_type == "update":
+            updates = pkg_service.get_updates(system_id=system.id)
+            if package_filter and package_filter.get("names"):
+                names_filter = set(package_filter["names"])
+                updates = [u for u in updates if u["package_name"] in names_filter]
+            action = "Would update packages"
+        elif job_type == "security_update":
+            updates = pkg_service.get_security_updates(system_id=system.id)
+            action = "Would apply security updates"
+        else:
+            return {
+                "action": f"Unknown job type: {job_type}",
+                "packages_affected": [],
+            }
+
+        held = self._held_package_names(system.id)
+        return {
+            "action": action,
+            "packages_affected": [
+                {
+                    "name": u["package_name"],
+                    "from_version": u["installed_version"],
+                    "to_version": u["available_version"],
+                    "type": u["update_type"],
+                }
+                for u in updates
+                if u["package_name"] not in held
+            ],
+        }
+
+    def _held_package_names(self, system_id: int) -> Set[str]:
+        """Names of the packages on ``system_id`` that are held back."""
+        return {
+            p.name
+            for p in self.db.query(Package)
+            .filter(Package.system_id == system_id, Package.is_held.is_(True))
+            .all()
+        }
+
     def rollback_job_history(self, history_id: int, user_id: int) -> Dict[str, Any]:
-        """PRA-83: Rollback packages updated by a job execution."""
+        """Roll back the packages updated by a job execution."""
         from .package_service import PackageService
 
-        history = self.db.query(JobHistory).filter(JobHistory.id == history_id).first()
-        if not history:
-            raise ValueError(f"Job history {history_id} not found")
+        job = self._get_rollback_job(history_id)
+        by_system = self._rollback_versions_by_system(history_id)
 
-        job = self.db.query(Job).filter(Job.id == history.job_id).first()
-        # PRA-281: a scoped caller may only roll back a history whose job is fully
-        # in scope; an out-of-scope/mixed-scope (or orphaned) history is
-        # indistinguishable from a nonexistent one.
-        if self.scope is not None and (not job or not self.is_job_visible(job)):
-            raise JobNotFound(f"Job history {history_id} not found")
-        if not job or job.job_type not in ("update", "security_update"):
-            raise ValueError("Rollback only supported for update/security_update jobs")
-
-        # Find all completed package operations from this job execution
-        package_ops = (
-            self.db.query(PackageHistory)
-            .filter(
-                PackageHistory.job_history_id == history_id,
-                PackageHistory.status == "completed",
-                PackageHistory.operation == "update",
-                PackageHistory.old_version.isnot(None),
-            )
-            .all()
-        )
-
-        if not package_ops:
-            raise ValueError(
-                "No rollback-eligible package operations found for this job"
-            )
-
-        # Group by system: { system_id: [(package_name, old_version), ...] }
-        by_system: Dict[int, List[tuple]] = {}
-        for op in package_ops:
-            pkg = self.db.query(Package).filter(Package.id == op.package_id).first()
-            if not pkg:
-                continue
-            by_system.setdefault(op.system_id, []).append((pkg.name, op.old_version))
-
-        # PRA-281 defense-in-depth: never partially roll back out-of-scope package
+        # Defense in depth: never partially roll back out-of-scope package
         # operations for a scoped caller. If the history touched any system now
         # outside scope (e.g. grants changed since the run), fail closed.
         if self.scope is not None and not set(by_system).issubset(self.scope):
@@ -1286,6 +1252,9 @@ class JobService:
             system = self.db.query(System).filter(System.id == system_id).first()
             if not system:
                 continue
+            # Install, record and count inside one boundary: a host whose
+            # result cannot be accounted for gets an error entry and the
+            # remaining hosts are still rolled back.
             try:
                 result = pkg_service.install_specific_versions(
                     system_id=system_id,
@@ -1314,7 +1283,6 @@ class JobService:
                 )
                 total_failed += 1
 
-        # Create notification for rollback
         create_notification(
             self.db,
             type="job_rollback",
@@ -1337,6 +1305,52 @@ class JobService:
             "total_failed": total_failed,
             "results": results,
         }
+
+    def _get_rollback_job(self, history_id: int) -> Job:
+        """The job behind ``history_id``, if the caller may roll it back.
+
+        A scoped caller may only roll back a history whose job is fully in
+        scope; an out-of-scope, mixed-scope or orphaned history is
+        indistinguishable from a nonexistent one. Only update and
+        security_update jobs have anything to roll back.
+        """
+        history = self.db.query(JobHistory).filter(JobHistory.id == history_id).first()
+        if not history:
+            raise ValueError(f"Job history {history_id} not found")
+
+        job = self.db.query(Job).filter(Job.id == history.job_id).first()
+        if self.scope is not None and (not job or not self.is_job_visible(job)):
+            raise JobNotFound(f"Job history {history_id} not found")
+        if not job or job.job_type not in ("update", "security_update"):
+            raise ValueError("Rollback only supported for update/security_update jobs")
+        return job
+
+    def _rollback_versions_by_system(self, history_id: int) -> Dict[int, List[tuple]]:
+        """Pre-update versions to restore, as ``{system_id: [(name, version)]}``,
+        from the completed updates recorded for this job execution."""
+        package_ops = (
+            self.db.query(PackageHistory)
+            .filter(
+                PackageHistory.job_history_id == history_id,
+                PackageHistory.status == "completed",
+                PackageHistory.operation == "update",
+                PackageHistory.old_version.isnot(None),
+            )
+            .all()
+        )
+        if not package_ops:
+            raise ValueError(
+                "No rollback-eligible package operations found for this job"
+            )
+
+        by_system: Dict[int, List[tuple]] = {}
+        for op in package_ops:
+            pkg = self.db.query(Package).filter(Package.id == op.package_id).first()
+            if pkg:
+                by_system.setdefault(op.system_id, []).append(
+                    (pkg.name, op.old_version)
+                )
+        return by_system
 
     def cancel_job_run(self, job_id: int) -> Dict[str, Any]:
         """Cancel a running job by job ID."""

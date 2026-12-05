@@ -61,8 +61,13 @@ from .onboarding import router as onboarding_router
 from .package_reports import router as package_reports_router
 from .packages import router as packages_router
 from .patch_advisories import router as patch_advisories_router
+from .patch_advisory_enrichment import router as patch_advisory_enrichment_router
+from .patch_advisory_feeds import router as patch_advisory_feeds_router
 from .patch_executions import router as patch_executions_router
+from .patch_findings import router as patch_findings_router
 from .patch_policies import router as patch_policies_router
+from .patch_reboot_controls import router as patch_reboot_controls_router
+from .patch_remediation import router as patch_remediation_router
 from .patch_rings import router as patch_rings_router
 from .patch_update_plans import router as patch_update_plans_router
 from .recordings import router as recordings_router
@@ -77,11 +82,13 @@ from .ssh_identity import router as ssh_identity_router
 from .ssh_security import router as ssh_security_router
 from .system_compare import router as system_compare_router
 from .system_patch_advisories import router as system_patch_advisories_router
+from .system_patch_findings import router as system_patch_findings_router
 from .system_patch_policy import router as system_patch_policy_router
 from .system_patch_ring import router as system_patch_ring_router
 from .system_status import router as system_status_router
 from .systems import router as systems_router
 from .tags import router as tags_router
+from .third_party_updates import router as third_party_updates_router
 from .totp import router as totp_router
 from .users import router as users_router
 from .vault import router as vault_router
@@ -142,10 +149,16 @@ __all__ = [
     "package_reports_router",
     "packages_router",
     "patch_advisories_router",
+    "patch_advisory_enrichment_router",
+    "patch_advisory_feeds_router",
+    "patch_findings_router",
+    "patch_remediation_router",
     "patch_executions_router",
+    "patch_reboot_controls_router",
     "patch_policies_router",
     "patch_rings_router",
     "patch_update_plans_router",
+    "third_party_updates_router",
     "reports_router",
     "repos_router",
     "file_transfer_router",
@@ -163,6 +176,7 @@ __all__ = [
     "ssh_security_router",
     "system_compare_router",
     "system_patch_advisories_router",
+    "system_patch_findings_router",
     "system_patch_policy_router",
     "system_patch_ring_router",
     "system_status_router",
