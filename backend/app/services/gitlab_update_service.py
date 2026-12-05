@@ -53,7 +53,17 @@ from __future__ import annotations
 
 import re
 import shlex
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -232,6 +242,36 @@ def installed_provenance(
     }
 
 
+def _offered_identity(
+    upd: Optional[PackageUpdate],
+    *,
+    manager: str,
+    marker: str,
+    bases: Sequence[str],
+) -> Dict[str, str]:
+    """Whether the offered release is positively the official release of the
+    edition that ``marker`` and ``bases`` describe."""
+    if upd is None:
+        return {"status": "none", "reason": "no update is offered"}
+    problem = _release_marker_problem(upd.available_version, marker, "offered")
+    if problem:
+        return {"status": "unofficial", "reason": problem}
+    sources = _sources(upd)
+    if not sources or upd.origin_sources_complete is False:
+        return {
+            "status": "unofficial",
+            "reason": "the repositories offering this version are not fully known",
+        }
+    for repo in sources:
+        if not any(governed.repo_matches(manager, repo, base) for base in bases):
+            return {
+                "status": "unofficial",
+                "reason": f"{repo} is not the official repository of the "
+                f"{marker} edition",
+            }
+    return {"status": "official", "reason": "offered by the official repository"}
+
+
 def release_identity(
     cfg: Dict[str, Any],
     *,
@@ -263,30 +303,7 @@ def release_identity(
     installed = installed_provenance(
         pkg, manager=manager, marker=marker, bases=bases, acquisition=acquisition
     )
-    if upd is None:
-        offered = {"status": "none", "reason": "no update is offered"}
-    else:
-        offered = {"status": "official", "reason": "offered by the official repository"}
-        problem = _release_marker_problem(upd.available_version, marker, "offered")
-        sources = _sources(upd)
-        if problem:
-            offered = {"status": "unofficial", "reason": problem}
-        elif not sources or upd.origin_sources_complete is False:
-            offered = {
-                "status": "unofficial",
-                "reason": "the repositories offering this version are not fully known",
-            }
-        else:
-            for repo in sources:
-                if not any(
-                    governed.repo_matches(manager, repo, base) for base in bases
-                ):
-                    offered = {
-                        "status": "unofficial",
-                        "reason": f"{repo} is not the official repository of the "
-                        f"{marker} edition",
-                    }
-                    break
+    offered = _offered_identity(upd, manager=manager, marker=marker, bases=bases)
     verified = installed["status"] == "official" and offered["status"] == "official"
     if installed["status"] != "official":
         reason = f"installed package: {installed['reason']}"
@@ -472,7 +489,245 @@ def vendor_findings(
     return out
 
 
-def _vendor_findings(  # pylint: disable=too-many-locals,too-many-branches
+class _RecordEvidence(NamedTuple):
+    """What the vendor records say about the installed and offered releases."""
+
+    scoped: List[Tuple[CveRecord, Dict[str, Any]]]
+    findings: List[Dict[str, Any]]
+    unresolved: List[Dict[str, str]]
+    offered_affected: List[str]
+    states: Dict[str, Tuple[str, str]]
+
+
+def _installed_finding(
+    row: CveRecord, entry: Dict[str, Any], installed_up: str
+) -> Dict[str, Any]:
+    """A record that places the installed release in an affected range, with the
+    release of this series that clears that record."""
+    return {
+        "cve_id": row.cve_id,
+        "title": row.title,
+        "affected_branch": _series_text(installed_up),
+        "fixed_in": _same_series(
+            _first_clear_bound([(row, entry)], installed_up), installed_up
+        ),
+        "fixed_branches": _branch_fixes(entry),
+        "published": (
+            row.date_published.isoformat() + "Z" if row.date_published else None
+        ),
+    }
+
+
+def _weigh_records(
+    cfg: Dict[str, Any],
+    entries: Sequence[Tuple[CveRecord, Dict[str, Any]]],
+    *,
+    scheme: str,
+    edition_id: Optional[str],
+    installed_up: str,
+    installed: Tuple[str, Optional[int]],
+    offered: Tuple[Optional[str], Optional[int]],
+) -> _RecordEvidence:
+    """Judge every vendor record at the ``(version, epoch)`` installed and
+    offered. A record that touches either release without naming its editions is
+    unresolved; no edition is assumed for it. Unresolved installed answers are
+    listed before unresolved offered ones."""
+    scoped: List[Tuple[CveRecord, Dict[str, Any]]] = []
+    findings: List[Dict[str, Any]] = []
+    unresolved: List[Dict[str, str]] = []
+    offered_affected: List[str] = []
+    offered_unresolved: List[Dict[str, str]] = []
+    states: Dict[str, Tuple[str, str]] = {}
+    offered_version, offered_epoch = offered
+    for row, entry in entries:
+        editions = record_editions(cfg, row)
+        applies = editions is not None and edition_id in editions
+        if applies:
+            scoped.append((row, entry))
+        have, why = _state_at(entry, installed[0], scheme, installed[1])
+        if offered_version:
+            off, off_why = _state_at(entry, offered_version, scheme, offered_epoch)
+        else:
+            off, off_why = ranges.STATE_OUT_OF_RANGE, ""
+        states[row.cve_id] = (have, off)
+        if have == ranges.STATE_OUT_OF_RANGE and off == ranges.STATE_OUT_OF_RANGE:
+            continue
+        if editions is None:
+            unresolved.append(
+                {
+                    "cve_id": row.cve_id,
+                    "reason": "the record does not state which editions it affects, "
+                    "and none is assumed",
+                }
+            )
+            continue
+        if not applies:
+            continue
+        if have == ranges.STATE_UNKNOWN:
+            unresolved.append({"cve_id": row.cve_id, "reason": why})
+        elif have == ranges.STATE_IN_RANGE:
+            findings.append(_installed_finding(row, entry, installed_up))
+        if off == ranges.STATE_UNKNOWN:
+            offered_unresolved.append({"cve_id": row.cve_id, "reason": off_why})
+        elif off == ranges.STATE_IN_RANGE:
+            offered_affected.append(row.cve_id)
+    return _RecordEvidence(
+        scoped,
+        findings,
+        unresolved + offered_unresolved,
+        sorted(set(offered_affected)),
+        states,
+    )
+
+
+def _withhold_disputed(out: Dict[str, Any], review: Dict[str, Any]) -> bool:
+    """When the notices dispute a finding, remove its fixed version from the
+    result and say why. Returns whether anything was withheld."""
+    findings = out["findings"]
+    disputed = set(review["disputed"]) & {f["cve_id"] for f in findings}
+    if not disputed:
+        return False
+    # The record and the vendor's notice cannot both be right about where the fix
+    # is, so neither is shown as the fixed version.
+    for item in findings:
+        if item["cve_id"] in disputed:
+            item["fixed_in"] = None
+            item["fixed_branches"] = []
+    out["notices"] = review
+    out["required_fixed_version"] = None
+    out["reason"] = (
+        "the vendor record and the release notice disagree about "
+        + ", ".join(sorted(disputed)[:5])
+        + ", so the fixed version is withheld"
+    )
+    return True
+
+
+def _judge_without_findings(
+    out: Dict[str, Any], review_notices: Callable[..., Dict[str, Any]]
+) -> None:
+    """The result when no record places the installed release in a range. It is
+    clean only if the offered release is unaffected and the notices agree."""
+    if out["offered_affected"]:
+        out["reason"] = (
+            f"the offered version {out['offered_upstream']} is itself affected by "
+            + ", ".join(out["offered_affected"][:5])
+        )
+        return
+    review = review_notices(claim=False)
+    out["notices"] = review
+    if review["problems"]:
+        out["reason"] = (
+            "the vendor records show no finding, but the official release "
+            "notices do not agree: " + review["problems"][0]["reason"]
+        )
+        return
+    out["state"] = NO_VENDOR_FINDING
+    out["reason"] = (
+        "no imported vendor record places the installed release and edition in "
+        "an affected range"
+    )
+
+
+def _offer_lag(offered_up: str, installed_up: str, required: str) -> Optional[str]:
+    """Why a readable offered release does not deliver the fix of this branch, or
+    None when it reaches it."""
+    offered = _padded(_upstream_tuple(offered_up))
+    if offered <= _padded(mappings.parse_numeric(installed_up)):
+        return (
+            f"the offered version {offered_up} is not newer than the installed "
+            f"{installed_up}; the vendor fix is {required}"
+        )
+    if offered < _padded(mappings.parse_numeric(required)):
+        return f"the offered version {offered_up} is below the vendor fix {required}"
+    if _series(offered_up) != _series(installed_up):
+        return (
+            "the offered version is in another release series; the fix for "
+            f"this branch is {required}, which the repository does not offer"
+        )
+    return None
+
+
+def _claim_fix(
+    out: Dict[str, Any], required: str, review_notices: Callable[..., Dict[str, Any]]
+) -> None:
+    """Claim the offered fix only when the release notices confirm it."""
+    review = review_notices(claim=True)
+    out["notices"] = review
+    if review["problems"]:
+        out["reason"] = (
+            "the offered release is outside every affected range in the vendor "
+            "records, but the official release notices do not confirm it: "
+            + review["problems"][0]["reason"]
+        )
+        return
+    out["state"] = FIX_OFFERED
+    out["claimed"] = True
+    out["reason"] = (
+        f"the offered version {out['offered_upstream']} is outside every vendor "
+        f"affected range for this edition; the vendor fix is {required}"
+    )
+
+
+def _judge_findings(
+    out: Dict[str, Any],
+    scoped: Sequence[Tuple[CveRecord, Dict[str, Any]]],
+    *,
+    offered_version: Optional[str],
+    review_notices: Callable[..., Dict[str, Any]],
+) -> None:
+    """The result when records place the installed release in a range: which
+    release of this series fixes it, and whether the offer delivers that."""
+    installed_up = out["installed_upstream"]
+    offered_up = out["offered_upstream"]
+    required = _same_series(_first_clear_bound(scoped, installed_up), installed_up)
+    if required is None:
+        out["state"] = NO_BRANCH_FIX
+        out["reason"] = (
+            "the vendor names no fixed version for this release branch in "
+            + ", ".join(sorted(f["cve_id"] for f in out["findings"])[:5])
+            + "; the fix is in another series"
+        )
+        return
+    out["required_fixed_version"] = required
+    if not offered_version:
+        out["state"] = REPOSITORY_LAG
+        out["reason"] = (
+            f"the vendor fixed this branch in {required} but the repository offers "
+            "no update"
+        )
+        return
+    if out["offered_affected"]:
+        # The offered release sits in a later range of the same series, so the
+        # fix that matters is the next release clear of every range above it.
+        later = _same_series(_first_clear_bound(scoped, offered_up), installed_up)
+        out["required_fixed_version"] = later
+        out["state"] = REPOSITORY_LAG
+        out["reason"] = (
+            f"the offered version {offered_up} is still affected by "
+            + ", ".join(out["offered_affected"][:5])
+            + (f"; the vendor fix is {later}" if later else "")
+        )
+        return
+    if _upstream_tuple(offered_up) is None:
+        out["reason"] = "the offered version cannot be read as a GitLab release"
+        return
+    lag = _offer_lag(offered_up, installed_up, required)
+    identity = out["identity"]
+    if lag is not None:
+        out["state"] = REPOSITORY_LAG
+        out["reason"] = lag
+    elif identity is None or not identity.get("verified"):
+        out["reason"] = (
+            "the offered release is outside every affected range, but it is not "
+            "verified as the official release of this edition: "
+            + str((identity or {}).get("reason") or "no identity evidence")
+        )
+    else:
+        _claim_fix(out, required, review_notices)
+
+
+def _vendor_findings(
     db: Session,
     doc: Dict[str, Any],
     *,
@@ -520,210 +775,45 @@ def _vendor_findings(  # pylint: disable=too-many-locals,too-many-branches
         )
         return out
 
-    scoped: List[Tuple[CveRecord, Dict[str, Any]]] = []
-    findings: List[Dict[str, Any]] = []
-    unresolved: List[Dict[str, str]] = []
-    offered_affected: List[str] = []
-    offered_unresolved: List[Dict[str, str]] = []
-    states: Dict[str, Tuple[str, str]] = {}
-    for row, entry in entries:
-        editions = record_editions(cfg, row)
-        applies = editions is not None and edition_id in editions
-        if applies:
-            scoped.append((row, entry))
-        have, why = _state_at(entry, installed_version, scheme, installed_epoch)
-        if offered_version:
-            off, off_why = _state_at(entry, offered_version, scheme, offered_epoch)
-        else:
-            off, off_why = ranges.STATE_OUT_OF_RANGE, ""
-        states[row.cve_id] = (have, off)
-        if have == ranges.STATE_OUT_OF_RANGE and off == ranges.STATE_OUT_OF_RANGE:
-            continue
-        if editions is None:
-            unresolved.append(
-                {
-                    "cve_id": row.cve_id,
-                    "reason": "the record does not state which editions it affects, "
-                    "and none is assumed",
-                }
-            )
-            continue
-        if not applies:
-            continue
-        if have == ranges.STATE_UNKNOWN:
-            unresolved.append({"cve_id": row.cve_id, "reason": why})
-        elif have == ranges.STATE_IN_RANGE:
-            findings.append(
-                {
-                    "cve_id": row.cve_id,
-                    "title": row.title,
-                    "affected_branch": _series_text(installed_up),
-                    "fixed_in": None,
-                    "fixed_branches": _branch_fixes(entry),
-                    "published": (
-                        row.date_published.isoformat() + "Z"
-                        if row.date_published
-                        else None
-                    ),
-                    "_entry": entry,
-                }
-            )
-        if off == ranges.STATE_UNKNOWN:
-            offered_unresolved.append({"cve_id": row.cve_id, "reason": off_why})
-        elif off == ranges.STATE_IN_RANGE:
-            offered_affected.append(row.cve_id)
-    for item in findings:
-        own = [(None, item.pop("_entry"))]
-        item["fixed_in"] = _same_series(
-            _first_clear_bound(own, installed_up), installed_up
-        )
-    out["findings"] = findings
-    out["unresolved"] = unresolved + offered_unresolved
-    out["offered_affected"] = sorted(set(offered_affected))
+    evidence = _weigh_records(
+        cfg,
+        entries,
+        scheme=scheme,
+        edition_id=edition_id,
+        installed_up=installed_up,
+        installed=(installed_version, installed_epoch),
+        offered=(offered_version, offered_epoch),
+    )
+    out["findings"] = evidence.findings
+    out["unresolved"] = evidence.unresolved
+    out["offered_affected"] = evidence.offered_affected
     if out["unresolved"]:
         out["reason"] = (
             f"{len(out['unresolved'])} vendor record(s) could not be settled for "
             "this release and edition: " + out["unresolved"][0]["reason"]
         )
         return out
-    if findings:
-        review = _notice_review(
+
+    def review_notices(*, claim: bool) -> Dict[str, Any]:
+        return _notice_review(
             db,
             entries=entries,
             cfg=cfg,
             edition_id=edition_id,
             installed_up=installed_up,
             offered_up=offered_up,
-            states=states,
-            claim=False,
+            states=evidence.states,
+            claim=claim,
         )
-        disputed = set(review["disputed"]) & {f["cve_id"] for f in findings}
-        if disputed:
-            # The record and the vendor's notice cannot both be right about where
-            # the fix is, so neither is shown as the fixed version.
-            for item in findings:
-                if item["cve_id"] in disputed:
-                    item["fixed_in"] = None
-                    item["fixed_branches"] = []
-            out["notices"] = review
-            out["required_fixed_version"] = None
-            out["reason"] = (
-                "the vendor record and the release notice disagree about "
-                + ", ".join(sorted(disputed)[:5])
-                + ", so the fixed version is withheld"
-            )
-            return out
-    if not findings:
-        if out["offered_affected"]:
-            out["reason"] = (
-                f"the offered version {offered_up} is itself affected by "
-                + ", ".join(out["offered_affected"][:5])
-            )
-            return out
-        review = _notice_review(
-            db,
-            entries=entries,
-            cfg=cfg,
-            edition_id=edition_id,
-            installed_up=installed_up,
-            offered_up=offered_up,
-            states=states,
-            claim=False,
-        )
-        out["notices"] = review
-        if review["problems"]:
-            out["reason"] = (
-                "the vendor records show no finding, but the official release "
-                "notices do not agree: " + review["problems"][0]["reason"]
-            )
-            return out
-        out["state"] = NO_VENDOR_FINDING
-        out["reason"] = (
-            "no imported vendor record places the installed release and edition in "
-            "an affected range"
-        )
-        return out
-    required = _same_series(_first_clear_bound(scoped, installed_up), installed_up)
-    if required is None:
-        out["state"] = NO_BRANCH_FIX
-        out["reason"] = (
-            "the vendor names no fixed version for this release branch in "
-            + ", ".join(sorted(f["cve_id"] for f in findings)[:5])
-            + "; the fix is in another series"
-        )
-        return out
-    out["required_fixed_version"] = required
-    if not offered_version:
-        out["state"] = REPOSITORY_LAG
-        out["reason"] = (
-            f"the vendor fixed this branch in {required} but the repository offers "
-            "no update"
-        )
-    elif out["offered_affected"]:
-        # The offered release sits in a later range of the same series, so the
-        # fix that matters is the next release clear of every range above it.
-        later = _same_series(_first_clear_bound(scoped, offered_up), installed_up)
-        required = later or required
-        out["required_fixed_version"] = later
-        out["state"] = REPOSITORY_LAG
-        out["reason"] = (
-            f"the offered version {offered_up} is still affected by "
-            + ", ".join(out["offered_affected"][:5])
-            + (f"; the vendor fix is {later}" if later else "")
-        )
-    elif _upstream_tuple(offered_up) is None:
-        out["reason"] = "the offered version cannot be read as a GitLab release"
-    elif _padded(_upstream_tuple(offered_up)) <= _padded(
-        mappings.parse_numeric(installed_up)
-    ):
-        out["state"] = REPOSITORY_LAG
-        out["reason"] = (
-            f"the offered version {offered_up} is not newer than the installed "
-            f"{installed_up}; the vendor fix is {required}"
-        )
-    elif _padded(_upstream_tuple(offered_up)) < _padded(
-        mappings.parse_numeric(required)
-    ):
-        out["state"] = REPOSITORY_LAG
-        out["reason"] = (
-            f"the offered version {offered_up} is below the vendor fix {required}"
-        )
-    elif _series(offered_up) != _series(installed_up):
-        out["state"] = REPOSITORY_LAG
-        out["reason"] = (
-            "the offered version is in another release series; the fix for "
-            f"this branch is {required}, which the repository does not offer"
-        )
-    elif identity is None or not identity.get("verified"):
-        out["reason"] = (
-            "the offered release is outside every affected range, but it is not "
-            "verified as the official release of this edition: "
-            + str((identity or {}).get("reason") or "no identity evidence")
-        )
-    else:
-        review = _notice_review(
-            db,
-            entries=entries,
-            cfg=cfg,
-            edition_id=edition_id,
-            installed_up=installed_up,
-            offered_up=offered_up,
-            states=states,
-            claim=True,
-        )
-        out["notices"] = review
-        if review["problems"]:
-            out["reason"] = (
-                "the offered release is outside every affected range in the vendor "
-                "records, but the official release notices do not confirm it: "
-                + review["problems"][0]["reason"]
-            )
-            return out
-        out["state"] = FIX_OFFERED
-        out["claimed"] = True
-        out["reason"] = (
-            f"the offered version {offered_up} is outside every vendor affected "
-            f"range for this edition; the vendor fix is {required}"
+
+    if not evidence.findings:
+        _judge_without_findings(out, review_notices)
+    elif not _withhold_disputed(out, review_notices(claim=False)):
+        _judge_findings(
+            out,
+            evidence.scoped,
+            offered_version=offered_version,
+            review_notices=review_notices,
         )
     return out
 
@@ -744,6 +834,20 @@ def _predecessor(version: str) -> Optional[str]:
     return f"{parts[0]}.{parts[1]}.{int(parts[2]) - 1}"
 
 
+def _affected_starts(entry: Dict[str, Any]) -> List[str]:
+    """Every readable version the record names as the start of an affected range."""
+    found = []
+    for stmt in entry.get("versions") or []:
+        start = stmt.get("version")
+        if (
+            str(stmt.get("status") or "").lower() == "affected"
+            and start
+            and re.match(r"^\d+(\.\d+)+$", start)
+        ):
+            found.append(start)
+    return found
+
+
 def _probes(
     entry: Dict[str, Any],
     note_ranges: Sequence[Dict[str, Optional[str]]],
@@ -757,14 +861,7 @@ def _probes(
     for bound in _fixed_bounds(entry):
         found.add(bound)
         found.add(_predecessor(bound) or bound)
-    for stmt in entry.get("versions") or []:
-        start = stmt.get("version")
-        if (
-            str(stmt.get("status") or "").lower() == "affected"
-            and start
-            and re.match(r"^\d+(\.\d+)+$", start)
-        ):
-            found.add(start)
+    found.update(_affected_starts(entry))
     for item in note_ranges:
         for key in ("from", "before"):
             if item.get(key):
@@ -819,7 +916,140 @@ def _record_is_elsewhere(
     return not any(_series_pair(mark) in series for mark in marks)
 
 
-def _notice_review(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+def _first_disagreement(
+    entry: Dict[str, Any],
+    note_ranges: Sequence[Dict[str, Optional[str]]],
+    installed_up: str,
+    offered_up: Optional[str],
+) -> Optional[str]:
+    """The lowest probed version at which the record and the notice ranges give
+    different answers. Versions the record cannot evaluate are not compared."""
+    for version in _probes(entry, note_ranges, (installed_up, offered_up)):
+        record_state = _state_at(entry, version, "deb", None)[0]
+        if record_state == ranges.STATE_UNKNOWN:
+            continue
+        if notices.in_ranges(note_ranges, version) != (
+            record_state == ranges.STATE_IN_RANGE
+        ):
+            return version
+    return None
+
+
+def _dispute(review: Dict[str, Any], cve_id: str, reason: str) -> None:
+    review["disputed"].append(cve_id)
+    review["problems"].append({"cve_id": cve_id, "reason": reason})
+
+
+def _compare_with_notice(
+    review: Dict[str, Any],
+    row: CveRecord,
+    entry: Dict[str, Any],
+    note: Dict[str, Any],
+    *,
+    record_eds: Optional[set],
+    edition_id: Optional[str],
+    installed_up: str,
+    offered_up: Optional[str],
+) -> None:
+    """Add to ``review`` what the notice for a recorded CVE says about the record:
+    corroborated, disputed, a problem, or nothing when neither concerns the
+    host's edition."""
+    applies = record_eds is not None and edition_id in record_eds
+    note_eds = note.get("editions")
+    if not (applies or (note_eds and edition_id in note_eds)):
+        return
+    if note.get("ambiguous") or not note.get("ranges_complete") or not note_eds:
+        if _record_is_elsewhere(
+            entry, installed_up, offered_up
+        ) and not _unreadable_notice_applies(
+            note, edition_id, installed_up, offered_up
+        ):
+            # The notice cannot be read, but the record puts nothing of the
+            # host's branch in range and the notice names no release in it: the
+            # unreadable statement concerns other branches.
+            return
+        review["problems"].append(
+            {
+                "cve_id": row.cve_id,
+                "reason": f"the release notice states the edition or ranges of "
+                f"{row.cve_id} ambiguously, so it neither confirms nor refutes "
+                "the record",
+            }
+        )
+        return
+    if record_eds is None or set(note_eds) != set(record_eds):
+        _dispute(
+            review,
+            row.cve_id,
+            f"the release notice and the record disagree on the "
+            f"editions {row.cve_id} affects",
+        )
+        return
+    disagreement = _first_disagreement(entry, note["ranges"], installed_up, offered_up)
+    if disagreement is not None:
+        _dispute(
+            review,
+            row.cve_id,
+            f"the release notice and the record disagree on "
+            f"whether {disagreement} is affected by {row.cve_id}, so no "
+            "fixed version is shown",
+        )
+    else:
+        review["corroborated"].append(row.cve_id)
+
+
+def _unrecorded_notice_problem(
+    cve: str,
+    note: Dict[str, Any],
+    *,
+    edition_id: Optional[str],
+    installed_up: str,
+    offered_up: Optional[str],
+) -> Optional[str]:
+    """Why a notice naming a CVE that no vendor record covers stands against the
+    host's branch, or None when it does not bear on it."""
+    note_eds = note.get("editions")
+    if note_eds and edition_id not in note_eds:
+        return None
+    readable = (
+        note.get("ranges") and note.get("ranges_complete") and not note.get("ambiguous")
+    )
+    if readable:
+        bears = any(
+            version and notices.in_ranges(note["ranges"], version)
+            for version in (installed_up, offered_up)
+        )
+        why = f"a release notice names {cve} for this release, and no vendor record has been imported for it"
+    else:
+        bears = _unreadable_notice_applies(note, edition_id, installed_up, offered_up)
+        why = (
+            f"a release notice names {cve} for this branch in a statement that "
+            "cannot be read as ranges, and no vendor record has been imported "
+            "for it"
+        )
+    return why if bears else None
+
+
+def _require_announcement(
+    db: Session,
+    review: Dict[str, Any],
+    offered_up: Optional[str],
+    edition_id: Optional[str],
+) -> None:
+    """A fix claim needs a retrieved notice announcing the offered release."""
+    if offered_up and edition_id:
+        review["released"] = notices.released_in(db, offered_up, edition_id)
+    if review["released"] is None:
+        review["problems"].append(
+            {
+                "cve_id": None,
+                "reason": f"no retrieved release notice announces {offered_up} "
+                "for this edition",
+            }
+        )
+
+
+def _notice_review(
     db: Session,
     *,
     entries: Sequence[Tuple[CveRecord, Dict[str, Any]]],
@@ -861,114 +1091,48 @@ def _notice_review(  # pylint: disable=too-many-locals,too-many-branches,too-man
         )
         return review
     if claim:
-        if offered_up and edition_id:
-            review["released"] = notices.released_in(db, offered_up, edition_id)
-        if review["released"] is None:
-            problems.append(
-                {
-                    "cve_id": None,
-                    "reason": f"no retrieved release notice announces {offered_up} "
-                    "for this edition",
-                }
-            )
+        _require_announcement(db, review, offered_up, edition_id)
     held = notices.fixes_by_cve(db)
     known = set()
     for row, entry in entries:
         known.add(row.cve_id)
         have, _ = states.get(row.cve_id, (ranges.STATE_UNKNOWN, ranges.STATE_UNKNOWN))
         record_eds = record_editions(cfg, row)
-        applies = record_eds is not None and edition_id in record_eds
         note = held.get(row.cve_id)
-        if note is None:
-            if claim and applies and have == ranges.STATE_IN_RANGE:
-                problems.append(
-                    {
-                        "cve_id": row.cve_id,
-                        "reason": f"no retrieved release notice names {row.cve_id}",
-                    }
-                )
-            continue
-        note_eds = note.get("editions")
-        if not (applies or (note_eds and edition_id in note_eds)):
-            continue
-        if note.get("ambiguous") or not note.get("ranges_complete") or not note_eds:
-            if _record_is_elsewhere(
-                entry, installed_up, offered_up
-            ) and not _unreadable_notice_applies(
-                note, edition_id, installed_up, offered_up
-            ):
-                # The notice cannot be read, but the record puts nothing of the
-                # host's branch in range and the notice names no release in it:
-                # the unreadable statement concerns other branches.
-                continue
+        if note is not None:
+            _compare_with_notice(
+                review,
+                row,
+                entry,
+                note,
+                record_eds=record_eds,
+                edition_id=edition_id,
+                installed_up=installed_up,
+                offered_up=offered_up,
+            )
+        elif (
+            claim
+            and record_eds is not None
+            and edition_id in record_eds
+            and have == ranges.STATE_IN_RANGE
+        ):
             problems.append(
                 {
                     "cve_id": row.cve_id,
-                    "reason": f"the release notice states the edition or ranges of "
-                    f"{row.cve_id} ambiguously, so it neither confirms nor refutes "
-                    "the record",
+                    "reason": f"no retrieved release notice names {row.cve_id}",
                 }
             )
-            continue
-        if record_eds is None or set(note_eds) != set(record_eds):
-            review["disputed"].append(row.cve_id)
-            problems.append(
-                {
-                    "cve_id": row.cve_id,
-                    "reason": f"the release notice and the record disagree on the "
-                    f"editions {row.cve_id} affects",
-                }
-            )
-            continue
-        disagreement = None
-        for version in _probes(entry, note["ranges"], (installed_up, offered_up)):
-            record_state = _state_at(entry, version, "deb", None)[0]
-            if record_state == ranges.STATE_UNKNOWN:
-                continue
-            if notices.in_ranges(note["ranges"], version) != (
-                record_state == ranges.STATE_IN_RANGE
-            ):
-                disagreement = version
-                break
-        if disagreement is not None:
-            review["disputed"].append(row.cve_id)
-            problems.append(
-                {
-                    "cve_id": row.cve_id,
-                    "reason": f"the release notice and the record disagree on "
-                    f"whether {disagreement} is affected by {row.cve_id}, so no "
-                    "fixed version is shown",
-                }
-            )
-        else:
-            review["corroborated"].append(row.cve_id)
     for cve, note in sorted(held.items()):
         if cve in known:
             continue
-        note_eds = note.get("editions")
-        if note_eds and edition_id not in note_eds:
-            continue
-        readable = (
-            note.get("ranges")
-            and note.get("ranges_complete")
-            and not note.get("ambiguous")
+        why = _unrecorded_notice_problem(
+            cve,
+            note,
+            edition_id=edition_id,
+            installed_up=installed_up,
+            offered_up=offered_up,
         )
-        if readable:
-            bears = any(
-                version and notices.in_ranges(note["ranges"], version)
-                for version in (installed_up, offered_up)
-            )
-            why = f"a release notice names {cve} for this release, and no vendor record has been imported for it"
-        else:
-            bears = _unreadable_notice_applies(
-                note, edition_id, installed_up, offered_up
-            )
-            why = (
-                f"a release notice names {cve} for this branch in a statement that "
-                "cannot be read as ranges, and no vendor record has been imported "
-                "for it"
-            )
-        if bears:
+        if why is not None:
             problems.append({"cve_id": cve, "reason": why})
     review["corroborated"].sort()
     review["disputed"].sort()
@@ -1057,34 +1221,36 @@ def _stop_tuple(stop: Dict[str, Any]) -> Tuple[int, ...]:
     return _padded(mappings.parse_numeric(stop["series"]) + (stop.get("patch") or 0,))
 
 
-def guided_upgrade(  # pylint: disable=too-many-locals
-    doc: Dict[str, Any],
-    installed_up: Optional[str],
-    reasons: Sequence[Dict[str, str]],
-    target_up: Optional[str] = None,
-) -> Dict[str, Any]:
-    """What the operator follows when the update is not a package update.
-
-    ``ordered_path`` lists every release to install, in order: each required
-    upgrade stop the installed release has not reached and the target has, then
-    the target. The path is bound to the target, so no stop above the offered
-    release is named, and a stop the target does not reach is reported as not yet
-    offered rather than as a step."""
-    cons = doc["upgrade_constraints"]
-    target = _padded(mappings.parse_numeric(target_up)) if target_up else None
-    ins = _padded(mappings.parse_numeric(installed_up)) if installed_up else None
+def _reachable_stops(
+    stops: Sequence[Dict[str, Any]],
+    installed: Optional[Tuple[int, ...]],
+    target: Optional[Tuple[int, ...]],
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The required stops the target does not fall short of, and the first stop
+    above the target that the installed release has not reached."""
     reachable: List[Dict[str, Any]] = []
-    path: List[Dict[str, Any]] = []
     beyond: Optional[str] = None
-    for stop in cons["required_stops"]:
+    for stop in stops:
         here = _stop_tuple(stop)
-        passed = ins is not None and ins >= here
-        if target is not None and here > target:
-            if not passed and beyond is None:
-                beyond = _stop_text(stop)
-            continue
-        reachable.append(dict(stop))
-        if passed or ins is None:
+        if target is None or here <= target:
+            reachable.append(dict(stop))
+        elif beyond is None and (installed is None or installed < here):
+            beyond = _stop_text(stop)
+    return reachable, beyond
+
+
+def _ordered_path(
+    reachable: Sequence[Dict[str, Any]],
+    installed: Optional[Tuple[int, ...]],
+    target: Optional[Tuple[int, ...]],
+    target_up: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Every release to install, in order: the reachable stops still ahead of the
+    installed release, then the target. An unknown installed release names no
+    stop."""
+    path: List[Dict[str, Any]] = []
+    for stop in reachable:
+        if installed is None or installed >= _stop_tuple(stop):
             continue
         if (
             target_up
@@ -1100,10 +1266,15 @@ def guided_upgrade(  # pylint: disable=too-many-locals
             }
         )
     if target_up and (not path or path[-1]["version"] != target_up):
-        if target is not None and (ins is None or target > ins):
+        if target is not None and (installed is None or target > installed):
             path.append({"version": target_up, "kind": "target", "conditional": False})
     elif path and target_up:
         path[-1]["target"] = True
+    return path
+
+
+def _upgrade_steps(path: Sequence[Dict[str, Any]]) -> List[str]:
+    """The operator instructions for an ordered upgrade path."""
     steps = [
         "Back up the data and the configuration, and keep both off the host.",
         "Confirm every background migration has finished.",
@@ -1125,6 +1296,27 @@ def guided_upgrade(  # pylint: disable=too-many-locals
             "confirm every background migration has finished before the next step."
         )
     steps.append("Verify the running version and health after the last step.")
+    return steps
+
+
+def guided_upgrade(
+    doc: Dict[str, Any],
+    installed_up: Optional[str],
+    reasons: Sequence[Dict[str, str]],
+    target_up: Optional[str] = None,
+) -> Dict[str, Any]:
+    """What the operator follows when the update is not a package update.
+
+    ``ordered_path`` lists every release to install, in order: each required
+    upgrade stop the installed release has not reached and the target has, then
+    the target. The path is bound to the target, so no stop above the offered
+    release is named, and a stop the target does not reach is reported as not yet
+    offered rather than as a step."""
+    cons = doc["upgrade_constraints"]
+    target = _padded(mappings.parse_numeric(target_up)) if target_up else None
+    ins = _padded(mappings.parse_numeric(installed_up)) if installed_up else None
+    reachable, beyond = _reachable_stops(cons["required_stops"], ins, target)
+    path = _ordered_path(reachable, ins, target, target_up)
     return {
         "reasons": list(reasons),
         "target": target_up,
@@ -1135,11 +1327,86 @@ def guided_upgrade(  # pylint: disable=too-many-locals
         "required_stops": reachable,
         "ordered_path": path,
         "reference": cons.get("reference"),
-        "steps": steps,
+        "steps": _upgrade_steps(path),
     }
 
 
 # -- the assessment ---------------------------------------------------------
+
+
+def _guided_reasons(
+    qualification: Optional[Dict[str, Any]],
+    topo: Dict[str, Any],
+    identity: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Why an offered update cannot be taken as a pinned package update."""
+    reasons: List[Dict[str, str]] = []
+    if qualification is not None and not qualification.get("qualified"):
+        reasons.append(
+            {
+                "code": qualification.get("code") or "not_qualified",
+                "message": qualification.get("reason") or "not qualified",
+            }
+        )
+    if topo["state"] != TOPOLOGY_SINGLE:
+        reasons.append({"code": f"topology_{topo['state']}", "message": topo["detail"]})
+    # Eligibility needs the offered release to be official. Provenance of the
+    # installed package decides whether a vendor result is confirmed, not whether
+    # an update may be offered; the shared installed-origin gate governs that.
+    if identity["offered"]["status"] != "official":
+        reasons.append(
+            {
+                "code": "repository_identity_unverified",
+                "message": "the offered release is not verified as the official "
+                "release of this edition: " + identity["offered"]["reason"],
+            }
+        )
+    return reasons
+
+
+def _update_route(
+    upd: Optional[PackageUpdate],
+    *,
+    qualification: Optional[Dict[str, Any]],
+    topo: Dict[str, Any],
+    identity: Dict[str, Any],
+    prerequisites: Sequence[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, str]], List[Dict[str, str]]]:
+    """``(route, guided reasons, blockers)`` for the offered update. Unmet free
+    space blocks on its own; any guided reason makes it a guided upgrade."""
+    terminal = qualification is not None and qualification.get("code") in (
+        "same_version",
+        "downgrade",
+    )
+    if upd is None or terminal:
+        return ROUTE_NONE, [], []
+    reasons = _guided_reasons(qualification, topo, identity)
+    blockers = [
+        {"code": CODE_NOT_QUALIFIED, "message": f"{p['label']}: {p['detail']}"}
+        for p in prerequisites
+        if p["status"] == UNMET and p["id"] == "free_space"
+    ]
+    blockers.extend(
+        {
+            "code": CODE_NOT_QUALIFIED,
+            "message": f"guided upgrade required: {reason['message']}",
+        }
+        for reason in reasons
+    )
+    if reasons:
+        return ROUTE_GUIDED, reasons, blockers
+    return (ROUTE_BLOCKED if blockers else ROUTE_PACKAGE), reasons, blockers
+
+
+def _fix_claim(vendor: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not vendor["claimed"]:
+        return None
+    return {
+        "claimed": True,
+        "basis": "vendor_cve_record",
+        "fixed_version": vendor["required_fixed_version"],
+        "cves": sorted({f["cve_id"] for f in vendor["findings"]}),
+    }
 
 
 def assess(
@@ -1184,61 +1451,13 @@ def assess(
     )
     topo = topology(system, cfg)
     prerequisites = _prerequisites(db, system, topo, qualification, cfg)
-    reasons: List[Dict[str, str]] = []
-    blockers: List[Dict[str, str]] = []
-    terminal = qualification is not None and qualification.get("code") in (
-        "same_version",
-        "downgrade",
+    route, reasons, blockers = _update_route(
+        upd,
+        qualification=qualification,
+        topo=topo,
+        identity=identity,
+        prerequisites=prerequisites,
     )
-    if upd is None or terminal:
-        route = ROUTE_NONE
-    else:
-        if qualification is not None and not qualification.get("qualified"):
-            reasons.append(
-                {
-                    "code": qualification.get("code") or "not_qualified",
-                    "message": qualification.get("reason") or "not qualified",
-                }
-            )
-        if topo["state"] != TOPOLOGY_SINGLE:
-            reasons.append(
-                {"code": f"topology_{topo['state']}", "message": topo["detail"]}
-            )
-        # Eligibility needs the offered release to be official. Provenance of the
-        # installed package decides whether a vendor result is confirmed, not
-        # whether an update may be offered; the shared installed-origin gate
-        # governs that.
-        if identity["offered"]["status"] != "official":
-            reasons.append(
-                {
-                    "code": "repository_identity_unverified",
-                    "message": "the offered release is not verified as the official "
-                    "release of this edition: " + identity["offered"]["reason"],
-                }
-            )
-        unmet = [
-            p for p in prerequisites if p["status"] == UNMET and p["id"] == "free_space"
-        ]
-        for item in unmet:
-            blockers.append(
-                {
-                    "code": CODE_NOT_QUALIFIED,
-                    "message": f"{item['label']}: {item['detail']}",
-                }
-            )
-        if reasons:
-            route = ROUTE_GUIDED
-            for reason in reasons:
-                blockers.append(
-                    {
-                        "code": CODE_NOT_QUALIFIED,
-                        "message": f"guided upgrade required: {reason['message']}",
-                    }
-                )
-        elif blockers:
-            route = ROUTE_BLOCKED
-        else:
-            route = ROUTE_PACKAGE
     return {
         "role": "server",
         "versions": {
@@ -1262,16 +1481,7 @@ def assess(
         ),
         "coverage": coverage(doc),
         "blockers": blockers,
-        "fix_claim": (
-            {
-                "claimed": True,
-                "basis": "vendor_cve_record",
-                "fixed_version": vendor["required_fixed_version"],
-                "cves": sorted({f["cve_id"] for f in vendor["findings"]}),
-            }
-            if vendor["claimed"]
-            else None
-        ),
+        "fix_claim": _fix_claim(vendor),
     }
 
 
@@ -1432,7 +1642,88 @@ def _readiness_codes(text: str) -> Tuple[List[str], List[str]]:
     return codes, [c for c in codes if c.isdigit() and c != "000"]
 
 
-def evaluate_pre_install(  # pylint: disable=too-many-locals
+def _recovery_blockers(
+    cfg: Dict[str, Any],
+    text: str,
+    *,
+    installed_version: Optional[str],
+    manager: Optional[str],
+    name: Optional[str],
+) -> List[Dict[str, str]]:
+    """Blockers unless both a data archive of the installed release and edition
+    and a configuration archive are usable."""
+    spec = cfg.get("prerequisites") or {}
+    sec = governed.sections(text)
+    now = governed.newest(sec.get("PRAXIS_NOW", []))
+    max_age = float(spec.get("backup_max_age_hours") or 24) * 3600
+    skew = float(spec.get("config_backup_max_clock_skew_seconds") or 300)
+    found = (
+        mappings.find_mapping_for_package(manager, name) if manager and name else None
+    )
+    installed_up = (
+        mappings.upstream_version(found[0], installed_version)
+        if found is not None and installed_version
+        else None
+    )
+    edition_id = found[1]["id"] if found is not None else None
+    if now is None:
+        return [
+            governed.fail(
+                CODE_PROBE_FAILED, "the host did not report the time of its backups"
+            )
+        ]
+    if installed_up is None:
+        return [
+            governed.fail(
+                CODE_PROBE_FAILED,
+                "the installed release is unknown, so a compatible backup cannot be confirmed",
+            )
+        ]
+    blockers = []
+    for label, key, pattern, version in (
+        ("data backup", "PRAXIS_DATA", _DATA_BACKUP, installed_up),
+        ("configuration backup", "PRAXIS_CONFIG", _CONFIG_BACKUP, None),
+    ):
+        problem = governed.recovery_problem(
+            label,
+            governed.archives(sec.get(key, [])),
+            pattern,
+            now=now,
+            max_age=max_age,
+            skew=skew,
+            compatible=_taken_from(version, edition_id) if version else None,
+            naming="the vendor's naming",
+        )
+        if problem:
+            blockers.append(
+                governed.fail(CODE_NOT_QUALIFIED, f"recovery is not ready: {problem}")
+            )
+    return blockers
+
+
+def _migration_blockers(text: str) -> List[Dict[str, str]]:
+    """Blockers unless the query answered and listed no unfinished migration."""
+    lines = [
+        ln.strip() for ln in text.splitlines() if ln.strip() and ln.strip() != _QUERY_OK
+    ]
+    if _QUERY_OK not in text or _UNAVAILABLE in text:
+        return [
+            governed.fail(
+                CODE_PROBE_FAILED,
+                "the host could not report background migration status; nothing was installed",
+            )
+        ]
+    if lines:
+        return [
+            governed.fail(
+                CODE_NOT_QUALIFIED,
+                f"{len(lines)} background migration(s) are unfinished; wait for them to finish",
+            )
+        ]
+    return []
+
+
+def evaluate_pre_install(
     cfg: Dict[str, Any],
     outputs: Sequence[str],
     *,
@@ -1452,77 +1743,18 @@ def evaluate_pre_install(  # pylint: disable=too-many-locals
                 CODE_PROBE_FAILED, "the GitLab prerequisite checks did not run"
             )
         ]
-    blockers = _service_blockers(cfg, outputs[0])
-    spec = cfg.get("prerequisites") or {}
-    sec = governed.sections(outputs[1])
-    now = governed.newest(sec.get("PRAXIS_NOW", []))
-    max_age = float(spec.get("backup_max_age_hours") or 24) * 3600
-    skew = float(spec.get("config_backup_max_clock_skew_seconds") or 300)
-    found = (
-        mappings.find_mapping_for_package(manager, name) if manager and name else None
-    )
-    installed_up = (
-        mappings.upstream_version(found[0], installed_version)
-        if found is not None and installed_version
-        else None
-    )
-    edition_id = found[1]["id"] if found is not None else None
-    if now is None:
-        blockers.append(
-            governed.fail(
-                CODE_PROBE_FAILED, "the host did not report the time of its backups"
-            )
-        )
-    elif installed_up is None:
-        blockers.append(
-            governed.fail(
-                CODE_PROBE_FAILED,
-                "the installed release is unknown, so a compatible backup cannot be confirmed",
-            )
-        )
-    else:
-        for label, key, pattern, version in (
-            ("data backup", "PRAXIS_DATA", _DATA_BACKUP, installed_up),
-            ("configuration backup", "PRAXIS_CONFIG", _CONFIG_BACKUP, None),
-        ):
-            problem = governed.recovery_problem(
-                label,
-                governed.archives(sec.get(key, [])),
-                pattern,
-                now=now,
-                max_age=max_age,
-                skew=skew,
-                compatible=_taken_from(version, edition_id) if version else None,
-                naming="the vendor's naming",
-            )
-            if problem:
-                blockers.append(
-                    governed.fail(
-                        CODE_NOT_QUALIFIED, f"recovery is not ready: {problem}"
-                    )
-                )
-    migrations = outputs[2]
-    lines = [
-        ln.strip()
-        for ln in migrations.splitlines()
-        if ln.strip() and ln.strip() != _QUERY_OK
-    ]
-    if _QUERY_OK not in migrations or _UNAVAILABLE in migrations:
-        blockers.append(
-            governed.fail(
-                CODE_PROBE_FAILED,
-                "the host could not report background migration status; nothing was installed",
-            )
-        )
-    elif lines:
-        blockers.append(
-            governed.fail(
-                CODE_NOT_QUALIFIED,
-                f"{len(lines)} background migration(s) are unfinished; wait for them to finish",
-            )
-        )
     return (
-        blockers + governed.disk_blockers(cfg, outputs[3]) + _ready_blockers(outputs[4])
+        _service_blockers(cfg, outputs[0])
+        + _recovery_blockers(
+            cfg,
+            outputs[1],
+            installed_version=installed_version,
+            manager=manager,
+            name=name,
+        )
+        + _migration_blockers(outputs[2])
+        + governed.disk_blockers(cfg, outputs[3])
+        + _ready_blockers(outputs[4])
     )
 
 
@@ -1579,7 +1811,128 @@ def runtime_identity(text: str) -> List[Dict[str, str]]:
     return found
 
 
-def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+def _installed_code(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """``(version, revision)`` of the code installed on the host."""
+    head = _VERSION_HEAD.match((text or "").split("PRAXIS_REVISION", 1)[0])
+    revision_lines = governed.sections(text).get("PRAXIS_REVISION", [])
+    return (
+        head.group(1) if head else None,
+        revision_lines[0] if revision_lines else None,
+    )
+
+
+def _installed_code_check(
+    installed_code: Optional[str], expected: Optional[str]
+) -> Tuple[str, str]:
+    if installed_code is None or not expected:
+        return "unknown", "the installed version file could not be read"
+    if installed_code != expected:
+        return (
+            "fail",
+            f"the installed code is {installed_code}, not the package version "
+            f"{expected}",
+        )
+    return "pass", f"the installed code is {installed_code}"
+
+
+def _running_identity_check(
+    text: str, expected: Optional[str], code_revision: Optional[str]
+) -> Tuple[str, str, Optional[str]]:
+    """``(status, detail, running version)`` from what the web process reports
+    about itself. The version is given only when it reports exactly one."""
+    identities = runtime_identity(text)
+    seen = {(i["version"], i["revision"]) for i in identities}
+    if not identities:
+        return (
+            "unknown",
+            "the running instance did not report its own version and revision",
+            None,
+        )
+    if len(seen) != 1:
+        return (
+            "fail",
+            "the running instance reports more than one version or revision",
+            None,
+        )
+    running, revision = next(iter(seen))
+    if expected and running != expected:
+        return (
+            "fail",
+            f"the running instance reports version {running}, not the installed "
+            f"{expected}",
+            running,
+        )
+    if not code_revision or len(code_revision) < 7:
+        return (
+            "unknown",
+            "the installed code revision could not be read to compare with the "
+            "running instance",
+            running,
+        )
+    if not (revision.startswith(code_revision) or code_revision.startswith(revision)):
+        return (
+            "fail",
+            f"the running instance reports revision {revision}, not the installed "
+            f"{code_revision}",
+            running,
+        )
+    return (
+        "pass",
+        f"the running instance reports {running} at revision {revision}",
+        running,
+    )
+
+
+def _services_check(
+    cfg: Dict[str, Any], services: Dict[str, Dict[str, Any]]
+) -> Tuple[str, str]:
+    if not services:
+        return "unknown", "the host did not report service states"
+    needed = (cfg.get("topology") or {}).get("local_services") or []
+    down = [n for n in needed if n not in services or services[n]["state"] != "run"]
+    if down:
+        return "fail", "not running: " + ", ".join(down)
+    return "pass", "every server role is running"
+
+
+def _restart_check(
+    restarted: Sequence[str],
+    services: Dict[str, Dict[str, Any]],
+    arrived: Optional[float],
+    now: Optional[float],
+) -> Tuple[str, str]:
+    """Whether the named services started after the installed code arrived."""
+    if not services or arrived is None or now is None:
+        return "unknown", "service start times could not be compared"
+    age = now - arrived
+    stale = [
+        n
+        for n in restarted
+        if n not in services
+        or services[n]["uptime"] is None
+        or services[n]["uptime"] >= age
+    ]
+    if stale:
+        return (
+            "fail",
+            "started before the installed code arrived on the host: "
+            + ", ".join(stale),
+        )
+    return "pass", "the services restarted after the update"
+
+
+def _readiness_check(text: str) -> Tuple[str, str]:
+    codes, answered = _readiness_codes(text)
+    if not codes:
+        return "unknown", "the readiness endpoint could not be queried"
+    if "200" in answered:
+        return "pass", "the readiness endpoint answered 200"
+    if answered:
+        return "fail", f"the readiness endpoint answered {answered[-1]}"
+    return "unknown", "the readiness endpoint did not answer"
+
+
+def evaluate_verification(
     cfg: Dict[str, Any],
     installed_version_upstream: Optional[str],
     outputs: Sequence[str],
@@ -1610,31 +1963,12 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
     outputs = list(outputs) + [""] * (5 - len(outputs))
     services = parse_services(outputs[0])
     sec = governed.sections(outputs[1])
-    file_text = (outputs[1] or "").split("PRAXIS_REVISION", 1)[0]
-    head = _VERSION_HEAD.match(file_text)
-    installed_code = head.group(1) if head else None
-    revision_lines = sec.get("PRAXIS_REVISION", [])
-    code_revision = revision_lines[0] if revision_lines else None
-    running = None
-    mtime = governed.newest(sec.get("PRAXIS_MTIME", []))
-    now = governed.newest(sec.get("PRAXIS_NOW", []))
+    installed_code, code_revision = _installed_code(outputs[1])
 
-    if installed_code is None or not installed_version_upstream:
-        add(
-            "installed_code_version",
-            "unknown",
-            "the installed version file could not be read",
-        )
-    elif installed_code != installed_version_upstream:
-        add(
-            "installed_code_version",
-            "fail",
-            f"the installed code is {installed_code}, not the package version "
-            f"{installed_version_upstream}",
-        )
-    else:
-        add("installed_code_version", "pass", f"the installed code is {installed_code}")
-
+    add(
+        "installed_code_version",
+        *_installed_code_check(installed_code, installed_version_upstream),
+    )
     status, detail, revision_source = governed.package_revision_check(
         outputs[4],
         expected_revision=expected_revision,
@@ -1643,110 +1977,50 @@ def evaluate_verification(  # pylint: disable=too-many-locals,too-many-branches,
         audited=audited,
     )
     add("package_revision", status, detail)
+    status, detail, running = _running_identity_check(
+        outputs[3], installed_version_upstream, code_revision
+    )
+    add("running_identity", status, detail)
+    add("services_running", *_services_check(cfg, services))
+    add(
+        "restarted_after_install",
+        *_restart_check(
+            spec.get("restarted_services") or [],
+            services,
+            governed.newest(sec.get("PRAXIS_MTIME", [])),
+            governed.newest(sec.get("PRAXIS_NOW", [])),
+        ),
+    )
+    add("readiness", *_readiness_check(outputs[2]))
 
-    identities = runtime_identity(outputs[3])
-    seen = {(i["version"], i["revision"]) for i in identities}
-    if not identities:
-        add(
-            "running_identity",
-            "unknown",
-            "the running instance did not report its own version and revision",
-        )
-    elif len(seen) != 1:
-        add(
-            "running_identity",
-            "fail",
-            "the running instance reports more than one version or revision",
-        )
-    else:
-        running, revision = next(iter(seen))
-        if installed_version_upstream and running != installed_version_upstream:
-            add(
-                "running_identity",
-                "fail",
-                f"the running instance reports version {running}, not the installed "
-                f"{installed_version_upstream}",
-            )
-        elif not code_revision or len(code_revision) < 7:
-            add(
-                "running_identity",
-                "unknown",
-                "the installed code revision could not be read to compare with the "
-                "running instance",
-            )
-        elif not (
-            revision.startswith(code_revision) or code_revision.startswith(revision)
-        ):
-            add(
-                "running_identity",
-                "fail",
-                f"the running instance reports revision {revision}, not the installed "
-                f"{code_revision}",
-            )
-        else:
-            add(
-                "running_identity",
-                "pass",
-                f"the running instance reports {running} at revision {revision}",
-            )
-
-    if not services:
-        add("services_running", "unknown", "the host did not report service states")
-    else:
-        needed = (cfg.get("topology") or {}).get("local_services") or []
-        down = [n for n in needed if n not in services or services[n]["state"] != "run"]
-        if down:
-            add("services_running", "fail", "not running: " + ", ".join(down))
-        else:
-            add("services_running", "pass", "every server role is running")
-
-    restarted = spec.get("restarted_services") or []
-    if not services or mtime is None or now is None:
-        add(
-            "restarted_after_install",
-            "unknown",
-            "service start times could not be compared",
-        )
-    else:
-        age = now - mtime
-        stale = [
-            n
-            for n in restarted
-            if n not in services
-            or services[n]["uptime"] is None
-            or services[n]["uptime"] >= age
-        ]
-        if stale:
-            add(
-                "restarted_after_install",
-                "fail",
-                "started before the installed code arrived on the host: "
-                + ", ".join(stale),
-            )
-        else:
-            add(
-                "restarted_after_install",
-                "pass",
-                "the services restarted after the update",
-            )
-
-    codes, answered = _readiness_codes(outputs[2])
-    if not codes:
-        add("readiness", "unknown", "the readiness endpoint could not be queried")
-    elif "200" in answered:
-        add("readiness", "pass", "the readiness endpoint answered 200")
-    elif answered:
-        add("readiness", "fail", f"the readiness endpoint answered {answered[-1]}")
-    else:
-        add("readiness", "unknown", "the readiness endpoint did not answer")
-
-    state = governed.verification_state(checks)
     return {
-        "state": state,
+        "state": governed.verification_state(checks),
         "running_version": running,
         "checks": checks,
         "revision_source": revision_source,
     }
+
+
+def _strict_source(
+    snap: Dict[str, Any], manager: str
+) -> Tuple[Optional[str], Optional[str]]:
+    """``(repository, problem)``: the one known source that offered the approved
+    revision on the strict repository path, or why there was none."""
+    # POLICY_REPOSITORY of the shared candidate rules: the strict path, which
+    # the dispatch re-validates against the host before every install.
+    if snap.get("policy") != "repository" or snap.get("package_manager") != manager:
+        return None, "that run did not use the strict repository path"
+    instances = {
+        (x.get("repo"), x.get("channel")) for x in snap.get("origin_sources") or []
+    }
+    repo = snap.get("origin_repo")
+    if (
+        snap.get("origin_sources_complete") is not True
+        or len(instances) != 1
+        or repo not in {r for r, _c in instances}
+    ):
+        return None, "the approved revision was not offered by exactly one known source"
+    return repo, None
 
 
 def _run_claim(
@@ -1766,20 +2040,9 @@ def _run_claim(
     bases = (spec.get("repositories") or {}).get(manager) or []
     if not marker or not bases:
         return "the mapping names no official repository for this edition"
-    # POLICY_REPOSITORY of the shared candidate rules: the strict path, which
-    # the dispatch re-validates against the host before every install.
-    if snap.get("policy") != "repository" or snap.get("package_manager") != manager:
-        return "that run did not use the strict repository path"
-    instances = {
-        (x.get("repo"), x.get("channel")) for x in snap.get("origin_sources") or []
-    }
-    repo = snap.get("origin_repo")
-    if (
-        snap.get("origin_sources_complete") is not True
-        or len(instances) != 1
-        or repo not in {r for r, _c in instances}
-    ):
-        return "the approved revision was not offered by exactly one known source"
+    repo, problem = _strict_source(snap, manager)
+    if problem:
+        return problem
     if not any(governed.repo_matches(manager, repo, base) for base in bases):
         return f"{repo} is not the official repository of the {marker} edition"
     target = package.requested_version_snapshot
@@ -1802,13 +2065,14 @@ def latest_deployment(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
     return _APPLICATION.latest_deployment(db, system_id)
 
 
+def _current_deployment(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
+    """Resolve ``latest_deployment`` at call time, so that replacing the public
+    lookup also replaces what verification and host checks read."""
+    return latest_deployment(db, system_id)
+
+
 _APPLICATION = governed.GovernedApplication(
-    MAPPING_ID,
-    "GitLab",
-    _run_claim,
-    lambda db, system_id: latest_deployment(
-        db, system_id
-    ),  # pylint: disable=unnecessary-lambda
+    MAPPING_ID, "GitLab", _run_claim, _current_deployment
 )
 revoke_changed_acquisitions = _APPLICATION.revoke_changed_acquisitions
 acquisition_binding = _APPLICATION.acquisition_binding

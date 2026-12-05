@@ -37,7 +37,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .. import mirror_gpg
+from .. import (
+    mirror_alerts,
+    mirror_gpg,
+    mirror_package_index,
+    mirror_retention,
+    mirror_upstream_verify,
+)
 from ..mirror_disk import check_free_space_gate
 from ..mirror_failures import MirrorFailure, log_failure
 from ..mirror_manifest import build_manifest, manifest_sha256
@@ -91,8 +97,6 @@ def perform_sync_for_mirror(
     Caller commits sync state on this session, then opens a fresh
     session for alert dispatch.
     """
-    from .. import mirror_alerts
-
     now = now or datetime.utcnow()
     slug = mirror.slug
 
@@ -100,13 +104,7 @@ def perform_sync_for_mirror(
 
     def fail(failure: MirrorFailure, detail: Optional[str] = None):
         _finalize_failed(db, mirror, run, now, failure, detail=detail)
-        if failure is MirrorFailure.UPSTREAM_SIGNATURE:
-            event = mirror_alerts.build_upstream_invalid_event(mirror, failure.value)
-        elif failure is MirrorFailure.DISK_SPACE:
-            event = mirror_alerts.build_disk_pressure_event(mirror, failure.value)
-        else:
-            event = mirror_alerts.build_sync_failed_event(mirror, failure.value)
-        events.append(event)
+        events.append(_failure_event(mirror, failure))
         return False, events
 
     # Refused before any tool runs. live/, run history and the stored
@@ -130,57 +128,15 @@ def perform_sync_for_mirror(
     except OSError as exc:
         return fail(MirrorFailure.PUBLISH, f"earlier publication unsettled: {exc}")
 
-    engine = engine_for(mirror)
+    refused = _fetch_into_work(db, mirror, run, work)
+    if refused is not None:
+        return fail(*refused)
 
-    # ---- (1) free-space gate ------------------------------------------------
-    estimate = engine.estimate_sync_bytes(mirror)
-    decision = check_free_space_gate(
-        estimate_bytes=estimate,
-        mirror_disk_budget=mirror.disk_budget_bytes,
-        current_disk_bytes=mirror.current_disk_bytes or 0,
-    )
-    run.estimate_unavailable = decision.estimate_unavailable
-
-    if not decision.allowed:
-        return fail(MirrorFailure.DISK_SPACE, decision.reason)
-
-    # ---- (2) engine subprocess ---------------------------------------------
-    anchors = _upstream_trust_anchors(db, mirror)
-    # Only the RPM engine takes trust keys, and only when there are any.
-    engine_options = {"trust_anchors": anchors} if anchors else {}
-    sync_result = engine.sync(mirror, work, **engine_options)
-    if not sync_result.ok:
-        return fail(
-            sync_result.failure or MirrorFailure.UPSTREAM_SYNC, sync_result.error_text
-        )
-
-    # debmirror keeps trace files from earlier runs. One that still names a
-    # credential must not be published again; removing it is left to the
-    # operator.
-    if tree_has_exposing_trace(work):
-        return fail(MirrorFailure.STAGING_CREDENTIAL)
-
-    # ---- (2.5) PRA-158 #4b: pre-sign upstream-verify gate ------------------
-    # Verifies upstream Release.gpg/InRelease/repomd.xml.asc against a
-    # transient keyring built from mirror_upstream_keys. Only fires
-    # for upstream_sync mirrors with verify_upstream_signature=true;
-    # imported_offline mirrors and operators who haven't opted in
-    # skip cleanly. Failure aborts the sync, fires the
-    # mirror_upstream_signature_invalid alert, and leaves live/
-    # untouched (PRA-157 invariant preserved).
-    if mirror.verify_upstream_signature and mirror.source_mode == "upstream_sync":
-        from .. import mirror_upstream_verify
-
-        verify = mirror_upstream_verify.verify_upstream_signatures(db, mirror, work)
-        if not verify.ok:
-            return fail(MirrorFailure.UPSTREAM_SIGNATURE, verify.error_text)
-
-    # ---- (3) PRA-158 fence: native sign + manifest sign in work/ -----------
-    # Fence ordering (project_pra158_design_locks.md): everything is
-    # signed in work/ + staged in snapshots-staging/<run_id>/ BEFORE
-    # publication. On any failure between here and the switch,
-    # cleanup_staged drops the per-run staging dir and the published tree
-    # is untouched.
+    # ---- (3) native sign + manifest sign in work/ --------------------------
+    # Fence ordering: everything is signed in work/ + staged in
+    # snapshots-staging/<run_id>/ BEFORE publication. On any failure between
+    # here and the switch, cleanup_staged drops the per-run staging dir and the
+    # published tree is untouched.
     try:
         sign_outcome = _sign_run_in_work(db, mirror, run, work)
     except Exception as exc:  # pylint: disable=broad-except
@@ -205,36 +161,8 @@ def perform_sync_for_mirror(
             )
 
             # ---- (5) finalize ok -------------------------------------------
-            run.status = "ok"
-            run.finished_at = now
-            run.byte_count = sign_outcome.manifest_byte_count
-            run.package_count = sign_outcome.manifest_package_count
-            run.manifest_sha256 = sign_outcome.manifest_sha256
-            run.manifest_path = str(manifest_path)
-            run.manifest_signature_path = str(sig_path)
-            run.signed_with_key_id = sign_outcome.signed_with_key_id
-            run.error_text = None
-
-            # Derived per-package index for the preflight availability
-            # resolver. Reads the manifest file once, writes one row per parsed
-            # package entry into mirror_sync_run_packages. Use the safe wrapper
-            # so an index failure never breaks the parent sync transaction; the
-            # backfill helper retries on first preflight.
-            from .. import mirror_package_index  # local import: avoid cycles
-
-            mirror_package_index.populate_from_run_safe(db, run)
-
-            mirror.last_sync_finished_at = now
-            mirror.last_sync_status = "ok"
-            mirror.last_sync_error = None
-            mirror.current_disk_bytes = run.byte_count
-
-            # Clear any prior on-disk error breadcrumb so an operator looking
-            # at .last-error in the volume sees a fresh state.
-            try:
-                last_error_path(slug).unlink(missing_ok=True)
-            except OSError as exc:  # pragma: no cover - belt
-                logger.warning("couldn't unlink .last-error for %s: %s", slug, exc)
+            _record_success(run, now, sign_outcome, manifest_path, sig_path)
+            _index_and_update_mirror(db, mirror, run, now)
 
             # Recovery alert: gated on the failed-to-ok transition. The
             # caller's prior_status capture happens before the claim path
@@ -258,9 +186,9 @@ def perform_sync_for_mirror(
             # inside retention (orphaned files surface via logs); a DB /
             # session error here SHOULD bubble so the caller's belt-finalize
             # rolls back rather than pretending the sync was clean.
-            from ..mirror_retention import apply_retention_for_mirror
-
-            retention = apply_retention_for_mirror(db, mirror, defer_files=True)
+            retention = mirror_retention.apply_retention_for_mirror(
+                db, mirror, defer_files=True
+            )
 
             publication.commit(db, run)
     except OSError as exc:
@@ -268,11 +196,111 @@ def perform_sync_for_mirror(
         return fail(MirrorFailure.PUBLISH, f"publication failed: {exc}")
 
     # The new generation is confirmed and the dropped rows are gone.
-    from ..mirror_retention import remove_dropped_files
-
-    remove_dropped_files(slug, retention.deferred)
+    mirror_retention.remove_dropped_files(slug, retention.deferred)
 
     return True, events
+
+
+def _failure_event(
+    mirror, failure: MirrorFailure  # noqa: ANN001
+) -> "mirror_alerts.MirrorAlertEvent":
+    if failure is MirrorFailure.UPSTREAM_SIGNATURE:
+        return mirror_alerts.build_upstream_invalid_event(mirror, failure.value)
+    if failure is MirrorFailure.DISK_SPACE:
+        return mirror_alerts.build_disk_pressure_event(mirror, failure.value)
+    return mirror_alerts.build_sync_failed_event(mirror, failure.value)
+
+
+def _fetch_into_work(
+    db, mirror, run, work: Path  # noqa: ANN001
+) -> Optional[Tuple[MirrorFailure, Optional[str]]]:
+    """Fetch upstream into ``work`` and check what arrived. Returns the failure
+    category and detail that refuse the run, or ``None``.
+    """
+    engine = engine_for(mirror)
+
+    # ---- (1) free-space gate ------------------------------------------------
+    estimate = engine.estimate_sync_bytes(mirror)
+    decision = check_free_space_gate(
+        estimate_bytes=estimate,
+        mirror_disk_budget=mirror.disk_budget_bytes,
+        current_disk_bytes=mirror.current_disk_bytes or 0,
+    )
+    run.estimate_unavailable = decision.estimate_unavailable
+
+    if not decision.allowed:
+        return MirrorFailure.DISK_SPACE, decision.reason
+
+    # ---- (2) engine subprocess ---------------------------------------------
+    anchors = _upstream_trust_anchors(db, mirror)
+    # Only the RPM engine takes trust keys, and only when there are any.
+    engine_options = {"trust_anchors": anchors} if anchors else {}
+    sync_result = engine.sync(mirror, work, **engine_options)
+    if not sync_result.ok:
+        return (
+            sync_result.failure or MirrorFailure.UPSTREAM_SYNC,
+            sync_result.error_text,
+        )
+
+    # debmirror keeps trace files from earlier runs. One that still names a
+    # credential must not be published again; removing it is left to the
+    # operator.
+    if tree_has_exposing_trace(work):
+        return MirrorFailure.STAGING_CREDENTIAL, None
+
+    # ---- (2.5) pre-sign upstream-verify gate -------------------------------
+    # Verifies upstream Release.gpg/InRelease/repomd.xml.asc against a
+    # transient keyring built from mirror_upstream_keys. Only fires for
+    # upstream_sync mirrors with verify_upstream_signature=true;
+    # imported_offline mirrors and operators who haven't opted in skip cleanly.
+    # Failure aborts the sync, fires the mirror_upstream_signature_invalid
+    # alert, and leaves live/ untouched.
+    if mirror.verify_upstream_signature and mirror.source_mode == "upstream_sync":
+        verify = mirror_upstream_verify.verify_upstream_signatures(db, mirror, work)
+        if not verify.ok:
+            return MirrorFailure.UPSTREAM_SIGNATURE, verify.error_text
+    return None
+
+
+def _record_success(
+    run,  # noqa: ANN001
+    now: datetime,
+    sign_outcome: "_SignOutcome",
+    manifest_path: Path,
+    sig_path: Path,
+) -> None:
+    """Put the signed, published result on the run row."""
+    run.status = "ok"
+    run.finished_at = now
+    run.byte_count = sign_outcome.manifest_byte_count
+    run.package_count = sign_outcome.manifest_package_count
+    run.manifest_sha256 = sign_outcome.manifest_sha256
+    run.manifest_path = str(manifest_path)
+    run.manifest_signature_path = str(sig_path)
+    run.signed_with_key_id = sign_outcome.signed_with_key_id
+    run.error_text = None
+
+
+def _index_and_update_mirror(db, mirror, run, now: datetime) -> None:  # noqa: ANN001
+    """Index the run's packages and bring the mirror row up to date."""
+    # Derived per-package index for the preflight availability resolver. Reads
+    # the manifest file once, writes one row per parsed package entry into
+    # mirror_sync_run_packages. Use the safe wrapper so an index failure never
+    # breaks the parent sync transaction; the backfill helper retries on first
+    # preflight.
+    mirror_package_index.populate_from_run_safe(db, run)
+
+    mirror.last_sync_finished_at = now
+    mirror.last_sync_status = "ok"
+    mirror.last_sync_error = None
+    mirror.current_disk_bytes = run.byte_count
+
+    # Clear any prior on-disk error breadcrumb so an operator looking at
+    # .last-error in the volume sees a fresh state.
+    try:
+        last_error_path(mirror.slug).unlink(missing_ok=True)
+    except OSError as exc:  # pragma: no cover - belt
+        logger.warning("couldn't unlink .last-error for %s: %s", mirror.slug, exc)
 
 
 def _upstream_trust_anchors(db, mirror) -> List[str]:  # noqa: ANN001

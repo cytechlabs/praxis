@@ -157,33 +157,41 @@ class _Statement:
         """Why this statement cannot settle ``release``, or None."""
         if not self.readable or self.start is None:
             return "a version statement of the record cannot be read"
-        here = series(release)
         if self.single:
-            if (
-                self.status == AFFECTED
-                and release > self.start
-                and here == series(self.start)
-            ):
-                return (
-                    f"the record names only {release_text(self.start)} and does "
-                    "not say which later release of that series is fixed"
-                )
-            return None
+            return self._single_version_doubt(release, self.start)
+        return self._range_doubt(release, self.start)
+
+    def _single_version_doubt(self, release: Release, start: Release) -> Optional[str]:
+        """The doubt a statement naming exactly one release leaves."""
+        if (
+            self.status == AFFECTED
+            and release > start
+            and series(release) == series(start)
+        ):
+            return (
+                f"the record names only {release_text(start)} and does "
+                "not say which later release of that series is fixed"
+            )
+        return None
+
+    def _range_doubt(self, release: Release, start: Release) -> Optional[str]:
+        """The doubt a version range leaves."""
+        here = series(release)
         last = series(self.end) if self.end is not None else None
         if (
             self.unreadable_change
-            and release >= self.start
+            and release >= start
             and (last is None or here <= last)
         ):
             return "the record changes status at a point that cannot be read"
         if (
-            self.start[3]
-            and here == series(self.start)
+            start[3]
+            and here == series(start)
             and (self.end is None or release < self.end)
         ):
             return (
                 f"a range of the record starts at the security build "
-                f"{release_text(self.start)}, so the releases around it are not "
+                f"{release_text(start)}, so the releases around it are not "
                 "settled"
             )
         return None
@@ -235,33 +243,53 @@ class RecordView:
         said = {s.status_at(release) for s in inside}
         if AFFECTED in said and "unaffected" in said:
             return UNKNOWN, "the record says both affected and unaffected"
-        own = [p for p in self.fix_points() if series(p) == series(release)]
-        fixed_here = bool(own) and max(own) <= release
+        fixed = self._fix_reached(release)
         if AFFECTED in said:
-            holding = [s for s in inside if s.status_at(release) == AFFECTED]
-            if fixed_here and all(s.spans_past(release) for s in holding):
-                return UNKNOWN, (
-                    f"the record names {release_text(max(own))} as a fixed release "
-                    "of this series, yet a wider range of it still includes this "
-                    "release"
-                )
-            return AFFECTED, "inside an affected range of the record"
+            return _affected_verdict(release, inside, fixed)
         if doubts:
             return UNKNOWN, doubts[0]
         if "unaffected" in said:
             return CLEAR, "the record lists the release as unaffected"
         if said:
             return UNKNOWN, "the record gives the release no settled status"
+        return self._unlisted_verdict(fixed)
+
+    def _fix_reached(self, release: Release) -> Optional[Release]:
+        """The highest fix point of the release's series, when the release is at
+        or above it."""
+        own = [p for p in self.fix_points() if series(p) == series(release)]
+        if own and max(own) <= release:
+            return max(own)
+        return None
+
+    def _unlisted_verdict(self, fixed: Optional[Release]) -> Tuple[str, str]:
+        """``(state, reason)`` for a release no statement covers or doubts."""
         if self.default == "unaffected":
             return CLEAR, "outside every affected range of the record"
         if self.default == AFFECTED:
             return AFFECTED, "the record treats unlisted releases as affected"
-        if fixed_here:
+        if fixed is not None:
             return CLEAR, (
-                f"at or above {release_text(max(own))}, the release the record "
+                f"at or above {release_text(fixed)}, the release the record "
                 "names as fixed in this series"
             )
         return UNKNOWN, "the record does not say about releases it does not list"
+
+
+def _affected_verdict(
+    release: Release, inside: Sequence[_Statement], fixed: Optional[Release]
+) -> Tuple[str, str]:
+    """``(state, reason)`` for a release that some of the ``inside`` statements
+    place in an affected range. A fix of its own series contradicts them only
+    when every one of those is a wider range."""
+    holding = [s for s in inside if s.status_at(release) == AFFECTED]
+    if fixed is not None and all(s.spans_past(release) for s in holding):
+        return UNKNOWN, (
+            f"the record names {release_text(fixed)} as a fixed release "
+            "of this series, yet a wider range of it still includes this "
+            "release"
+        )
+    return AFFECTED, "inside an affected range of the record"
 
 
 def first_clear(views: Sequence[RecordView], above: Release) -> Optional[Release]:
@@ -284,6 +312,31 @@ def fixed_branches(view: RecordView) -> List[Dict[str, str]]:
     ]
 
 
+def _product_entries(
+    spec: Dict[str, Any], affected: Sequence[Dict[str, Any]]
+) -> Tuple[List[Tuple[Dict[str, Any], List[str]]], List[Dict[str, Any]]]:
+    """``(explicit, bare)`` of the vendor's own entries: those naming a product
+    that identifies editions, each with those editions, and those naming only the
+    shared product."""
+    vendors = {str(v).lower() for v in spec.get("vendors") or []}
+    products = {
+        str(name).lower(): list(editions)
+        for name, editions in (spec.get("products") or {}).items()
+    }
+    shared = str(spec.get("shared_product") or "").lower()
+    explicit: List[Tuple[Dict[str, Any], List[str]]] = []
+    bare: List[Dict[str, Any]] = []
+    for entry in affected or []:
+        if str(entry.get("vendor") or "").strip().lower() not in vendors:
+            continue
+        product = str(entry.get("product") or "").strip().lower()
+        if product in products:
+            explicit.append((entry, products[product]))
+        elif product and product == shared:
+            bare.append(entry)
+    return explicit, bare
+
+
 def edition_entries(
     cfg: Dict[str, Any], affected: Sequence[Dict[str, Any]], edition: str
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Set[str]]:
@@ -295,23 +348,8 @@ def edition_entries(
     it is empty for a record that concerns no server product (a plugin, an agent
     or another product of the vendor)."""
     spec = cfg.get("vendor_records") or {}
-    vendors = {str(v).lower() for v in spec.get("vendors") or []}
-    products = {
-        str(name).lower(): list(editions)
-        for name, editions in (spec.get("products") or {}).items()
-    }
-    shared = str(spec.get("shared_product") or "").lower()
     base = str(spec.get("shared_product_edition") or "")
-    explicit: List[Tuple[Dict[str, Any], List[str]]] = []
-    bare: List[Dict[str, Any]] = []
-    for entry in affected or []:
-        if str(entry.get("vendor") or "").strip().lower() not in vendors:
-            continue
-        product = str(entry.get("product") or "").strip().lower()
-        if product in products:
-            explicit.append((entry, products[product]))
-        elif product and product == shared:
-            bare.append(entry)
+    explicit, bare = _product_entries(spec, affected)
     named = {e for _entry, editions in explicit for e in editions}
     if bare:
         named.add(base)

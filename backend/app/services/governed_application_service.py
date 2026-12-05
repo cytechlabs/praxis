@@ -27,7 +27,17 @@ import json
 import re
 import shlex
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -232,6 +242,20 @@ def topology(system: Optional[System], cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"state": state, "detail": why}
 
 
+def _filesystem_for(
+    disks: Sequence[Dict[str, Any]], path: str
+) -> Optional[Dict[str, Any]]:
+    """The known filesystem with the longest mount point that holds ``path``."""
+    best = None
+    for disk in disks:
+        mount = str(disk.get("mountpoint") or "")
+        if (
+            path == mount or path.startswith(mount.rstrip("/") + "/") or mount == "/"
+        ) and (best is None or len(mount) > len(str(best.get("mountpoint")))):
+            best = disk
+    return best
+
+
 def free_space(db: Session, system_id: int, cfg: Dict[str, Any]) -> Dict[str, Any]:
     spec = cfg.get("prerequisites") or {}
     need = int(spec.get("min_free_bytes") or 0)
@@ -246,15 +270,7 @@ def free_space(db: Session, system_id: int, cfg: Dict[str, Any]) -> Dict[str, An
         }
     worst: Optional[int] = None
     for path in spec.get("free_space_paths") or []:
-        best = None
-        for disk in disks:
-            mount = str(disk.get("mountpoint") or "")
-            if (
-                path == mount
-                or path.startswith(mount.rstrip("/") + "/")
-                or mount == "/"
-            ) and (best is None or len(mount) > len(str(best.get("mountpoint")))):
-                best = disk
+        best = _filesystem_for(disks, path)
         if best is None:
             return {
                 **base,
@@ -552,7 +568,26 @@ def installed_revisions(text: str) -> List[Dict[str, str]]:
     return found
 
 
-def audited_revision(  # pylint: disable=too-many-arguments,too-many-return-statements
+def _audit_age_problem(
+    audited_at: datetime,
+    *,
+    deployed_at: Optional[datetime],
+    limit: Any,
+    now: datetime,
+) -> Optional[str]:
+    """Why an audit time is not current evidence, or None when it is."""
+    if audited_at > now:
+        return "the inventory audit time is in the future"
+    if deployed_at is not None and audited_at <= deployed_at:
+        return "the inventory was not audited after the latest deployment finished"
+    if not isinstance(limit, (int, float)) or limit <= 0:
+        return "the mapping sets no inventory age limit"
+    if (now - audited_at).total_seconds() > limit * 3600:
+        return f"the inventory was audited more than {limit} hours ago"
+    return None
+
+
+def audited_revision(  # pylint: disable=too-many-arguments
     cfg: Dict[str, Any],
     *,
     installed_version: Optional[str],
@@ -584,26 +619,11 @@ def audited_revision(  # pylint: disable=too-many-arguments,too-many-return-stat
             "detail": f"the audited inventory lists {have or installed_version}, not "
             f"the expected {want or expected}",
         }
-    if audited_at > now:
-        return {
-            "status": "unknown",
-            "detail": "the inventory audit time is in the future",
-        }
-    if deployed_at is not None and audited_at <= deployed_at:
-        return {
-            "status": "unknown",
-            "detail": "the inventory was not audited after the latest deployment finished",
-        }
-    if not isinstance(limit, (int, float)) or limit <= 0:
-        return {
-            "status": "unknown",
-            "detail": "the mapping sets no inventory age limit",
-        }
-    if (now - audited_at).total_seconds() > limit * 3600:
-        return {
-            "status": "unknown",
-            "detail": f"the inventory was audited more than {limit} hours ago",
-        }
+    problem = _audit_age_problem(
+        audited_at, deployed_at=deployed_at, limit=limit, now=now
+    )
+    if problem is not None:
+        return {"status": "unknown", "detail": problem}
     return {
         "status": "pass",
         "detail": f"the inventory audited at {audited_at.isoformat()}Z lists {want}",
@@ -713,6 +733,46 @@ def revocation(
     )
 
 
+def _installed_verdict(
+    installed: Sequence[Dict[str, str]], want: str
+) -> Tuple[str, str, Optional[str]]:
+    """The verdict on the instances the package manager reports installed."""
+    revisions = {e["revision"] for e in installed}
+    if len(revisions) > 1:
+        return (
+            "unknown",
+            "the package manager reports more than one installed revision: "
+            + ", ".join(sorted(revisions)),
+            None,
+        )
+    found = installed[0]["revision"]
+    if found == want:
+        return "pass", f"the package manager reports {want} installed", "live"
+    return (
+        "fail",
+        f"the package manager reports {found} installed, not the expected {want}",
+        None,
+    )
+
+
+def _audited_verdict(
+    audited: Optional[Dict[str, Any]],
+) -> Tuple[str, str, Optional[str]]:
+    """The verdict when the package manager did not answer."""
+    if audited and audited.get("status") == "pass":
+        return (
+            "pass",
+            audited["detail"] + " (the live check was not answered)",
+            "audited",
+        )
+    why = (audited or {}).get("detail") or "no inventory evidence"
+    return (
+        "unknown",
+        "the package manager did not report the installed revision and " + why,
+        None,
+    )
+
+
 def package_revision_check(
     text: str,
     *,
@@ -738,7 +798,16 @@ def package_revision_check(
         if not expected_architecture or e["arch"] == expected_architecture
     ]
     installed = [e for e in relevant if e["state"] == "installed"]
-    if live and not relevant:
+    if installed:
+        return _installed_verdict(installed, want)
+    if relevant:
+        states = ", ".join(sorted({e["state"] for e in relevant}))
+        return (
+            "fail",
+            f"the package manager reports the package as {states}, not installed",
+            None,
+        )
+    if live:
         return (
             "fail",
             "the package manager reports the package only for architecture "
@@ -746,41 +815,7 @@ def package_revision_check(
             + f", not {expected_architecture}",
             None,
         )
-    if relevant and not installed:
-        states = ", ".join(sorted({e["state"] for e in relevant}))
-        return (
-            "fail",
-            f"the package manager reports the package as {states}, not installed",
-            None,
-        )
-    if len({e["revision"] for e in installed}) > 1:
-        return (
-            "unknown",
-            "the package manager reports more than one installed revision: "
-            + ", ".join(sorted({e["revision"] for e in installed})),
-            None,
-        )
-    if installed:
-        if installed[0]["revision"] == want:
-            return "pass", f"the package manager reports {want} installed", "live"
-        return (
-            "fail",
-            f"the package manager reports {installed[0]['revision']} installed, "
-            f"not the expected {want}",
-            None,
-        )
-    if audited and audited.get("status") == "pass":
-        return (
-            "pass",
-            audited["detail"] + " (the live check was not answered)",
-            "audited",
-        )
-    why = (audited or {}).get("detail") or "no inventory evidence"
-    return (
-        "unknown",
-        "the package manager did not report the installed revision and " + why,
-        None,
-    )
+    return _audited_verdict(audited)
 
 
 def verification_state(checks: Sequence[Dict[str, str]]) -> str:
@@ -797,6 +832,109 @@ RunClaim = Callable[
     [Dict[str, Any], Optional[str], str, Any, Dict[str, Any]],
     Union[str, Tuple[str, str]],
 ]
+
+
+class _VouchingRun(NamedTuple):
+    """A successful, unrevoked governed run and what it can vouch for."""
+
+    package: PatchUpdateExecutionHostPackage
+    host: PatchUpdateExecutionHost
+    offered_epoch: Optional[int]
+    repository: str
+    identity: str
+
+
+def _apt_editions(doc: Dict[str, Any]) -> Dict[str, str]:
+    """Edition id by name of each APT server package the mapping lists."""
+    return {
+        entry["name"]: edition["id"]
+        for edition in doc.get("editions") or []
+        for entry in edition.get("packages") or []
+        if entry.get("manager") == origins.MANAGER_APT
+    }
+
+
+def _listed_identities(
+    inventory: Sequence[Dict[str, Any]],
+) -> Dict[Tuple[str, str], Optional[str]]:
+    """Package identity by ``(name, architecture)`` of an APT listing."""
+    listed: Dict[Tuple[str, str], Optional[str]] = {}
+    for entry in inventory:
+        listed[(entry.get("name") or "", entry.get("architecture") or "")] = (
+            origins.package_identity(
+                "deb",
+                entry.get("epoch"),
+                entry.get("version"),
+                entry.get("architecture"),
+            )
+        )
+    return listed
+
+
+def _departure(
+    listed: Dict[Tuple[str, str], Optional[str]],
+    key: Tuple[str, str],
+    want: str,
+    complete: bool,
+) -> Optional[Tuple[str, Optional[str]]]:
+    """``(reason, observed identity)`` when a listing shows the host has left the
+    revision ``want``; None when it still holds it or proves nothing."""
+    if key in listed:
+        return None if listed[key] == want else ("different_revision", listed[key])
+    return ("removed", None) if complete else None
+
+
+def _check_lapse(
+    checked_at: datetime,
+    *,
+    expires: datetime,
+    deployment: Optional[Dict[str, Any]],
+    max_age_hours: float,
+    now: datetime,
+) -> Optional[str]:
+    """Why a recorded host check is no longer current, or None while it is."""
+    if checked_at > now or now > expires:
+        return (
+            f"the last host check is older than {max_age_hours:g} hours or "
+            "carries an implausible time"
+        )
+    if (
+        deployment is not None
+        and deployment["at"] is not None
+        and checked_at <= deployment["at"]
+    ):
+        return "a deployment finished after the last host check"
+    return None
+
+
+def _lapsed_checks(
+    checks: Sequence[Dict[str, str]], lapsed: str
+) -> List[Dict[str, str]]:
+    """The checks of a lapsed record: what passed is no longer evidence."""
+    return [
+        (
+            {**c, "status": "unknown", "detail": f"{lapsed}; check again"}
+            if c.get("status") == "pass"
+            else c
+        )
+        for c in checks
+    ]
+
+
+def _checked_this(
+    ctx: Dict[str, Any],
+    installation: Package,
+    target: Dict[str, Any],
+    expected: Optional[str],
+) -> bool:
+    """Whether a recorded verification was made for exactly this installation row,
+    package, architecture and revision."""
+    return (
+        ctx.get("package_id") == installation.id
+        and ctx.get("package") == target["package"]
+        and ctx.get("architecture") == target["architecture"]
+        and revision_key(ctx.get("installed_version"), ctx.get("epoch")) == expected
+    )
 
 
 def _context(row: AuditEvent) -> Dict[str, Any]:
@@ -953,7 +1091,24 @@ class GovernedApplication:
         )
         return None if row is None else (row, _context(row))
 
-    def host_check(  # pylint: disable=too-many-arguments,too-many-locals
+    def _deciding_check(
+        self, db: Session, system_id: int
+    ) -> Optional[Tuple[AuditEvent, Dict[str, Any]]]:
+        """The recorded host check that decides: the newest one, unless it passed
+        and another failed at or after the time it began to look."""
+        found = self._latest_event(db, system_id, HOST_CHECK_ACTION)
+        if found is None:
+            return None
+        row, ctx = found
+        if ctx.get("state") != HOST_CHECK_PASSED:
+            return found
+        try:
+            began = datetime.fromisoformat(str(ctx.get("started_at")))
+        except ValueError:
+            began = row.timestamp
+        return self._failed_check_since(db, system_id, began) or found
+
+    def host_check(  # pylint: disable=too-many-arguments
         self,
         db: Session,
         system_id: int,
@@ -983,31 +1138,23 @@ class GovernedApplication:
                 "artifact": None,
             }
 
-        found = self._latest_event(db, system_id, HOST_CHECK_ACTION)
+        found = self._deciding_check(db, system_id)
         if found is None:
             return required("no host check is recorded for this installation")
         row, ctx = found
-        if ctx.get("state") == HOST_CHECK_PASSED:
-            try:
-                began = datetime.fromisoformat(str(ctx.get("started_at")))
-            except ValueError:
-                began = row.timestamp
-            row, ctx = self._failed_check_since(db, system_id, began) or (row, ctx)
         if ctx.get("binding") != binding:
             return required(
                 "the installation or the offered package changed since the last "
                 "host check"
             )
         expires = row.timestamp + timedelta(hours=max_age_hours)
-        dep = self.deployments(db, system_id)
-        lapsed = None
-        if row.timestamp > now or now > expires:
-            lapsed = (
-                f"the last host check is older than {max_age_hours:g} hours or "
-                "carries an implausible time"
-            )
-        elif dep is not None and dep["at"] is not None and row.timestamp <= dep["at"]:
-            lapsed = "a deployment finished after the last host check"
+        lapsed = _check_lapse(
+            row.timestamp,
+            expires=expires,
+            deployment=self.deployments(db, system_id),
+            max_age_hours=max_age_hours,
+            now=now,
+        )
         state = ctx.get("state")
         if state not in (HOST_CHECK_PASSED, HOST_CHECK_FAILED):
             state = HOST_CHECK_UNKNOWN
@@ -1015,14 +1162,7 @@ class GovernedApplication:
         if lapsed is not None:
             if state == HOST_CHECK_PASSED:
                 return required(lapsed)
-            checks = [
-                (
-                    {**c, "status": "unknown", "detail": f"{lapsed}; check again"}
-                    if c.get("status") == "pass"
-                    else c
-                )
-                for c in checks
-            ]
+            checks = _lapsed_checks(checks, lapsed)
         return {
             "state": state,
             "reason": lapsed,
@@ -1074,7 +1214,69 @@ class GovernedApplication:
             "at": max(moments) if moments else None,
         }
 
-    def revoke_changed_acquisitions(  # pylint: disable=too-many-locals
+    @staticmethod
+    def _newest_successful_runs(
+        db: Session, system_id: int, names: Sequence[str]
+    ) -> List[Tuple[PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost]]:
+        """The newest governed run of each named package on the host, kept only
+        where that newest run succeeded."""
+        latest = [
+            row_id
+            for (row_id,) in db.query(func.max(PatchUpdateExecutionHostPackage.id))
+            .join(
+                PatchUpdateExecutionHost,
+                PatchUpdateExecutionHost.id
+                == PatchUpdateExecutionHostPackage.execution_host_id,
+            )
+            .filter(
+                PatchUpdateExecutionHost.system_id_snapshot == system_id,
+                PatchUpdateExecutionHostPackage.package_name.in_(names),
+            )
+            .group_by(PatchUpdateExecutionHostPackage.package_name)
+            .all()
+        ]
+        if not latest:
+            return []
+        return (
+            db.query(PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost)
+            .join(
+                PatchUpdateExecutionHost,
+                PatchUpdateExecutionHost.id
+                == PatchUpdateExecutionHostPackage.execution_host_id,
+            )
+            .filter(
+                PatchUpdateExecutionHostPackage.id.in_(latest),
+                PatchUpdateExecutionHostPackage.outcome == "succeeded",
+            )
+            .all()
+        )
+
+    def _withdrawable_claim(
+        self,
+        db: Session,
+        cfg: Dict[str, Any],
+        editions: Dict[str, str],
+        run: Tuple[PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost],
+        observed_at: datetime,
+    ) -> Optional[Tuple[Optional[str], str]]:
+        """``(architecture, identity)`` a run vouches for and an observation made
+        at ``observed_at`` may withdraw, or None: the observation must follow the
+        run, nothing may have been withdrawn yet and the run must be eligible."""
+        package, host = run
+        moment = run_moment(package, host)
+        if moment is None or observed_at <= moment or revocation(db, package):
+            return None
+        snap = approved_candidate(db, host, package)
+        if snap is None:
+            return None
+        claim = self.run_claim(
+            cfg, editions[package.package_name], origins.MANAGER_APT, package, snap
+        )
+        if isinstance(claim, str):
+            return None
+        return snap.get("package_architecture"), claim[1]
+
+    def revoke_changed_acquisitions(
         self,
         db: Session,
         system_id: int,
@@ -1108,81 +1310,34 @@ class GovernedApplication:
         if doc is None:
             return []
         cfg = doc.get("assessor_config") or {}
-        editions = {
-            entry["name"]: edition["id"]
-            for edition in doc.get("editions") or []
-            for entry in edition.get("packages") or []
-            if entry.get("manager") == origins.MANAGER_APT
-        }
+        editions = _apt_editions(doc)
         if not editions:
             return []
-        latest = [
-            row_id
-            for (row_id,) in db.query(func.max(PatchUpdateExecutionHostPackage.id))
-            .join(
-                PatchUpdateExecutionHost,
-                PatchUpdateExecutionHost.id
-                == PatchUpdateExecutionHostPackage.execution_host_id,
-            )
-            .filter(
-                PatchUpdateExecutionHost.system_id_snapshot == system_id,
-                PatchUpdateExecutionHostPackage.package_name.in_(sorted(editions)),
-            )
-            .group_by(PatchUpdateExecutionHostPackage.package_name)
-            .all()
-        ]
-        if not latest:
+        runs = self._newest_successful_runs(db, system_id, sorted(editions))
+        if not runs:
             return []
-        runs = (
-            db.query(PatchUpdateExecutionHostPackage, PatchUpdateExecutionHost)
-            .join(
-                PatchUpdateExecutionHost,
-                PatchUpdateExecutionHost.id
-                == PatchUpdateExecutionHostPackage.execution_host_id,
-            )
-            .filter(
-                PatchUpdateExecutionHostPackage.id.in_(latest),
-                PatchUpdateExecutionHostPackage.outcome == "succeeded",
-            )
-            .all()
-        )
-        listed: Dict[Tuple[str, str], Optional[str]] = {}
-        for entry in inventory:
-            listed[(entry.get("name") or "", entry.get("architecture") or "")] = (
-                origins.package_identity(
-                    "deb",
-                    entry.get("epoch"),
-                    entry.get("version"),
-                    entry.get("architecture"),
-                )
-            )
+        listed = _listed_identities(inventory)
         written: List[PackageAcquisitionRevocation] = []
         for package, host in runs:
-            moment = run_moment(package, host)
-            if moment is None or observed_at <= moment or revocation(db, package):
-                continue
-            snap = approved_candidate(db, host, package)
-            if snap is None:
-                continue
-            claim = self.run_claim(
-                cfg, editions[package.package_name], origins.MANAGER_APT, package, snap
+            claim = self._withdrawable_claim(
+                db, cfg, editions, (package, host), observed_at
             )
-            if isinstance(claim, str):
+            if claim is None:
                 continue
-            _repo, want = claim
-            key = (package.package_name, snap.get("package_architecture") or "")
-            present = key in listed
-            if present and listed[key] == want:
+            architecture, want = claim
+            departure = _departure(
+                listed, (package.package_name, architecture or ""), want, complete
+            )
+            if departure is None:
                 continue
-            if not present and not complete:
-                continue
+            reason, observed_identity = departure
             row = PackageAcquisitionRevocation(
                 system_id=system_id,
                 package_name=package.package_name,
-                architecture=snap.get("package_architecture"),
+                architecture=architecture,
                 execution_package_id=package.id,
-                reason="different_revision" if present else "removed",
-                observed_identity=listed[key] if present else None,
+                reason=reason,
+                observed_identity=observed_identity,
                 observed_at=observed_at,
             )
             db.add(row)
@@ -1190,6 +1345,44 @@ class GovernedApplication:
         if written:
             db.commit()
         return written
+
+    def _vouching_run(
+        self,
+        db: Session,
+        pkg: Package,
+        *,
+        cfg: Dict[str, Any],
+        edition_id: Optional[str],
+        manager: str,
+    ) -> Union[str, _VouchingRun]:
+        """The newest governed run of this package on its host, when it succeeded,
+        has not been revoked and is eligible to vouch; otherwise why not."""
+        run = latest_run(db, pkg.system_id, pkg.name)
+        if run is None:
+            return "no governed installation of this package is recorded for the host"
+        package, host = run
+        if package.outcome != "succeeded":
+            return "the newest governed run for this package did not succeed"
+        revoked = revocation(db, package)
+        if revoked is not None:
+            what = (
+                "was no longer installed"
+                if revoked.reason == "removed"
+                else f"was installed as {revoked.observed_identity}"
+            )
+            return (
+                f"after that run the package {what} at a later scan, so the run no "
+                "longer vouches for what is installed; only a newer successful "
+                "governed installation restores it"
+            )
+        snap = approved_candidate(db, host, package)
+        if snap is None:
+            return "the approved candidate of that run is not recorded exactly"
+        claim = self.run_claim(cfg, edition_id, manager, package, snap)
+        if isinstance(claim, str):
+            return claim
+        repo, want = claim
+        return _VouchingRun(package, host, snap.get("offered_epoch"), repo, want)
 
     def acquisition_binding(  # pylint: disable=too-many-return-statements
         self,
@@ -1230,42 +1423,21 @@ class GovernedApplication:
         spec = (cfg.get("editions") or {}).get(edition_id or "") or {}
         if not (spec.get("repositories") or {}).get(manager):
             return no("the mapping names no official repository for this edition")
-        run = latest_run(db, pkg.system_id, pkg.name)
-        if run is None:
-            return no(
-                "no governed installation of this package is recorded for the host"
-            )
-        package, host = run
-        if package.outcome != "succeeded":
-            return no("the newest governed run for this package did not succeed")
-        revoked = revocation(db, package)
-        if revoked is not None:
-            what = (
-                "was no longer installed"
-                if revoked.reason == "removed"
-                else f"was installed as {revoked.observed_identity}"
-            )
-            return no(
-                f"after that run the package {what} at a later scan, so the run no "
-                "longer vouches for what is installed; only a newer successful "
-                "governed installation restores it"
-            )
-        snap = approved_candidate(db, host, package)
-        if snap is None:
-            return no("the approved candidate of that run is not recorded exactly")
-        claim = self.run_claim(cfg, edition_id, manager, package, snap)
-        if isinstance(claim, str):
-            return no(claim)
-        repo, want = claim
-        target = package.requested_version_snapshot
+        run = self._vouching_run(
+            db, pkg, cfg=cfg, edition_id=edition_id, manager=manager
+        )
+        if isinstance(run, str):
+            return no(run)
+        target = run.package.requested_version_snapshot
         have = origins.package_identity(
             pkg.package_type, pkg.epoch, pkg.installed_version, pkg.architecture
         )
-        if want != have:
+        if run.identity != have:
             return no(
-                f"the installed revision {have} is not the revision {want} installed"
+                f"the installed revision {have} is not the revision {run.identity} "
+                "installed"
             )
-        deployed_at = run_moment(package, host)
+        deployed_at = run_moment(run.package, run.host)
         if deployed_at is None:
             return no("the run has no recorded time")
         fresh = audited_revision(
@@ -1274,7 +1446,7 @@ class GovernedApplication:
             installed_epoch=pkg.epoch,
             audited_at=pkg.last_audited,
             expected=target,
-            expected_epoch=snap.get("offered_epoch"),
+            expected_epoch=run.offered_epoch,
             deployed_at=deployed_at,
             now=now,
         )
@@ -1294,7 +1466,7 @@ class GovernedApplication:
             )
         return {
             "status": "ok",
-            "repository": repo,
+            "repository": run.repository,
             "identity": have,
             "deployed_at": deployed_at,
             "edition": edition_id,
@@ -1462,13 +1634,7 @@ class GovernedApplication:
                 "confirmed"
             )
         row, ctx = found
-        same = (
-            ctx.get("package_id") == installation.id
-            and ctx.get("package") == target["package"]
-            and ctx.get("architecture") == target["architecture"]
-            and revision_key(ctx.get("installed_version"), ctx.get("epoch")) == expected
-        )
-        if not same:
+        if not _checked_this(ctx, installation, target, expected):
             return pending(
                 f"{target['version']} was deployed after the last check; the "
                 "running version and health of the new release are not confirmed"

@@ -304,7 +304,8 @@ def _age_component(inputs: ScoreInputs, now: datetime) -> Dict[str, Any]:
             "neutral share.",
             None,
         )
-    points = next(p for floor, p in AGE_STEPS if days >= floor)
+    # The last step has a zero floor and a day count is never negative.
+    points = next((p for floor, p in AGE_STEPS if days >= floor), AGE_STEPS[-1][1])
     source = (
         "since Praxis first detected it on this host"
         if basis == "first_detected"
@@ -356,7 +357,10 @@ def _activation_component(inputs: ScoreInputs) -> Dict[str, Any]:
 
 
 def band_for(score: int, *, incomplete: bool) -> str:
-    band = next(name for name, floor in BANDS if score >= floor)
+    band = next((name for name, floor in BANDS if score >= floor), None)
+    if band is None:
+        # A score below every threshold has no band; callers get StopIteration.
+        raise StopIteration
     if incomplete and _BAND_ORDER.index(band) < _BAND_ORDER.index(
         INCOMPLETE_BAND_FLOOR
     ):

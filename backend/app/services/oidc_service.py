@@ -322,34 +322,8 @@ class OIDCService:
         if not isinstance(keys, list):
             raise OIDCError("JWKS document is malformed")
 
-        # A compact JWS is ASCII by construction. Anything else is refused
-        # before it reaches the verifier, whose text codecs it would trip.
-        if not isinstance(id_token, str) or not id_token.isascii():
-            raise OIDCError(_id_token_failure("token malformed"))
-        if access_token is not None and not isinstance(access_token, str):
-            raise OIDCError(_id_token_failure("access token malformed"))
-
-        # Get the token header to find the key ID
-        try:
-            header = jwt.get_unverified_header(id_token)
-        except jwt.PyJWTError as e:
-            raise OIDCError(_id_token_failure(_verifier_failure_category(e))) from None
-        kid = header.get("kid")
-
-        # Find the matching key
-        rsa_key = None
-        for key in keys:
-            if isinstance(key, dict) and key.get("kid") == kid:
-                rsa_key = key
-                break
-
-        if not rsa_key:
-            raise OIDCError("Unable to find matching key in JWKS")
-
-        try:
-            public_key = RSAAlgorithm.from_jwk(json.dumps(rsa_key))
-        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
-            raise OIDCError(_id_token_failure("signing key invalid")) from None
+        self._require_compact_tokens(id_token, access_token)
+        public_key = self._signing_key(id_token, keys)
 
         try:
             claims = jwt.decode(
@@ -376,12 +350,7 @@ class OIDCService:
         ) as e:
             raise OIDCError(_id_token_failure(_verifier_failure_category(e))) from None
 
-        # Dates must be JSON numbers. The verifier coerces other types (a bool
-        # or a numeric string) rather than refusing them.
-        for date_claim in ("exp", "nbf", "iat"):
-            if date_claim in claims and not _is_finite_number(claims[date_claim]):
-                raise OIDCError(_id_token_failure("date claim invalid"))
-
+        self._verify_date_claims(claims)
         self._verify_at_hash(claims, access_token)
 
         # Verify nonce
@@ -389,6 +358,49 @@ class OIDCService:
             raise OIDCError("Nonce mismatch")
 
         return claims
+
+    @staticmethod
+    def _require_compact_tokens(id_token: Any, access_token: Any) -> None:
+        """Refuse an ID token or access token that is not the text it must be."""
+        # A compact JWS is ASCII by construction. Anything else is refused
+        # before it reaches the verifier, whose text codecs it would trip.
+        if not isinstance(id_token, str) or not id_token.isascii():
+            raise OIDCError(_id_token_failure("token malformed"))
+        if access_token is not None and not isinstance(access_token, str):
+            raise OIDCError(_id_token_failure("access token malformed"))
+
+    @staticmethod
+    def _signing_key(id_token: str, keys: list) -> Any:
+        """The public key of the JWKS entry that the token header's ``kid``
+        names. The header is unverified and selects the key only."""
+        try:
+            header = jwt.get_unverified_header(id_token)
+        except jwt.PyJWTError as e:
+            raise OIDCError(_id_token_failure(_verifier_failure_category(e))) from None
+        kid = header.get("kid")
+
+        # Find the matching key
+        rsa_key = None
+        for key in keys:
+            if isinstance(key, dict) and key.get("kid") == kid:
+                rsa_key = key
+                break
+
+        if not rsa_key:
+            raise OIDCError("Unable to find matching key in JWKS")
+
+        try:
+            return RSAAlgorithm.from_jwk(json.dumps(rsa_key))
+        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
+            raise OIDCError(_id_token_failure("signing key invalid")) from None
+
+    @staticmethod
+    def _verify_date_claims(claims: Dict[str, Any]) -> None:
+        """Dates must be JSON numbers. The verifier coerces other types (a bool
+        or a numeric string) rather than refusing them."""
+        for date_claim in ("exp", "nbf", "iat"):
+            if date_claim in claims and not _is_finite_number(claims[date_claim]):
+                raise OIDCError(_id_token_failure("date claim invalid"))
 
     @staticmethod
     def _verify_at_hash(claims: Dict[str, Any], access_token: Optional[str]) -> None:

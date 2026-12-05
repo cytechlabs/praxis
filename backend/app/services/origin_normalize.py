@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 MANAGER_APT = "apt"
 MANAGER_RPM = "rpm"
@@ -45,6 +45,36 @@ def package_manager_for_type(package_type: Optional[str]) -> Optional[str]:
     return None
 
 
+def _usable_url_text(url: Optional[str]) -> Optional[str]:
+    """``url`` trimmed, or None when it is not a bounded single-token string."""
+    if not url or not isinstance(url, str):
+        return None
+    text = url.strip()
+    if not text or len(text) > 2048 or any(c.isspace() or ord(c) < 32 for c in text):
+        return None
+    return text
+
+
+def _local_location(parts: SplitResult, scheme: str) -> str:
+    """``scheme:path`` for a local source, or empty when it names a host or no
+    path."""
+    path = parts.path.rstrip("/") if parts.netloc == "" else ""
+    return f"{scheme}:{path}" if path else ""
+
+
+def _network_location(parts: SplitResult, scheme: str) -> str:
+    """``scheme://host[:port]/path`` without credentials, or empty without a
+    host. Raises ValueError for a host or port that cannot be parsed."""
+    host = (parts.hostname or "").lower()
+    if not host:
+        return ""
+    port = parts.port
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        netloc = f"{netloc}:{port}"
+    return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
+
+
 def normalize_apt_origin(url: Optional[str]) -> Optional[str]:
     """A repository URL reduced to scheme, host, port and path.
 
@@ -53,10 +83,8 @@ def normalize_apt_origin(url: Optional[str]) -> Optional[str]:
     lower-cased, a default port and any trailing slash are removed. Returns None
     for anything that is not a usable repository location.
     """
-    if not url or not isinstance(url, str):
-        return None
-    text = url.strip()
-    if not text or len(text) > 2048 or any(c.isspace() or ord(c) < 32 for c in text):
+    text = _usable_url_text(url)
+    if text is None:
         return None
     try:
         parts = urlsplit(text)
@@ -64,17 +92,9 @@ def normalize_apt_origin(url: Optional[str]) -> Optional[str]:
         if scheme not in _APT_SCHEMES:
             return None
         if scheme in ("file", "cdrom"):
-            path = parts.path.rstrip("/") if parts.netloc == "" else ""
-            result = f"{scheme}:{path}" if path else ""
+            result = _local_location(parts, scheme)
         else:
-            host = (parts.hostname or "").lower()
-            if not host:
-                return None
-            port = parts.port
-            netloc = f"[{host}]" if ":" in host else host
-            if port is not None and port != _DEFAULT_PORTS.get(scheme):
-                netloc = f"{netloc}:{port}"
-            result = f"{scheme}://{netloc}{parts.path.rstrip('/')}"
+            result = _network_location(parts, scheme)
     except ValueError:
         return None
     if not result or len(result) > MAX_ORIGIN_LENGTH:

@@ -25,6 +25,8 @@ from .security_scan_status_service import (
 )
 from .ssh_service import SSHConnectionError, SSHService
 from .update_origin_service import (
+    PolicyEntry,
+    PolicyVersion,
     apt_policy_entry,
     apt_policy_identity,
     apt_policy_plan,
@@ -217,6 +219,92 @@ def _split_rpm_advisory_columns(columns: List[str]) -> Tuple[str, str]:
 # refreshes metadata during a listing: "<repository>  4.1 kB/s | 810  B  00:00".
 # A repository may carry the name of a package, so it must never be read as one.
 _RPM_TRANSFER_LINE_RE = re.compile(r"\s(?:[\d.]+|-+)\s+[kMGT]?B/s\s*\|")
+
+
+def _parse_apt_upgradable_line(line: str) -> Optional[Dict[str, Any]]:
+    """One ``apt list --upgradable`` row,
+    ``package/source version arch [upgradable from: old_version]``."""
+    match = re.match(r"^(\S+)/\S+\s+(\S+)\s+(\S+)\s+\[upgradable from: (\S+)\]", line)
+    if not match:
+        return None
+    suite = line.split()[0].split("/", 1)[1].split(",")[0]
+    return {
+        "name": match.group(1),
+        "available_version": match.group(2),
+        "current_version": match.group(4),
+        "type": "security" if "security" in line.lower() else "normal",
+        "arch": match.group(3),
+        "epoch": None,
+        "suite": suite or None,
+    }
+
+
+def _parse_rpm_check_update_line(line: str) -> Optional[Dict[str, Any]]:
+    """One ``dnf|yum check-update`` row, ``package.arch  version  repo``."""
+    if _RPM_TRANSFER_LINE_RE.search(line):
+        return None
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    name, _, arch = parts[0].rpartition(".")
+    if not name:
+        name, arch = parts[0], ""
+    version = parts[1]
+    # The listing prints the epoch only when it is not zero (e.g. "2:9.1.083");
+    # the stored version is epoch-free.
+    epoch: Optional[int] = 0
+    if ":" in version:
+        prefix, version = version.split(":", 1)
+        epoch = int(prefix) if prefix.isdigit() else None
+    # The third column names the repository the candidate comes from.
+    repo_column = parts[2] if len(parts) >= 3 else None
+    origin_repo = normalize_rpm_repo_id(repo_column)
+    return {
+        "name": name,
+        "available_version": version,
+        "current_version": "",
+        "type": "normal",
+        "arch": arch or None,
+        "epoch": epoch,
+        "origin_repo": origin_repo,
+        # A repository id that is present but unreadable is an origin we could
+        # not establish, not an absent one.
+        "origin_sources_complete": (
+            False if repo_column is not None and origin_repo is None else None
+        ),
+    }
+
+
+def _security_candidate_epoch(epoch: Any, pkg_manager: str) -> Optional[int]:
+    """The candidate epoch a security listing reported. An RPM advisory row with
+    an empty epoch means zero; anything else unreported stays unknown."""
+    if isinstance(epoch, str) and epoch.isdigit():
+        return int(epoch)
+    if epoch == "" and pkg_manager in ("yum", "dnf"):
+        return 0
+    return None
+
+
+def _parse_dnf_install_origins(
+    output: str,
+) -> Dict[Tuple[str, str], Tuple[str, Optional[str]]]:
+    """Rows of ``name\tarch\tepoch:version-release\tfrom_repo``."""
+    origins: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
+    for line in output.splitlines():
+        parts = line.rstrip("\r").split("\t")
+        if len(parts) < 3 or not parts[0]:
+            continue
+        repo = normalize_rpm_repo_id(parts[3]) if len(parts) > 3 else None
+        origins[(parts[0], parts[1])] = (parts[2], repo)
+    return origins
+
+
+def _parse_update_line(line: str, pkg_manager: str) -> Optional[Dict[str, Any]]:
+    if pkg_manager == "apt":
+        return _parse_apt_upgradable_line(line)
+    if pkg_manager in ("yum", "dnf"):
+        return _parse_rpm_check_update_line(line)
+    return None
 
 
 def _parse_rpm_nevra(token: str) -> Optional[Dict[str, str]]:
@@ -1284,70 +1372,72 @@ class PackageService:
             out["source_name"] = match.group(1)
         return out
 
+    def _parse_dpkg_line(self, line: str) -> Optional[Dict[str, Any]]:
+        """One ``name\tversion\tstatus\tarchitecture\tsource`` row, or None
+        when it is not an installed package."""
+        parts = line.split("\t")
+        if len(parts) < 2:
+            return None
+        held = False
+        if len(parts) > 2:
+            installed, held = dpkg_state(parts[2])
+            if not installed:
+                # dpkg lists removed-but-configured and half-installed packages
+                # too; only one whose state is installed is inventory.
+                return None
+        entry: Dict[str, Any] = {
+            "name": parts[0].strip(),
+            "version": parts[1].strip(),
+            "type": "deb",
+        }
+        if held:
+            entry["held"] = True
+        arch = parts[3] if len(parts) > 3 else None
+        # A trailing empty ${Source} is stripped with the output's trailing
+        # whitespace; it was reported, as empty, whenever the architecture was.
+        source = parts[4] if len(parts) > 4 else (None if arch is None else "")
+        entry.update(self._deb_identity(entry["name"], entry["version"], arch, source))
+        return entry
+
+    def _parse_rpm_line(self, line: str) -> Optional[Dict[str, Any]]:
+        """One ``name\tversion-release\tinstall_date\tepoch\tarch\tsrpm`` row,
+        or None when it has no version column."""
+        parts = line.split("\t")
+        if len(parts) < 2:
+            return None
+        entry: Dict[str, Any] = {
+            "name": parts[0].strip(),
+            "version": parts[1].strip(),
+            "type": "rpm",
+        }
+        entry.update(
+            self._rpm_identity(
+                parts[3] if len(parts) > 3 else None,
+                parts[4] if len(parts) > 4 else None,
+                parts[5] if len(parts) > 5 else None,
+            )
+        )
+        return entry
+
+    def _parse_installed_line(
+        self, line: str, pkg_manager: str
+    ) -> Optional[Dict[str, Any]]:
+        if pkg_manager == "apt":
+            return self._parse_dpkg_line(line)
+        if pkg_manager in ("yum", "dnf"):
+            return self._parse_rpm_line(line)
+        return None
+
     def _parse_installed_packages(
         self, output: str, pkg_manager: str
     ) -> List[Dict[str, str]]:
         """Parse package list output into structured data."""
-        packages = []
-
-        for line in output.strip().split("\n"):
-            if not line.strip():
-                continue
-
-            if pkg_manager == "apt":
-                # Format: name\tversion\tstatus\tarchitecture\tsource
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    held = False
-                    if len(parts) > 2:
-                        installed, held = dpkg_state(parts[2])
-                        if not installed:
-                            # dpkg lists removed-but-configured and
-                            # half-installed packages too; only one whose state
-                            # is installed is inventory.
-                            continue
-                    entry = {
-                        "name": parts[0].strip(),
-                        "version": parts[1].strip(),
-                        "type": "deb",
-                    }
-                    if held:
-                        entry["held"] = True
-                    entry.update(
-                        self._deb_identity(
-                            entry["name"],
-                            entry["version"],
-                            parts[3] if len(parts) > 3 else None,
-                            # A trailing empty ${Source} is stripped with the
-                            # output's trailing whitespace; it was reported,
-                            # as empty, whenever the architecture was.
-                            (
-                                parts[4]
-                                if len(parts) > 4
-                                else ("" if len(parts) > 3 else None)
-                            ),
-                        )
-                    )
-                    packages.append(entry)
-            elif pkg_manager in ("yum", "dnf"):
-                # Format: name\tversion-release\tinstall_date\tepoch\tarch\tsrpm
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    entry = {
-                        "name": parts[0].strip(),
-                        "version": parts[1].strip(),
-                        "type": "rpm",
-                    }
-                    entry.update(
-                        self._rpm_identity(
-                            parts[3] if len(parts) > 3 else None,
-                            parts[4] if len(parts) > 4 else None,
-                            parts[5] if len(parts) > 5 else None,
-                        )
-                    )
-                    packages.append(entry)
-
-        return packages
+        parsed = (
+            self._parse_installed_line(line, pkg_manager)
+            for line in output.strip().split("\n")
+            if line.strip()
+        )
+        return [entry for entry in parsed if entry is not None]
 
     def _parse_available_updates(
         self, output: str, pkg_manager: str
@@ -1370,75 +1460,12 @@ class PackageService:
         inside the version string). Neither is ever taken from the installed
         package.
         """
-        updates: List[Dict[str, Any]] = []
-
-        for line in output.strip().split("\n"):
-            if not line.strip():
-                continue
-
-            if pkg_manager == "apt":
-                # Format: package/source version arch [upgradable from: old_version]
-                match = re.match(
-                    r"^(\S+)/\S+\s+(\S+)\s+(\S+)\s+\[upgradable from: (\S+)\]", line
-                )
-                if match:
-                    name = match.group(1)
-                    update_type = "security" if "security" in line.lower() else "normal"
-                    suite = line.split()[0].split("/", 1)[1].split(",")[0]
-                    updates.append(
-                        {
-                            "name": name,
-                            "available_version": match.group(2),
-                            "current_version": match.group(4),
-                            "type": update_type,
-                            "arch": match.group(3),
-                            "epoch": None,
-                            "suite": suite or None,
-                        }
-                    )
-            elif pkg_manager in ("yum", "dnf"):
-                if _RPM_TRANSFER_LINE_RE.search(line):
-                    continue
-                # Format: package.arch  version  repo
-                parts = line.split()
-                if len(parts) >= 2:
-                    name, _, arch = parts[0].rpartition(".")
-                    if not name:
-                        name, arch = parts[0], ""
-                    version = parts[1]
-                    # The listing prints the epoch only when it is not zero
-                    # (e.g. "2:9.1.083"); the stored version is epoch-free.
-                    epoch = 0
-                    if ":" in version:
-                        prefix, version = version.split(":", 1)
-                        epoch = int(prefix) if prefix.isdigit() else None
-                    updates.append(
-                        {
-                            "name": name,
-                            "available_version": version,
-                            "current_version": "",
-                            "type": "normal",
-                            "arch": arch or None,
-                            "epoch": epoch,
-                            # The third column names the repository the
-                            # candidate comes from.
-                            "origin_repo": (
-                                normalize_rpm_repo_id(parts[2])
-                                if len(parts) >= 3
-                                else None
-                            ),
-                            # A repository id that is present but unreadable is
-                            # an origin we could not establish, not an absent one.
-                            "origin_sources_complete": (
-                                False
-                                if len(parts) >= 3
-                                and normalize_rpm_repo_id(parts[2]) is None
-                                else None
-                            ),
-                        }
-                    )
-
-        return updates
+        parsed = (
+            _parse_update_line(line, pkg_manager)
+            for line in output.strip().split("\n")
+            if line.strip()
+        )
+        return [update for update in parsed if update is not None]
 
     @staticmethod
     def _parse_rpm_security_updates(output: str) -> Tuple[List[Dict[str, str]], int]:
@@ -1532,6 +1559,94 @@ class PackageService:
             if value is not None and getattr(pkg, field) != value:
                 setattr(pkg, field, value)
 
+    @staticmethod
+    def _claim_existing_row(
+        existing: Dict[Tuple[str, str], Package],
+        seen: Set[Tuple[str, str]],
+        name: str,
+        arch: str,
+    ) -> Tuple[Tuple[str, str], Optional[Package]]:
+        """The index key and stored row a scanned ``(name, arch)`` refers to.
+
+        A row with no recorded architecture is re-keyed in ``existing`` when the
+        first scan that reports one adopts it. A scan entry without an
+        architecture matches the only row of that name.
+        """
+        key = (name, arch)
+        pkg = existing.get(key)
+        if pkg is not None:
+            return key, pkg
+        if arch:
+            legacy = (name, "")
+            if legacy in existing and legacy not in seen:
+                pkg = existing.pop(legacy)
+                existing[key] = pkg
+            return key, pkg
+        # A collector that reports no architecture updates the one row that
+        # already holds this name instead of replacing it.
+        same_name = [k for k in existing if k[0] == name]
+        if len(same_name) == 1:
+            return same_name[0], existing[same_name[0]]
+        return key, None
+
+    def _refresh_observed_package(
+        self, pkg: Package, data: Dict[str, Any], scanned_at: datetime
+    ) -> bool:
+        """Apply a scan observation to a stored row. Returns True only when the
+        installed version changed."""
+        changed = pkg.installed_version != data["version"]
+        if changed:
+            # Real version change: bump updated_at.
+            pkg.installed_version = data["version"]
+            pkg.updated_at = scanned_at
+            # A record of where the old revision came from says nothing about
+            # the new one.
+            pkg.install_origin_repo = None
+            pkg.install_origin_evidence = None
+            pkg.install_origin_identity = None
+        # Observed this scan - refresh freshness whether or not the version
+        # changed.
+        pkg.last_audited = scanned_at
+        self._apply_identity(pkg, data)
+        if data.get("held"):
+            # dpkg itself holds it, whoever set that: the plan-time hold gate
+            # must see it. Only an unhold clears the flag.
+            pkg.is_held = True
+        return changed
+
+    def _new_package(
+        self,
+        system_id: int,
+        data: Dict[str, Any],
+        pkg_manager: str,
+        scanned_at: datetime,
+    ) -> Package:
+        pkg = Package(
+            system_id=system_id,
+            name=data["name"],
+            installed_version=data["version"],
+            package_type=data.get("type", pkg_manager),
+            last_audited=scanned_at,
+            created_at=scanned_at,
+            updated_at=scanned_at,
+            is_held=bool(data.get("held")),
+        )
+        self._apply_identity(pkg, data)
+        return pkg
+
+    def _delete_unseen_packages(
+        self,
+        existing: Dict[Tuple[str, str], Package],
+        seen: Set[Tuple[str, str]],
+    ) -> None:
+        """Delete rows the scan no longer lists, with their update candidates."""
+        for key, pkg in list(existing.items()):
+            if key not in seen:
+                self.db.query(PackageUpdate).filter(
+                    PackageUpdate.package_id == pkg.id
+                ).delete()
+                self.db.delete(pkg)
+
     def _upsert_packages(
         self,
         system_id: int,
@@ -1554,74 +1669,25 @@ class PackageService:
         # One row per (name, architecture): a multilib host keeps both builds.
         # A row recorded before architectures were collected has none and is
         # adopted by the first scan that reports one for that name.
-        existing: Dict[Tuple[str, str], Package] = {}
-        for row in self.db.query(Package).filter(Package.system_id == system_id).all():
-            existing[(row.name, row.architecture or "")] = row
+        existing = self._package_index(system_id)[0]
 
         seen: Set[Tuple[str, str]] = set()
         for pkg_data in packages:
-            arch = pkg_data.get("architecture") or ""
-            key = (pkg_data["name"], arch)
-            pkg = existing.get(key)
-            if pkg is None and arch and (pkg_data["name"], "") in existing:
-                key_legacy = (pkg_data["name"], "")
-                if key_legacy not in seen:
-                    pkg = existing[key_legacy]
-                    del existing[key_legacy]
-                    existing[key] = pkg
-            if pkg is None and not arch:
-                # A collector that reports no architecture updates the one row
-                # that already holds this name instead of replacing it.
-                same_name = [k for k in existing if k[0] == pkg_data["name"]]
-                if len(same_name) == 1:
-                    key = same_name[0]
-                    pkg = existing[key]
+            key, pkg = self._claim_existing_row(
+                existing, seen, pkg_data["name"], pkg_data.get("architecture") or ""
+            )
             if pkg is not None:
                 seen.add(key)
-                if pkg.installed_version != pkg_data["version"]:
-                    # Real version change: count it and bump updated_at.
-                    pkg.installed_version = pkg_data["version"]
-                    pkg.updated_at = scanned_at
+                if self._refresh_observed_package(pkg, pkg_data, scanned_at):
                     updated += 1
-                    # A record of where the old revision came from says nothing
-                    # about the new one.
-                    pkg.install_origin_repo = None
-                    pkg.install_origin_evidence = None
-                    pkg.install_origin_identity = None
-                # Observed this scan - refresh freshness whether or not the version
-                # changed, but do NOT inflate the updated count for a mere refresh.
-                pkg.last_audited = scanned_at
-                self._apply_identity(pkg, pkg_data)
-                if pkg_data.get("held"):
-                    # dpkg itself holds it, whoever set that: the plan-time
-                    # hold gate must see it. Only an unhold clears the flag.
-                    pkg.is_held = True
             else:
-                pkg = Package(
-                    system_id=system_id,
-                    name=pkg_data["name"],
-                    installed_version=pkg_data["version"],
-                    package_type=pkg_data.get("type", pkg_manager),
-                    last_audited=scanned_at,
-                    created_at=scanned_at,
-                    updated_at=scanned_at,
-                    is_held=bool(pkg_data.get("held")),
-                )
-                self._apply_identity(pkg, pkg_data)
+                pkg = self._new_package(system_id, pkg_data, pkg_manager, scanned_at)
                 self.db.add(pkg)
                 existing[key] = pkg
                 seen.add(key)
                 added += 1
 
-        removed = 0
-        for key, pkg in list(existing.items()):
-            if key not in seen:
-                self.db.query(PackageUpdate).filter(
-                    PackageUpdate.package_id == pkg.id
-                ).delete()
-                self.db.delete(pkg)
-                removed += 1
-
+        self._delete_unseen_packages(existing, seen)
         self.db.commit()
         return added, updated
 
@@ -1654,18 +1720,11 @@ class PackageService:
             return legacy[0] if len(legacy) == 1 else None
         return rows[0] if len(rows) == 1 else None
 
-    def _record_install_origins(self, system_id: int) -> None:
-        """Record, for each installed RPM, the repository DNF's own history says
-        that exact installed identity came from.
-
-        The record is bound to the epoch, version, release and architecture DNF
-        reports, and kept only while that is still the installed identity. A
-        failed, clipped or incomplete query, and a package the answer omits or
-        names with a different identity, leave the origin unknown: the last
-        answer is never reused for a host that could not be asked again.
-        """
-        rows = self.db.query(Package).filter(Package.system_id == system_id).all()
-        origin_of: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
+    def _query_dnf_install_origins(
+        self, system_id: int
+    ) -> Dict[Tuple[str, str], Tuple[str, Optional[str]]]:
+        """``(name, arch) -> (epoch:version-release, repository)`` from DNF's
+        installed history, empty when the host could not be asked in full."""
         try:
             result = self.ssh_service.execute_command(
                 system_id,
@@ -1682,48 +1741,57 @@ class PackageService:
             )
         except Exception:  # pylint: disable=broad-except
             logger.warning("install origin lookup failed for system %s", system_id)
-            ok = False
-            result = {}
-        if ok:
-            for line in result.get("stdout", "").splitlines():
-                parts = line.rstrip("\r").split("\t")
-                if len(parts) < 3 or not parts[0]:
-                    continue
-                repo = normalize_rpm_repo_id(parts[3]) if len(parts) > 3 else None
-                origin_of[(parts[0], parts[1])] = (parts[2], repo)
+            return {}
+        if not ok:
+            return {}
+        return _parse_dnf_install_origins(result.get("stdout", ""))
+
+    @staticmethod
+    def _apply_install_origin(
+        row: Package, answer: Optional[Tuple[str, Optional[str]]]
+    ) -> None:
+        """Keep DNF's answer on ``row`` only when it names the identity the row
+        records as installed; otherwise clear the origin."""
+        identity = rpm_identity(row.epoch, row.installed_version, row.architecture)
+        repo = None
+        if (
+            answer is not None
+            and identity is not None
+            and f"{answer[0]}.{row.architecture}" == identity
+        ):
+            repo = answer[1]
+        row.install_origin_repo = repo
+        row.install_origin_evidence = "dnf_from_repo" if repo else None
+        row.install_origin_identity = identity if repo else None
+
+    def _record_install_origins(self, system_id: int) -> None:
+        """Record, for each installed RPM, the repository DNF's own history says
+        that exact installed identity came from.
+
+        The record is bound to the epoch, version, release and architecture DNF
+        reports, and kept only while that is still the installed identity. A
+        failed, clipped or incomplete query, and a package the answer omits or
+        names with a different identity, leave the origin unknown: the last
+        answer is never reused for a host that could not be asked again.
+        """
+        rows = self.db.query(Package).filter(Package.system_id == system_id).all()
+        origin_of = self._query_dnf_install_origins(system_id)
         for row in rows:
-            identity = rpm_identity(row.epoch, row.installed_version, row.architecture)
-            answer = origin_of.get((row.name, row.architecture or ""))
-            repo = None
-            if (
-                answer is not None
-                and identity is not None
-                and f"{answer[0]}.{row.architecture}" == identity
-            ):
-                repo = answer[1]
-            row.install_origin_repo = repo
-            row.install_origin_evidence = "dnf_from_repo" if repo else None
-            row.install_origin_identity = identity if repo else None
+            self._apply_install_origin(
+                row, origin_of.get((row.name, row.architecture or ""))
+            )
         self.db.commit()
 
-    def _attach_apt_origins(
-        self, system_id: int, updates: List[Dict[str, Any]]
-    ) -> None:
-        """Add the repository, channel and effective priority APT would install
-        each candidate from, and every instance that offers the exact version.
+    def _lookup_apt_policy(
+        self, system_id: int, batches: List[Tuple[str, List[str]]]
+    ) -> Tuple[Dict[str, PolicyEntry], Set[str]]:
+        """Run the ``apt-cache policy`` batches.
 
-        Evidence is never silently shortened. A candidate whose origin could not
-        be established in full (more instances than are kept, a source line not
-        read in full, a lookup clipped or never made because of the caps) is
-        recorded with ``origin_sources_complete`` false, which keeps it off the
-        ordinary path. A lookup that fails outright collects nothing, which is a
-        different, not collected, state. The scan itself is unaffected.
+        Returns the parsed policy and the identities whose lookup answered only
+        in part. A lookup that fails outright contributes to neither.
         """
-        policy: Dict[str, Any] = {}
-        batches, unqueried = apt_policy_plan(
-            (u["name"], u.get("arch")) for u in updates
-        )
-        incomplete = set(unqueried)
+        policy: Dict[str, PolicyEntry] = {}
+        partial: Set[str] = set()
         for command, identities in batches:
             try:
                 result = self.ssh_service.execute_command(
@@ -1740,39 +1808,73 @@ class PackageService:
                 # partial answer: it never establishes completeness, whatever it
                 # looks like. With no output it is a failed lookup.
                 if output.strip():
-                    incomplete.update(identities)
+                    partial.update(identities)
                 continue
             if result.get("truncated") or (output and not output.endswith("\n")):
-                incomplete.update(identities)
+                partial.update(identities)
                 continue
             policy.update(parse_apt_policy(output))
+        return policy, partial
+
+    @staticmethod
+    def _record_apt_version_row(upd: Dict[str, Any], row: PolicyVersion) -> None:
+        """Copy what the policy table says about the candidate's exact version.
+
+        Whatever the answer says is recorded, even a version with no readable
+        source: that is an invalid observation, never "no origin".
+        """
+        kept, distinct, complete = distinct_sources(row)
+        if row.sources:
+            primary = row.sources[0]
+            upd["origin_repo"] = primary.repo
+            upd["origin_channel"] = primary.channel
+        upd["origin_priority"] = row.priority
+        upd["origin_instances"] = distinct
+        upd["origin_sources"] = [
+            {"repo": src.repo, "channel": src.channel, "priority": src.priority}
+            for src in kept
+        ]
+        upd["origin_sources_complete"] = complete
+
+    def _apply_apt_origin(
+        self,
+        upd: Dict[str, Any],
+        policy: Dict[str, PolicyEntry],
+        incomplete: Set[str],
+    ) -> None:
+        identity = apt_policy_identity(upd["name"], upd.get("arch"))
+        entry = apt_policy_entry(policy, upd["name"], upd.get("arch"))
+        row = entry.versions.get(upd["available_version"]) if entry else None
+        if row is not None:
+            self._record_apt_version_row(upd, row)
+            return
+        if entry is not None or identity is None or identity in incomplete:
+            # Answered for the package but not for this version, or never
+            # answered in full: not an absent origin.
+            upd["origin_sources_complete"] = False
+        if upd.get("suite"):
+            upd["origin_channel"] = upd["suite"]
+
+    def _attach_apt_origins(
+        self, system_id: int, updates: List[Dict[str, Any]]
+    ) -> None:
+        """Add the repository, channel and effective priority APT would install
+        each candidate from, and every instance that offers the exact version.
+
+        Evidence is never silently shortened. A candidate whose origin could not
+        be established in full (more instances than are kept, a source line not
+        read in full, a lookup clipped or never made because of the caps) is
+        recorded with ``origin_sources_complete`` false, which keeps it off the
+        ordinary path. A lookup that fails outright collects nothing, which is a
+        different, not collected, state. The scan itself is unaffected.
+        """
+        batches, unqueried = apt_policy_plan(
+            (u["name"], u.get("arch")) for u in updates
+        )
+        policy, partial = self._lookup_apt_policy(system_id, batches)
+        incomplete = partial.union(unqueried)
         for upd in updates:
-            identity = apt_policy_identity(upd["name"], upd.get("arch"))
-            entry = apt_policy_entry(policy, upd["name"], upd.get("arch"))
-            row = entry.versions.get(upd["available_version"]) if entry else None
-            if row is not None:
-                # The answer names this exact version, so whatever it says is
-                # recorded, even a version with no readable source: that is an
-                # invalid observation, never "no origin".
-                kept, distinct, complete = distinct_sources(row)
-                if row.sources:
-                    primary = row.sources[0]
-                    upd["origin_repo"] = primary.repo
-                    upd["origin_channel"] = primary.channel
-                upd["origin_priority"] = row.priority
-                upd["origin_instances"] = distinct
-                upd["origin_sources"] = [
-                    {"repo": src.repo, "channel": src.channel, "priority": src.priority}
-                    for src in kept
-                ]
-                upd["origin_sources_complete"] = complete
-                continue
-            if entry is not None or identity is None or identity in incomplete:
-                # Answered for the package but not for this version, or never
-                # answered in full: not an absent origin.
-                upd["origin_sources_complete"] = False
-            if upd.get("suite"):
-                upd["origin_channel"] = upd["suite"]
+            self._apply_apt_origin(upd, policy, incomplete)
 
     def _upsert_updates(
         self,
@@ -2141,12 +2243,7 @@ class PackageService:
                 unmatched.add(upd["name"])
                 continue
 
-            epoch = upd.get("epoch")
-            candidate_epoch = (
-                int(epoch)
-                if isinstance(epoch, str) and epoch.isdigit()
-                else (0 if epoch == "" and pkg_manager in ("yum", "dnf") else None)
-            )
+            candidate_epoch = _security_candidate_epoch(upd.get("epoch"), pkg_manager)
             existing = (
                 self.db.query(PackageUpdate)
                 .filter(

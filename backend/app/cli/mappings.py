@@ -126,7 +126,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
-        return EXIT_BAD_ARGS if exc.code else EXIT_OK
+        # ``--help`` exits successfully; every other parser exit is a usage error.
+        return EXIT_OK if exc.code in (0, None) else EXIT_BAD_ARGS
     return args.func(args)
 
 
