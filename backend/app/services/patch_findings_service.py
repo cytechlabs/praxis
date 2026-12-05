@@ -61,14 +61,10 @@ from ..db.models import (
     System,
     SystemMetadata,
 )
-from . import patch_activation
-from . import patch_advisory_service as advisories_svc
-from . import patch_cve_changes_service as cve_changes
+from . import advisory_evidence, advisory_queue, patch_activation
+from . import patch_cve_transitions as cve_transitions
 from . import patch_priority_scoring as scoring
-from .advisory_feeds import kev
-from .advisory_feeds import sync as feed_sync
-from .advisory_feeds.common import clean_cve_ids, normalize_cve_id
-from .patch_advisory_service import (
+from .advisory_evidence import (
     APPLICABILITY_STATE_APPLICABLE,
     APPLICABILITY_STATE_FIXED,
     APPLICABILITY_STATE_NOT_APPLICABLE,
@@ -80,6 +76,8 @@ from .patch_advisory_service import (
     ELIGIBILITY_REPOSITORY_UNKNOWN,
     REASON_NOT_INSTALLED,
 )
+from .advisory_feeds import freshness_state, kev
+from .advisory_feeds.common import clean_cve_ids, normalize_cve_id
 
 logger = logging.getLogger(__name__)
 
@@ -259,7 +257,7 @@ def _load_hosts(
                 )
             }
         )
-    assessed = advisories_svc.assessed_system_ids(db, set(ids))
+    assessed = advisory_evidence.assessed_system_ids(db, set(ids))
     queued: Dict[int, List[PatchAdvisoryRecomputeQueue]] = defaultdict(list)
     for chunk in _chunks(ids):
         for item in db.query(PatchAdvisoryRecomputeQueue).filter(
@@ -268,8 +266,8 @@ def _load_hosts(
             queued[item.system_id].append(item)
     out: Dict[int, _Host] = {}
     for system_id, system in systems.items():
-        repo_state, repo_reason, repo_observed = advisories_svc._repository_observation(
-            system, now
+        repo_state, repo_reason, repo_observed = (
+            advisory_evidence.repository_observation(system, now)
         )
         out[system_id] = _Host(
             system=system,
@@ -320,6 +318,33 @@ def _host_currency(host: _Host, queued: List[PatchAdvisoryRecomputeQueue]) -> Li
 # -- potential matches ----------------------------------------------------------
 
 
+def _deciding_entry(
+    match: CveHostMatch, evidence: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """The evidence entry with a credible package identity that the match's state
+    rests on, or ``None`` when no entry has a credible identity."""
+    entries = evidence.get("entries") or []
+    credible = [e for e in entries if (e.get("identity") or {}).get("credible")]
+    if not credible:
+        return None
+    return ([e for e in credible if e.get("state") == match.state] or credible)[0]
+
+
+def _uncertainty(match: CveHostMatch, evidence: Dict[str, Any]) -> List[str]:
+    """What keeps a potential match from being conclusive; never empty."""
+    uncertainty: List[str] = []
+    uncertainty.extend(evidence.get("missing_evidence") or [])
+    uncertainty.extend(evidence.get("caveats") or [])
+    if match.state == "unknown" and match.reason:
+        uncertainty.insert(0, match.reason)
+    if not uncertainty:
+        uncertainty.append(
+            "no vendor verdict covers this installed build; the upstream range "
+            "was compared without the distribution's backports"
+        )
+    return list(dict.fromkeys(str(u) for u in uncertainty))[:8]
+
+
 def _potential_basis(
     match: CveHostMatch, record: CveRecord
 ) -> Optional[Dict[str, Any]]:
@@ -338,12 +363,9 @@ def _potential_basis(
     if match.state not in ("in_range", "unknown"):
         return None
     evidence = match.evidence or {}
-    entries = evidence.get("entries") or []
-    credible = [e for e in entries if (e.get("identity") or {}).get("credible")]
-    if not credible:
+    entry = _deciding_entry(match, evidence)
+    if entry is None:
         return None
-    deciding = [e for e in credible if e.get("state") == match.state] or credible
-    entry = deciding[0]
     identity = entry.get("identity") or {}
     comparison = entry.get("comparison") or {}
     ranges = [
@@ -351,16 +373,6 @@ def _potential_basis(
         for s in comparison.get("statements") or []
         if s.get("status") == "affected" or s.get("result") == "inside"
     ][:5]
-    uncertainty: List[str] = []
-    uncertainty.extend(evidence.get("missing_evidence") or [])
-    uncertainty.extend(evidence.get("caveats") or [])
-    if match.state == "unknown" and match.reason:
-        uncertainty.insert(0, match.reason)
-    if not uncertainty:
-        uncertainty.append(
-            "no vendor verdict covers this installed build; the upstream range "
-            "was compared without the distribution's backports"
-        )
     return {
         "matched_on": identity.get("matched_on"),
         "matched_value": identity.get("matched_value"),
@@ -373,7 +385,7 @@ def _potential_basis(
         "default_status": comparison.get("default_status"),
         "range_result": match.state,
         "reason": match.reason,
-        "uncertainty": list(dict.fromkeys(str(u) for u in uncertainty))[:8],
+        "uncertainty": _uncertainty(match, evidence),
         "record_revision": match.record_revision,
     }
 
@@ -520,10 +532,9 @@ def _verdict(acc: _Acc) -> Tuple[str, Optional[Tuple[Any, Any]]]:
     return VERDICT_UNKNOWN, None
 
 
-def _load_context(
-    db: Session, accs: Dict[Tuple[int, str, str, str], _Acc]
-) -> Dict[str, Any]:
-    pairs = sorted({(a.system_id, a.package) for a in accs.values()})
+def _context_packages(
+    db: Session, pairs: List[Tuple[int, str]]
+) -> Dict[Tuple[int, str, str], Package]:
     packages: Dict[Tuple[int, str, str], Package] = {}
     for chunk in _chunks(pairs):
         for package in db.query(Package).filter(
@@ -532,36 +543,66 @@ def _load_context(
             packages[(package.system_id, package.name, package.architecture or "")] = (
                 package
             )
+    return packages
+
+
+def _package_updates(db: Session, package_ids: List[int]) -> Dict[int, PackageUpdate]:
     updates: Dict[int, PackageUpdate] = {}
-    package_ids = sorted(p.id for p in packages.values())
     for chunk in _chunks(package_ids):
         for update in db.query(PackageUpdate).filter(
             PackageUpdate.package_id.in_(chunk)
         ):
             updates[update.package_id] = update
-    advisory_ids = {adv.id for a in accs.values() for _, adv in a.vendor}
+    return updates
+
+
+def _target_rows(
+    db: Session, advisory_ids: Set[int]
+) -> Dict[int, PatchAdvisoryFixedPackage]:
     target_rows: Dict[int, PatchAdvisoryFixedPackage] = {}
     for chunk in _chunks(sorted(advisory_ids)):
         for target in db.query(PatchAdvisoryFixedPackage).filter(
             PatchAdvisoryFixedPackage.advisory_id.in_(chunk)
         ):
             target_rows[target.id] = target
-    targets = {tid: t.fixed_version for tid, t in target_rows.items()}
+    return target_rows
+
+
+def _queued_by_system(
+    db: Session, system_ids: List[int]
+) -> Dict[int, List[PatchAdvisoryRecomputeQueue]]:
     queued: Dict[int, List[PatchAdvisoryRecomputeQueue]] = defaultdict(list)
-    for chunk in _chunks(sorted({a.system_id for a in accs.values()})):
+    for chunk in _chunks(system_ids):
         for item in db.query(PatchAdvisoryRecomputeQueue).filter(
             PatchAdvisoryRecomputeQueue.system_id.in_(chunk)
         ):
             queued[item.system_id].append(item)
-    wanted_cves = sorted({a.cve_id for a in accs.values() if a.cve_id})
-    kev_rows: Dict[str, CisaKevEntry] = {}
-    for chunk in _chunks(wanted_cves):
-        kev_rows.update(
+    return queued
+
+
+def _kev_rows(db: Session, cves: List[str]) -> Dict[str, CisaKevEntry]:
+    rows: Dict[str, CisaKevEntry] = {}
+    for chunk in _chunks(cves):
+        rows.update(
             {
                 r.cve_id: r
                 for r in db.query(CisaKevEntry).filter(CisaKevEntry.cve_id.in_(chunk))
             }
         )
+    return rows
+
+
+def _load_context(
+    db: Session, accs: Dict[Tuple[int, str, str, str], _Acc]
+) -> Dict[str, Any]:
+    pairs = sorted({(a.system_id, a.package) for a in accs.values()})
+    packages = _context_packages(db, pairs)
+    updates = _package_updates(db, sorted(p.id for p in packages.values()))
+    advisory_ids = {adv.id for a in accs.values() for _, adv in a.vendor}
+    target_rows = _target_rows(db, advisory_ids)
+    targets = {tid: t.fixed_version for tid, t in target_rows.items()}
+    queued = _queued_by_system(db, sorted({a.system_id for a in accs.values()}))
+    kev_rows = _kev_rows(db, sorted({a.cve_id for a in accs.values() if a.cve_id}))
     return {
         "packages": packages,
         "updates": updates,
@@ -569,7 +610,7 @@ def _load_context(
         "target_rows": target_rows,
         "queued": queued,
         "kev": kev_rows,
-        "vendor_seen": advisories_svc._vendor_observation_times(db, advisory_ids),
+        "vendor_seen": advisory_evidence.vendor_observation_times(db, advisory_ids),
         "cve_severity": _cve_severities(
             db,
             {a.cve_id for a in accs.values() if a.cve_id and a.match and not a.vendor},
@@ -639,11 +680,86 @@ def _queue_reasons(
     for item in items:
         if item.attempts or item.last_error:
             out.append("a recompute for this host failed and has not completed")
-        elif item.reason not in advisories_svc._PARTIAL_REASONS:
+        elif item.reason not in advisory_queue.PARTIAL_REASONS:
             out.append("a recompute for this host is queued")
-        elif enrichment and item.reason == advisories_svc.ENRICHMENT_QUEUE_REASON:
+        elif enrichment and item.reason == advisory_queue.ENRICHMENT_QUEUE_REASON:
             out.append("an evidence recompute for this host is queued")
     return list(dict.fromkeys(out))
+
+
+def _installed_changes(
+    row: PatchAdvisoryHostApplicability,
+    package: Optional[Package],
+    stored: Dict[str, Any],
+) -> List[str]:
+    """How the installed package differs from the one a vendor verdict judged."""
+    if row.reason == REASON_NOT_INSTALLED:
+        if package is None:
+            return []
+        return ["the package is now installed; it was not when this was evaluated"]
+    if package is None:
+        return ["the package is no longer in the installed inventory"]
+    if (package.installed_version or None) != (row.installed_version or None):
+        return [
+            "the installed version "
+            + _changed(row.installed_version, package.installed_version)
+        ]
+    reasons: List[str] = []
+    if "epoch" in stored and _epoch_key(stored["epoch"]) != _epoch_key(package.epoch):
+        reasons.append("the installed package epoch changed since this was evaluated")
+    for key, current in (
+        ("source_name", package.source_name),
+        ("source_version", package.source_version),
+        ("architecture", package.architecture),
+    ):
+        if key in stored and (stored[key] or None) != (current or None):
+            reasons.append(
+                f"the installed package {key.replace('_', ' ')} changed "
+                "since this was evaluated"
+            )
+    return reasons
+
+
+def _recorded_value_differs(
+    stored: Dict[str, Any], current: Tuple[Tuple[str, Any], ...]
+) -> bool:
+    """Whether any value the evaluation recorded no longer matches. A value it did
+    not record is not compared."""
+    return any(
+        key in stored and (stored[key] or None) != (value or None)
+        for key, value in current
+    )
+
+
+def _target_changes(
+    row: PatchAdvisoryHostApplicability,
+    target_rows: Dict[int, PatchAdvisoryFixedPackage],
+) -> List[str]:
+    """How the vendor target differs from the one a verdict was made against."""
+    stored_vendor = (row.evidence or {}).get("vendor") or {}
+    if not stored_vendor:
+        return []
+    target = target_rows.get(row.fixed_package_id) if row.fixed_package_id else None
+    if target is None:
+        return ["the vendor target this was evaluated against no longer exists"]
+    reasons: List[str] = []
+    if (target.fixed_version or None) != (row.required_version or None):
+        reasons.append(
+            f"the vendor fix changed to {target.fixed_version or 'no published fix'}"
+        )
+    identity = (
+        ("state", target.vendor_state),
+        ("package_kind", target.package_kind),
+        ("package_name", target.package_name),
+        ("arch", target.arch),
+        ("release", target.distro_release),
+        ("distro_id", target.distro_id),
+        ("backport", target.backport),
+        ("module", target.module),
+    )
+    if _recorded_value_differs(stored_vendor, identity):
+        reasons.append("the vendor target's identity or state changed")
+    return reasons
 
 
 def _vendor_currency(
@@ -660,76 +776,19 @@ def _vendor_currency(
     vendor target (existence, fix version, state, identity and backport). Any
     difference means the stored verdict describes something else: it is shown as
     history and never asserted."""
-    reasons: List[str] = []
     stored = dict((row.evidence or {}).get("installed") or {})
-    if row.reason == REASON_NOT_INSTALLED:
-        if package is not None:
-            reasons.append(
-                "the package is now installed; it was not when this was evaluated"
-            )
-    elif package is None:
-        reasons.append("the package is no longer in the installed inventory")
-    else:
-        if (package.installed_version or None) != (row.installed_version or None):
-            reasons.append(
-                "the installed version "
-                + _changed(row.installed_version, package.installed_version)
-            )
-        else:
-            if "epoch" in stored and _epoch_key(stored["epoch"]) != _epoch_key(
-                package.epoch
-            ):
-                reasons.append(
-                    "the installed package epoch changed since this was evaluated"
-                )
-            for key, current in (
-                ("source_name", package.source_name),
-                ("source_version", package.source_version),
-                ("architecture", package.architecture),
-            ):
-                if key in stored and (stored[key] or None) != (current or None):
-                    reasons.append(
-                        f"the installed package {key.replace('_', ' ')} changed "
-                        "since this was evaluated"
-                    )
-    for key, current in (("distro_id", host.distro), ("release", host.release)):
-        if key in stored and (stored[key] or None) != (current or None):
-            reasons.append(
-                "the host's distribution or release changed since this was evaluated"
-            )
-            break
+    reasons = _installed_changes(row, package, stored)
+    if _recorded_value_differs(
+        stored, (("distro_id", host.distro), ("release", host.release))
+    ):
+        reasons.append(
+            "the host's distribution or release changed since this was evaluated"
+        )
     if advisory.origin == "feed" and (row.advisory_revision or None) != (
         advisory.source_revision or None
     ):
         reasons.append("the advisory was revised after this was evaluated")
-    stored_vendor = (row.evidence or {}).get("vendor") or {}
-    if stored_vendor:
-        target = target_rows.get(row.fixed_package_id) if row.fixed_package_id else None
-        if target is None:
-            reasons.append(
-                "the vendor target this was evaluated against no longer exists"
-            )
-        else:
-            if (target.fixed_version or None) != (row.required_version or None):
-                reasons.append(
-                    "the vendor fix changed to "
-                    f"{target.fixed_version or 'no published fix'}"
-                )
-            for key, current in (
-                ("state", target.vendor_state),
-                ("package_kind", target.package_kind),
-                ("package_name", target.package_name),
-                ("arch", target.arch),
-                ("release", target.distro_release),
-                ("distro_id", target.distro_id),
-                ("backport", target.backport),
-                ("module", target.module),
-            ):
-                if key in stored_vendor and (stored_vendor[key] or None) != (
-                    current or None
-                ):
-                    reasons.append("the vendor target's identity or state changed")
-                    break
+    reasons.extend(_target_changes(row, target_rows))
     return reasons
 
 
@@ -747,6 +806,25 @@ _MATCH_IDENTITY = (
     ("arch", "architecture", lambda p: p.architecture),
     ("package_type", "package type", lambda p: p.package_type),
 )
+
+
+def _match_identity_changes(
+    match: CveHostMatch, package: Package, stored: Dict[str, Any]
+) -> List[str]:
+    reasons: List[str] = []
+    if (package.installed_version or None) != (match.installed_version or None):
+        reasons.append(
+            "the installed version "
+            + _changed(match.installed_version, package.installed_version)
+        )
+    for key, label, read in _MATCH_IDENTITY[1:]:
+        if key == "epoch":
+            changed = _epoch_key(stored.get(key)) != _epoch_key(read(package))
+        else:
+            changed = (stored.get(key) or None) != (read(package) or None)
+        if changed:
+            reasons.append(f"the {label} changed since this was evaluated")
+    return reasons
 
 
 def _match_currency(
@@ -776,24 +854,14 @@ def _match_currency(
             "recorded; reassess the host"
         )
         return reasons
-    if (package.installed_version or None) != (match.installed_version or None):
+    reasons.extend(_match_identity_changes(match, package, stored))
+    if any(
+        (stored.get(key) or None) != (current or None)
+        for key, current in (("distro_id", host.distro), ("release", host.release))
+    ):
         reasons.append(
-            "the installed version "
-            + _changed(match.installed_version, package.installed_version)
+            "the host's distribution or release changed since this was evaluated"
         )
-    for key, label, read in _MATCH_IDENTITY[1:]:
-        if key == "epoch":
-            changed = _epoch_key(stored.get(key)) != _epoch_key(read(package))
-        else:
-            changed = (stored.get(key) or None) != (read(package) or None)
-        if changed:
-            reasons.append(f"the {label} changed since this was evaluated")
-    for key, current in (("distro_id", host.distro), ("release", host.release)):
-        if (stored.get(key) or None) != (current or None):
-            reasons.append(
-                "the host's distribution or release changed since this was evaluated"
-            )
-            break
     return reasons
 
 
@@ -830,24 +898,11 @@ def _scope_allows(members: Set[int], scope: Optional[Set[int]]) -> bool:
     return bool(members) and members <= scope
 
 
-def _load_remediation(
-    db: Session,
-    accs: Dict[Tuple[int, str, str, str], _Acc],
-    scope: Optional[Set[int]],
-    exact_rows: Optional[Set[int]] = None,
-    redact_scope: Optional[Set[int]] = None,
-) -> Dict[Tuple[int, str], List[Dict[str, Any]]]:
-    """Candidate plan and execution records for each (host, package), newest
-    first. Only records the viewer may see are returned: a plan or execution that
-    touches a host outside the viewer's fleet scope is omitted whole, so none of
-    its metadata (identity, state, reasons) reaches a scoped viewer through a
-    host they can see.
-
-    ``redact_scope`` is the alternative for a caller that reports each host's own
-    result: records are kept, and one that spans hosts outside ``redact_scope``
-    is marked ``opaque`` so its identity and free text are withheld while the
-    host's own status survives."""
-    pairs = sorted({(a.system_id, a.package) for a in accs.values()})
+def _plan_rows(
+    db: Session, pairs: List[Tuple[int, str]], exact_rows: Optional[Set[int]]
+) -> Dict[Tuple[int, str], List[Tuple[Any, Any, Any]]]:
+    """Live ``(selected package, plan host, plan)`` rows per (host, package),
+    newest first, limited to ``exact_rows`` when given."""
     raw: Dict[Tuple[int, str], List[Tuple[Any, Any, Any]]] = defaultdict(list)
     for chunk in _chunks(pairs):
         rows = (
@@ -878,24 +933,27 @@ def _load_remediation(
             raw[(plan_host.system_id, selected.package_name)].append(
                 (selected, plan_host, plan)
             )
-    judged = scope if scope is not None else redact_scope
+    return raw
+
+
+def _plan_members(db: Session, plan_ids: List[int]) -> Dict[int, Set[int]]:
+    """Every resolvable target host of each plan."""
     members: Dict[int, Set[int]] = defaultdict(set)
-    if judged is not None:
-        plan_ids = sorted({plan.id for rows in raw.values() for _, _, plan in rows})
-        for chunk in _chunks(plan_ids):
-            for plan_id, system_id in db.query(
-                PatchUpdatePlanHost.plan_id, PatchUpdatePlanHost.system_id
-            ).filter(
-                PatchUpdatePlanHost.plan_id.in_(chunk),
-                PatchUpdatePlanHost.system_id.isnot(None),
-            ):
-                members[plan_id].add(system_id)
-    if scope is not None:
-        raw = {
-            key: [r for r in rows if _scope_allows(members[r[2].id], scope)]
-            for key, rows in raw.items()
-        }
-    plan_host_ids = sorted({r[1].id for rows in raw.values() for r in rows})
+    for chunk in _chunks(plan_ids):
+        for plan_id, system_id in db.query(
+            PatchUpdatePlanHost.plan_id, PatchUpdatePlanHost.system_id
+        ).filter(
+            PatchUpdatePlanHost.plan_id.in_(chunk),
+            PatchUpdatePlanHost.system_id.isnot(None),
+        ):
+            members[plan_id].add(system_id)
+    return members
+
+
+def _execution_hosts(
+    db: Session, plan_host_ids: List[int]
+) -> Dict[int, PatchUpdateExecutionHost]:
+    """The newest execution host row of each plan host."""
     executions: Dict[int, PatchUpdateExecutionHost] = {}
     for chunk in _chunks(plan_host_ids):
         for row in (
@@ -904,15 +962,35 @@ def _load_remediation(
             .order_by(PatchUpdateExecutionHost.id.asc())
         ):
             executions[row.plan_host_id] = row
-    execution_ids = sorted({e.execution_id for e in executions.values()})
-    execution_rows: Dict[int, PatchUpdateExecution] = {}
-    exec_members: Dict[int, Set[int]] = defaultdict(set)
+    return executions
+
+
+@dataclasses.dataclass
+class _Runs:
+    """Execution evidence behind a set of plan rows."""
+
+    hosts: Dict[int, PatchUpdateExecutionHost]
+    executions: Dict[int, PatchUpdateExecution]
+    members: Dict[int, Set[int]]
+    outcomes: Dict[Tuple[int, str], List[PatchUpdateExecutionHostPackage]]
+    reboots: Dict[int, PatchUpdateExecutionReboot]
+
+
+def _load_runs(db: Session, plan_host_ids: List[int], with_members: bool) -> _Runs:
+    runs = _Runs(
+        _execution_hosts(db, plan_host_ids),
+        {},
+        defaultdict(set),
+        defaultdict(list),
+        {},
+    )
+    execution_ids = sorted({e.execution_id for e in runs.hosts.values()})
     for chunk in _chunks(execution_ids):
         for row in db.query(PatchUpdateExecution).filter(
             PatchUpdateExecution.id.in_(chunk)
         ):
-            execution_rows[row.id] = row
-        if judged is not None:
+            runs.executions[row.id] = row
+        if with_members:
             for execution_id, system_id in db.query(
                 PatchUpdateExecutionHost.execution_id,
                 PatchUpdateExecutionHost.system_id_snapshot,
@@ -920,61 +998,108 @@ def _load_remediation(
                 PatchUpdateExecutionHost.execution_id.in_(chunk),
                 PatchUpdateExecutionHost.system_id_snapshot.isnot(None),
             ):
-                exec_members[execution_id].add(system_id)
-    exec_ids = sorted(e.id for e in executions.values())
-    outcomes: Dict[Tuple[int, str], List[PatchUpdateExecutionHostPackage]] = (
-        defaultdict(list)
-    )
-    reboots: Dict[int, PatchUpdateExecutionReboot] = {}
-    for chunk in _chunks(exec_ids):
+                runs.members[execution_id].add(system_id)
+    for chunk in _chunks(sorted(e.id for e in runs.hosts.values())):
         for row in db.query(PatchUpdateExecutionHostPackage).filter(
             PatchUpdateExecutionHostPackage.execution_host_id.in_(chunk)
         ):
-            outcomes[(row.execution_host_id, row.package_name)].append(row)
+            runs.outcomes[(row.execution_host_id, row.package_name)].append(row)
         for reboot in db.query(PatchUpdateExecutionReboot).filter(
             PatchUpdateExecutionReboot.execution_host_id.in_(chunk)
         ):
-            reboots[reboot.execution_host_id] = reboot
+            runs.reboots[reboot.execution_host_id] = reboot
+    return runs
+
+
+def _visible_records(
+    package_name: str,
+    rows: List[Tuple[Any, Any, Any]],
+    runs: _Runs,
+    members: Dict[int, Set[int]],
+    scope: Optional[Set[int]],
+    redact_scope: Optional[Set[int]],
+) -> List[Dict[str, Any]]:
+    """The records of one (host, package): a run outside ``scope`` is dropped
+    whole, and one reaching outside ``redact_scope`` is marked opaque."""
+    records: List[Dict[str, Any]] = []
+    for selected, plan_host, plan in rows:
+        host_run = runs.hosts.get(plan_host.id)
+        if host_run is not None and not _scope_allows(
+            runs.members[host_run.execution_id], scope
+        ):
+            continue
+        opaque = redact_scope is not None and (
+            not _scope_allows(members[plan.id], redact_scope)
+            or (
+                host_run is not None
+                and not _scope_allows(runs.members[host_run.execution_id], redact_scope)
+            )
+        )
+        records.append(
+            {
+                "opaque": opaque,
+                "selected": selected,
+                "plan_host": plan_host,
+                "plan": plan,
+                "execution_host": host_run,
+                "execution": (
+                    runs.executions.get(host_run.execution_id) if host_run else None
+                ),
+                "outcomes": (
+                    runs.outcomes.get((host_run.id, package_name), [])
+                    if host_run
+                    else []
+                ),
+                "reboot": runs.reboots.get(host_run.id) if host_run else None,
+            }
+        )
+    return records
+
+
+def _load_remediation(
+    db: Session,
+    accs: Dict[Tuple[int, str, str, str], _Acc],
+    scope: Optional[Set[int]],
+    exact_rows: Optional[Set[int]] = None,
+    redact_scope: Optional[Set[int]] = None,
+) -> Dict[Tuple[int, str], List[Dict[str, Any]]]:
+    """Candidate plan and execution records for each (host, package), newest
+    first. Only records the viewer may see are returned: a plan or execution that
+    touches a host outside the viewer's fleet scope is omitted whole, so none of
+    its metadata (identity, state, reasons) reaches a scoped viewer through a
+    host they can see.
+
+    ``redact_scope`` is the alternative for a caller that reports each host's own
+    result: records are kept, and one that spans hosts outside ``redact_scope``
+    is marked ``opaque`` so its identity and free text are withheld while the
+    host's own status survives."""
+    pairs = sorted({(a.system_id, a.package) for a in accs.values()})
+    raw = _plan_rows(db, pairs, exact_rows)
+    judged = scope if scope is not None else redact_scope
+    members: Dict[int, Set[int]] = defaultdict(set)
+    if judged is not None:
+        members = _plan_members(
+            db, sorted({plan.id for rows in raw.values() for _, _, plan in rows})
+        )
+    if scope is not None:
+        raw = {
+            key: [r for r in rows if _scope_allows(members[r[2].id], scope)]
+            for key, rows in raw.items()
+        }
+    runs = _load_runs(
+        db,
+        sorted({r[1].id for rows in raw.values() for r in rows}),
+        judged is not None,
+    )
     out: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
     for key, rows in raw.items():
-        records: List[Dict[str, Any]] = []
-        for selected, plan_host, plan in rows:
-            host_run = executions.get(plan_host.id)
-            if host_run is not None and not _scope_allows(
-                exec_members[host_run.execution_id], scope
-            ):
-                continue
-            opaque = redact_scope is not None and (
-                not _scope_allows(members[plan.id], redact_scope)
-                or (
-                    host_run is not None
-                    and not _scope_allows(
-                        exec_members[host_run.execution_id], redact_scope
-                    )
-                )
-            )
-            records.append(
-                {
-                    "opaque": opaque,
-                    "selected": selected,
-                    "plan_host": plan_host,
-                    "plan": plan,
-                    "execution_host": host_run,
-                    "execution": (
-                        execution_rows.get(host_run.execution_id) if host_run else None
-                    ),
-                    "outcomes": (
-                        outcomes.get((host_run.id, key[1]), []) if host_run else []
-                    ),
-                    "reboot": reboots.get(host_run.id) if host_run else None,
-                }
-            )
+        records = _visible_records(key[1], rows, runs, members, scope, redact_scope)
         if records:
             out[key] = records
     return out
 
 
-def _reason_text(items: Any) -> str:
+def reason_text(items: Any) -> str:
     """A short operator-facing reason from structured hold or skip reasons.
 
     Only the reason codes are used. The structured details of a plan or
@@ -986,6 +1111,39 @@ def _reason_text(items: Any) -> str:
         if text:
             parts.append(text)
     return "; ".join(dict.fromkeys(parts))[:255]
+
+
+# The former name, kept for callers that have not moved to ``reason_text``.
+_reason_text = reason_text
+
+
+def _selection_mismatch(
+    selected: PatchUpdatePlanSelectedPackage,
+    details: Dict[str, Any],
+    advisory_ids: Set[int],
+    fixed_version: Optional[str],
+) -> Optional[str]:
+    """Why a selected row was not chosen for this finding's advisory and fix."""
+    grouped = (details.get("remediation") or {}).get("cves")
+    if grouped is None:
+        if selected.advisory_id_snapshot not in advisory_ids:
+            return "it was selected for a different advisory"
+        return None
+    # A grouped package change names every CVE it expects to fix, each with its
+    # own advisories and fixed version.
+    match = [
+        c
+        for c in grouped
+        if c.get("expected") == "fixed"
+        and advisory_ids & set(c.get("advisory_ids") or [])
+    ]
+    if not match:
+        return "it was selected for a different advisory"
+    if fixed_version is not None and all(
+        c.get("fixed_version") != fixed_version for c in match
+    ):
+        return "it was approved for a different fix version"
+    return None
 
 
 def _correlate(
@@ -1003,24 +1161,9 @@ def _correlate(
     stands in for this finding."""
     selected = rec["selected"]
     details = selected.details or {}
-    grouped = (details.get("remediation") or {}).get("cves")
-    if grouped is not None:
-        # A grouped package change names every CVE it expects to fix, each with
-        # its own advisories and fixed version.
-        match = [
-            c
-            for c in grouped
-            if c.get("expected") == "fixed"
-            and advisory_ids & set(c.get("advisory_ids") or [])
-        ]
-        if not match:
-            return "it was selected for a different advisory"
-        if fixed_version is not None and all(
-            c.get("fixed_version") != fixed_version for c in match
-        ):
-            return "it was approved for a different fix version"
-    elif selected.advisory_id_snapshot not in advisory_ids:
-        return "it was selected for a different advisory"
+    mismatch = _selection_mismatch(selected, details, advisory_ids, fixed_version)
+    if mismatch is not None:
+        return mismatch
     archs = details.get("architectures") or []
     if archs and arch not in archs:
         return "it was selected for other architectures"
@@ -1051,6 +1194,164 @@ _PRE_RUN_STATUSES = frozenset(
 )
 
 
+_Status = Tuple[str, Optional[str]]
+
+
+def _choose_record(
+    records: List[Dict[str, Any]], **finding: Any
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The first record that remediates this exact finding, and the visible
+    plans passed over before it with why each does not."""
+    unrelated: List[Dict[str, Any]] = []
+    for rec in records:
+        why_not = _correlate(rec, **finding)
+        if why_not is None:
+            return rec, unrelated
+        if not rec.get("opaque"):
+            unrelated.append({"plan_id": rec["plan"].id, "why": why_not})
+    return None, unrelated
+
+
+def _no_remediation() -> Dict[str, Any]:
+    return {"status": REMEDIATION_NONE, "reason": None, "plan_id": None}
+
+
+def _status_before_run(chosen: Dict[str, Any]) -> Optional[_Status]:
+    """The status the plan itself decides, or ``None`` once a run decides it."""
+    selected, plan_host, plan = (
+        chosen["selected"],
+        chosen["plan_host"],
+        chosen["plan"],
+    )
+    if selected.state in ("excluded", "unresolvable"):
+        message = (selected.details or {}).get("message")
+        return REMEDIATION_HELD, (
+            (message if isinstance(message, str) else None)
+            or f"the package was {selected.state} from the plan"
+        )
+    if plan_host.state == "blocked":
+        return REMEDIATION_HELD, reason_text(plan_host.block_reasons) or "blocked"
+    if chosen["execution_host"] is not None:
+        return None
+    status = {
+        "draft": REMEDIATION_PLANNED,
+        "awaiting_approval": REMEDIATION_AWAITING_APPROVAL,
+        "approved": REMEDIATION_AWAITING_WINDOW,
+        "scheduled": REMEDIATION_AWAITING_WINDOW,
+        "blocked": REMEDIATION_HELD,
+    }.get(plan.state, REMEDIATION_PLANNED)
+    return status, "the plan is blocked" if status == REMEDIATION_HELD else None
+
+
+def _status_without_result(chosen: Dict[str, Any]) -> Optional[_Status]:
+    """The status of a run that has not produced a result for this host, or
+    ``None`` when its outcome has to be read."""
+    host_run, execution = chosen["execution_host"], chosen["execution"]
+    state = host_run.state
+    if state in ("pending", "running"):
+        return REMEDIATION_IN_PROGRESS, None
+    if state in ("paused", "canceled"):
+        text = None
+        if execution is not None:
+            text = (
+                execution.pause_reason if state == "paused" else execution.cancel_reason
+            )
+        return REMEDIATION_HELD, text or f"the execution is {state} on this host"
+    if state == "skipped":
+        return REMEDIATION_SKIPPED, reason_text(host_run.skip_reasons) or "skipped"
+    return None
+
+
+def _unsuccessful_outcome(host_run: Any, outcome: Any) -> Optional[_Status]:
+    """The status of a finished run that did not report success for the package."""
+    if host_run.state == "failed" or (
+        outcome is not None and outcome.outcome == "failed"
+    ):
+        code = (outcome.error_code if outcome is not None else None) or str(
+            (host_run.error_details or {}).get("code") or "failed"
+        )
+        return REMEDIATION_FAILED, str(code)[:255]
+    if outcome is None:
+        return (
+            REMEDIATION_UNKNOWN,
+            "the run finished but recorded no outcome for this package",
+        )
+    if outcome.outcome == "skipped":
+        return REMEDIATION_SKIPPED, "the package was skipped on this host"
+    if outcome.outcome != "succeeded":
+        return REMEDIATION_UNKNOWN, "the run could not establish this result"
+    return None
+
+
+def _status_after_run(
+    chosen: Dict[str, Any],
+    *,
+    package: Optional[Package],
+    verdict: str,
+    evaluation_current: bool,
+    inventory_state: str,
+) -> _Status:
+    host_run, execution = chosen["execution_host"], chosen["execution"]
+    outcome = chosen["outcomes"][0] if chosen["outcomes"] else None
+    unsuccessful = _unsuccessful_outcome(host_run, outcome)
+    if unsuccessful is not None:
+        return unsuccessful
+    completed = host_run.completed_at or (execution.completed_at if execution else None)
+    collected = package.last_audited if package is not None else None
+    if completed is None or collected is None or collected <= completed:
+        return (
+            REMEDIATION_VERIFICATION_PENDING,
+            "this package has not been collected again since the run finished",
+        )
+    if inventory_state != "fresh" or not evaluation_current:
+        return (
+            REMEDIATION_UNKNOWN,
+            "the post-run inventory has not been evaluated against current evidence",
+        )
+    if verdict == VERDICT_FIXED:
+        return REMEDIATION_VERIFIED_FIXED, None
+    if verdict == VERDICT_CONFIRMED:
+        return REMEDIATION_STILL_AFFECTED, None
+    return REMEDIATION_UNKNOWN, "the post-run evidence does not decide it"
+
+
+def _present_remediation(
+    chosen: Dict[str, Any], status: str, reason: Optional[str]
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """The viewer's view of a chosen record's status.
+
+    A run that spans hosts the viewer cannot see describes only what happened to
+    this host: its own outcome once it ran. Everything before that (a draft, an
+    approval, a window, a hold, a pause, a host not yet started) is the plan's or
+    the execution's own state, so it reads as no remediation. Free text is
+    withheld too, since it can name those hosts."""
+    plan, host_run = chosen["plan"], chosen["execution_host"]
+    if chosen.get("opaque"):
+        if status in _PRE_RUN_STATUSES or (
+            host_run is not None and host_run.state == "pending"
+        ):
+            return _no_remediation(), None
+        withheld = dict.fromkeys(
+            (
+                "plan_id",
+                "plan_name",
+                "plan_state",
+                "execution_id",
+                "scheduled_start_at",
+            )
+        )
+        return {**withheld, "status": status, "reason": None}, chosen
+    return {
+        "plan_id": plan.id,
+        "plan_name": plan.name,
+        "plan_state": plan.state,
+        "execution_id": host_run.execution_id if host_run else None,
+        "scheduled_start_at": _iso(plan.scheduled_start_at),
+        "status": status,
+        "reason": reason,
+    }, chosen
+
+
 def _remediation(
     records: Optional[List[Dict[str, Any]]],
     *,
@@ -1070,129 +1371,60 @@ def _remediation(
     finished and a current evaluation of it; a run that is still pending or
     running is in progress, and a finished run whose result cannot be
     established stays unknown."""
-    installed_version = package.installed_version if package is not None else None
-    chosen = None
-    unrelated: List[Dict[str, Any]] = []
-    for rec in records or []:
-        why_not = _correlate(
-            rec,
-            advisory_ids=advisory_ids,
-            arch=arch,
-            fixed_version=fixed_version,
-            installed_version=installed_version,
-        )
-        if why_not is None:
-            chosen = rec
-            break
-        if not rec.get("opaque"):
-            unrelated.append({"plan_id": rec["plan"].id, "why": why_not})
+    chosen, unrelated = _choose_record(
+        records or [],
+        advisory_ids=advisory_ids,
+        arch=arch,
+        fixed_version=fixed_version,
+        installed_version=package.installed_version if package is not None else None,
+    )
     if chosen is None:
-        out: Dict[str, Any] = {
-            "status": REMEDIATION_NONE,
-            "reason": None,
-            "plan_id": None,
-        }
+        out = _no_remediation()
         if unrelated:
             out["unrelated_plans"] = unrelated[:3]
         return out, None
-    plan, plan_host, selected = chosen["plan"], chosen["plan_host"], chosen["selected"]
-    host_run, execution = chosen["execution_host"], chosen["execution"]
-    opaque = bool(chosen.get("opaque"))
-    base = {
-        "plan_id": None if opaque else plan.id,
-        "plan_name": None if opaque else plan.name,
-        "plan_state": None if opaque else plan.state,
-        "execution_id": None if opaque or not host_run else host_run.execution_id,
-        "scheduled_start_at": None if opaque else _iso(plan.scheduled_start_at),
-    }
-
-    def done(
-        status: str, reason: Optional[str]
-    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-        # A run that spans hosts the viewer cannot see describes only what
-        # happened to this host: its own outcome once it ran. Everything before
-        # that (a draft, an approval, a window, a hold, a pause, a host not yet
-        # started) is the plan's or the execution's own state, so it reads as no
-        # remediation. Free text is withheld too, since it can name those hosts.
-        if opaque and (
-            status in _PRE_RUN_STATUSES
-            or (host_run is not None and host_run.state == "pending")
-        ):
-            return {"status": REMEDIATION_NONE, "reason": None, "plan_id": None}, None
-        return {**base, "status": status, "reason": None if opaque else reason}, chosen
-
-    if selected.state in ("excluded", "unresolvable"):
-        detail = selected.details or {}
-        message = detail.get("message")
-        return done(
-            REMEDIATION_HELD,
-            (message if isinstance(message, str) else None)
-            or f"the package was {selected.state} from the plan",
+    status, reason = (
+        _status_before_run(chosen)
+        or _status_without_result(chosen)
+        or _status_after_run(
+            chosen,
+            package=package,
+            verdict=verdict,
+            evaluation_current=evaluation_current,
+            inventory_state=inventory_state,
         )
-    if plan_host.state == "blocked":
-        return done(
-            REMEDIATION_HELD, _reason_text(plan_host.block_reasons) or "blocked"
-        )
-    if host_run is None:
-        status = {
-            "draft": REMEDIATION_PLANNED,
-            "awaiting_approval": REMEDIATION_AWAITING_APPROVAL,
-            "approved": REMEDIATION_AWAITING_WINDOW,
-            "scheduled": REMEDIATION_AWAITING_WINDOW,
-            "blocked": REMEDIATION_HELD,
-        }.get(plan.state, REMEDIATION_PLANNED)
-        return done(
-            status, "the plan is blocked" if status == REMEDIATION_HELD else None
-        )
-    state = host_run.state
-    if state in ("pending", "running"):
-        return done(REMEDIATION_IN_PROGRESS, None)
-    if state in ("paused", "canceled"):
-        text = None
-        if execution is not None:
-            text = (
-                execution.pause_reason if state == "paused" else execution.cancel_reason
-            )
-        return done(REMEDIATION_HELD, text or f"the execution is {state} on this host")
-    if state == "skipped":
-        return done(
-            REMEDIATION_SKIPPED, _reason_text(host_run.skip_reasons) or "skipped"
-        )
-    outcome = chosen["outcomes"][0] if chosen["outcomes"] else None
-    if state == "failed" or (outcome is not None and outcome.outcome == "failed"):
-        code = (outcome.error_code if outcome is not None else None) or str(
-            (host_run.error_details or {}).get("code") or "failed"
-        )
-        return done(REMEDIATION_FAILED, str(code)[:255])
-    if outcome is None:
-        return done(
-            REMEDIATION_UNKNOWN,
-            "the run finished but recorded no outcome for this package",
-        )
-    if outcome.outcome == "skipped":
-        return done(REMEDIATION_SKIPPED, "the package was skipped on this host")
-    if outcome.outcome != "succeeded":
-        return done(REMEDIATION_UNKNOWN, "the run could not establish this result")
-    completed = host_run.completed_at or (execution.completed_at if execution else None)
-    collected = package.last_audited if package is not None else None
-    if completed is None or collected is None or collected <= completed:
-        return done(
-            REMEDIATION_VERIFICATION_PENDING,
-            "this package has not been collected again since the run finished",
-        )
-    if inventory_state != "fresh" or not evaluation_current:
-        return done(
-            REMEDIATION_UNKNOWN,
-            "the post-run inventory has not been evaluated against current evidence",
-        )
-    if verdict == VERDICT_FIXED:
-        return done(REMEDIATION_VERIFIED_FIXED, None)
-    if verdict == VERDICT_CONFIRMED:
-        return done(REMEDIATION_STILL_AFFECTED, None)
-    return done(REMEDIATION_UNKNOWN, "the post-run evidence does not decide it")
+    )
+    return _present_remediation(chosen, status, reason)
 
 
 # -- kernel activation -----------------------------------------------------------
+
+
+def _evidence_floor(
+    record: Optional[Dict[str, Any]], reboot: Optional[PatchUpdateExecutionReboot]
+) -> Tuple[Optional[datetime], bool]:
+    """The time running-kernel evidence must postdate, and whether a healthy
+    reboot after the run set it."""
+    host_run = record["execution_host"] if record else None
+    not_before = host_run.completed_at if host_run is not None else None
+    if reboot is not None and reboot.state == "healthy":
+        done = reboot.verified_at or reboot.completed_at
+        if done is not None and (not_before is None or done > not_before):
+            return done, True
+    return not_before, False
+
+
+def _kernel_images(db: Session, host: _Host) -> List[Package]:
+    """The installed image packages of the kernel the host reports running."""
+    version = host.facts.kernel_version if host.facts else None
+    if not version:
+        return []
+    names = {f"linux-image-{version}", f"linux-image-unsigned-{version}"}
+    return list(
+        db.query(Package).filter(
+            Package.system_id == host.system.id, Package.name.in_(names)
+        )
+    )
 
 
 def _running_kernel(
@@ -1209,52 +1441,26 @@ def _running_kernel(
     The evidence must postdate the update run, and the reboot that followed it
     when one was needed, so facts gathered before either cannot vouch for what is
     running now."""
-    host_run = record["execution_host"] if record else None
     reboot = record["reboot"] if record else None
-    not_before = host_run.completed_at if host_run is not None else None
-    rebooted = False
+    facts = host.facts
     if reboot is not None and reboot.state in _OPEN_REBOOT_STATES:
         return {
             "state": patch_activation.REBOOT_PENDING,
-            "running": host.facts.kernel_version if host.facts else None,
+            "running": facts.kernel_version if facts else None,
             "observed_at": None,
             "reason": "a reboot of this host is queued and has not completed",
         }
-    if reboot is not None and reboot.state == "healthy":
-        done = reboot.verified_at or reboot.completed_at
-        if done is not None and (not_before is None or done > not_before):
-            not_before = done
-            rebooted = True
-    names = {
-        (
-            f"linux-image-{host.facts.kernel_version}"
-            if host.facts and host.facts.kernel_version
-            else ""
-        ),
-        (
-            f"linux-image-unsigned-{host.facts.kernel_version}"
-            if host.facts and host.facts.kernel_version
-            else ""
-        ),
-    } - {""}
-    installed = (
-        list(
-            db.query(Package).filter(
-                Package.system_id == host.system.id, Package.name.in_(names)
-            )
-        )
-        if names
-        else []
-    )
+    not_before, rebooted = _evidence_floor(record, reboot)
+    installed = _kernel_images(db, host)
     return patch_activation.evaluate(
         package_name=package.name if package is not None else "",
         fixed_version=fixed_version,
         scheme=scheme,
-        kernel_version=host.facts.kernel_version if host.facts else None,
-        kernel_observed_at=host.facts.collected_at if host.facts else None,
-        reboot_required=host.facts.reboot_required if host.facts else None,
+        kernel_version=facts.kernel_version if facts else None,
+        kernel_observed_at=facts.collected_at if facts else None,
+        reboot_required=facts.reboot_required if facts else None,
         installed_packages=installed,
-        compare=advisories_svc._compare_native,
+        compare=advisory_evidence.compare_native,
         not_before=not_before,
         rebooted_since_install=rebooted,
     )
@@ -1308,25 +1514,23 @@ def _threshold_proof(
     dispatch result is never an input here."""
     if package is None or target is None or not target.fixed_version:
         return None
-    revision, why = advisories_svc._installed_revision(scheme, package, target)
+    revision, why = advisory_evidence.installed_revision(scheme, package, target)
     if revision is None or why is not None:
         return None
-    order = advisories_svc._compare_native(scheme, revision, target.fixed_version)
+    order = advisory_evidence.compare_native(scheme, revision, target.fixed_version)
     return None if order is None else order >= 0
 
 
-def _next_action(
+def _undecided_action(
     *,
     host: _Host,
     verdict: str,
-    eligibility: Optional[str],
     pending: bool,
     pending_reason: Optional[str],
-    required_version: Optional[str],
-    inventory_state: str,
     reason: Optional[str],
-) -> Tuple[str, str]:
-    """``(state, why)`` for the operator's next step on this host."""
+) -> Optional[Tuple[str, str]]:
+    """The step when the verdict itself settles it, before inventory age and
+    repository eligibility are considered."""
     if verdict == VERDICT_POTENTIAL:
         # Plausible evidence stays visible on a host the vendor catalog does not
         # cover; the missing assessment is listed with the finding's evidence.
@@ -1351,17 +1555,12 @@ def _next_action(
         return ACTION_UNASSESSED, reason or "the evidence does not decide this finding"
     if verdict == VERDICT_NOT_APPLICABLE:
         return ACTION_NOT_APPLICABLE, reason or "the vendor reports it does not apply"
-    if inventory_state != "fresh":
-        return ACTION_STALE_EVIDENCE, (
-            "installed packages were last collected too long ago to confirm "
-            "this finding"
-            if inventory_state == "stale"
-            else "installed packages have never been collected for this host"
-        )
-    if verdict == VERDICT_FIXED:
-        return ACTION_FIXED, (
-            "fresh installed inventory meets the vendor's fixed version"
-        )
+    return None
+
+
+def _affected_action(
+    eligibility: Optional[str], required_version: Optional[str]
+) -> Tuple[str, str]:
     if eligibility == ELIGIBILITY_AWAITING_VENDOR_FIX or required_version is None:
         return ACTION_PENDING_VENDOR_FIX, (
             "the host is affected and the vendor has published no fix"
@@ -1382,6 +1581,41 @@ def _next_action(
             "a fix is offered"
         )
     return ACTION_STALE_EVIDENCE, "the evidence does not establish the next step"
+
+
+def _next_action(
+    *,
+    host: _Host,
+    verdict: str,
+    eligibility: Optional[str],
+    pending: bool,
+    pending_reason: Optional[str],
+    required_version: Optional[str],
+    inventory_state: str,
+    reason: Optional[str],
+) -> Tuple[str, str]:
+    """``(state, why)`` for the operator's next step on this host."""
+    settled = _undecided_action(
+        host=host,
+        verdict=verdict,
+        pending=pending,
+        pending_reason=pending_reason,
+        reason=reason,
+    )
+    if settled is not None:
+        return settled
+    if inventory_state != "fresh":
+        return ACTION_STALE_EVIDENCE, (
+            "installed packages were last collected too long ago to confirm "
+            "this finding"
+            if inventory_state == "stale"
+            else "installed packages have never been collected for this host"
+        )
+    if verdict == VERDICT_FIXED:
+        return ACTION_FIXED, (
+            "fresh installed inventory meets the vendor's fixed version"
+        )
+    return _affected_action(eligibility, required_version)
 
 
 def _links(cve_id: Optional[str], advisories: List[PatchAdvisory]) -> Dict[str, Any]:
@@ -1659,6 +1893,749 @@ def _load_reviews(db: Session, ids: List[int]) -> Tuple[
     return reviews, events
 
 
+_DECIDED_VERDICTS = (
+    VERDICT_CONFIRMED,
+    VERDICT_FIXED,
+    VERDICT_NOT_APPLICABLE,
+    VERDICT_POTENTIAL,
+)
+
+
+@dataclasses.dataclass
+class _Sources:
+    """The stored evidence one snapshot is assembled from."""
+
+    now: datetime
+    ctx: Dict[str, Any]
+    catalog: Dict[str, Any]
+    feeds: Dict[str, str]
+    remediation: Dict[Tuple[int, str], List[Dict[str, Any]]]
+    backports: Dict[int, str]
+    timelines: Dict[Tuple[int, str, str, str], PatchFindingTimeline]
+    earliest: Dict[Tuple[int, str], Dict[str, Any]]
+    reviews: Dict[Tuple[int, str, str, str], PatchFindingReview]
+    review_events: Dict[Tuple[int, str, str, str], List[PatchFindingReviewEvent]]
+
+
+@dataclasses.dataclass
+class _Judgement:
+    """What one finding's evidence says now: the verdict that may be asserted,
+    why the stored evaluation is not current, and the operator's next step."""
+
+    acc: _Acc
+    host: _Host
+    row: Optional[PatchAdvisoryHostApplicability]
+    advisory: Optional[PatchAdvisory]
+    package: Optional[Package]
+    update: Optional[PackageUpdate]
+    repo: Dict[str, Any]
+    scheme: Optional[str]
+    verdict: str
+    evaluated_verdict: str
+    reasons: List[str]
+    threshold: Optional[bool]
+    eligibility: Optional[str]
+    inventory: Dict[str, Any]
+    action: str = ""
+    why: str = ""
+
+    @property
+    def fixed_version(self) -> Optional[str]:
+        return self.row.required_version if self.row is not None else None
+
+    @property
+    def pending_reason(self) -> Optional[str]:
+        return "; ".join(self.reasons) if self.reasons else None
+
+    @property
+    def candidate(self) -> Optional[str]:
+        if self.repo.get("state") != "candidate":
+            return None
+        return self.repo.get("candidate_version")
+
+
+def _asserted_verdict(verdict: str, reasons: List[str], assessed: bool) -> str:
+    """A verdict is asserted only from an evaluation that still describes the
+    evidence, on a host that has a completed assessment. Otherwise it is unknown,
+    and the verdict it last had is kept as history. A potential match needs only
+    the current evaluation."""
+    if (
+        verdict in _DECIDED_VERDICTS
+        and (reasons or not assessed)
+        and (verdict != VERDICT_POTENTIAL or reasons)
+    ):
+        return VERDICT_UNKNOWN
+    return verdict
+
+
+def _fixed_target(
+    row: Optional[PatchAdvisoryHostApplicability], ctx: Dict[str, Any]
+) -> Optional[PatchAdvisoryFixedPackage]:
+    if row is None or row.fixed_package_id is None:
+        return None
+    return ctx["target_rows"].get(row.fixed_package_id)
+
+
+def _judge(acc: _Acc, host: _Host, sources: _Sources) -> _Judgement:
+    ctx = sources.ctx
+    verdict, primary = _verdict(acc)
+    evaluated_verdict = verdict
+    row, advisory = primary if primary else (None, None)
+    package = ctx["packages"].get((acc.system_id, acc.package, acc.arch))
+    update = ctx["updates"].get(package.id) if package is not None else None
+    repo = advisory_evidence.candidate_evidence(
+        host.repo_state, host.repo_reason, host.repo_observed, update
+    )
+    scheme = advisory_evidence.scheme_for(
+        host.distro or "", package.package_type if package else None
+    )
+    reasons = _evaluation_reasons(acc, host, package, ctx)
+    verdict = _asserted_verdict(verdict, reasons, host.assessed)
+    threshold = _threshold_proof(scheme, package, _fixed_target(row, ctx))
+    if verdict == VERDICT_FIXED and not reasons and threshold is not True:
+        # A stored "fixed" is asserted only while the installed revision
+        # collected now is shown to meet the fixed version.
+        reasons = [
+            *reasons,
+            "the installed version could not be shown to meet the fixed version",
+        ]
+        verdict = VERDICT_UNKNOWN
+    eligibility = None
+    if row is not None:
+        eligibility = (
+            ELIGIBILITY_PENDING_REASSESSMENT
+            if reasons
+            else advisory_evidence.eligibility(row, scheme, repo)
+        )
+    judged = _Judgement(
+        acc=acc,
+        host=host,
+        row=row,
+        advisory=advisory,
+        package=package,
+        update=update,
+        repo=repo,
+        scheme=scheme,
+        verdict=verdict,
+        evaluated_verdict=evaluated_verdict,
+        reasons=reasons,
+        threshold=threshold,
+        eligibility=eligibility,
+        inventory=_inventory_evidence(host, package),
+    )
+    judged.action, judged.why = _next_action(
+        host=host,
+        verdict=verdict,
+        eligibility=eligibility,
+        pending=bool(reasons),
+        pending_reason=judged.pending_reason,
+        required_version=judged.fixed_version,
+        inventory_state=judged.inventory["state"],
+        reason=row.reason if row is not None else None,
+    )
+    return judged
+
+
+def _backport_released(judged: _Judgement, sources: _Sources) -> Optional[bool]:
+    row = judged.row
+    if row is None or row.fixed_package_id is None:
+        return None
+    target = sources.ctx["target_rows"].get(row.fixed_package_id)
+    released = sources.backports.get(row.fixed_package_id) == "vendor_backport" or (
+        target is not None and target.backport == "vendor_backport"
+    )
+    stored_vendor = (row.evidence or {}).get("vendor") or None
+    if not released and stored_vendor is not None:
+        released = stored_vendor.get("backport") == "vendor_backport"
+    return released
+
+
+def _vendor_view(
+    judged: _Judgement, backport_released: Optional[bool], sources: _Sources
+) -> Optional[Dict[str, Any]]:
+    row, advisory = judged.row, judged.advisory
+    if row is None or advisory is None:
+        return None
+    return {
+        "advisory_id": advisory.id,
+        "source_kind": advisory.source_kind,
+        "source_advisory_id": advisory.source_advisory_id,
+        "title": advisory.title,
+        "severity": advisory.severity,
+        "origin": advisory.origin,
+        "source_revision": advisory.source_revision,
+        "evaluated_revision": row.advisory_revision,
+        "state": row.state,
+        "fixed_version": row.required_version,
+        "backport_released": backport_released,
+        "superseded": bool(judged.reasons),
+        "pending_reason": judged.pending_reason,
+        "observed_at": _iso(sources.ctx["vendor_seen"].get(advisory.id)),
+        "freshness": (
+            sources.feeds.get(advisory.source_kind)
+            if advisory.origin == "feed"
+            else None
+        ),
+        "evaluated_at": _iso(row.evaluated_at),
+    }
+
+
+_Gaps = Tuple[List[str], List[str]]
+
+
+def _host_evidence_gaps(judged: _Judgement) -> _Gaps:
+    """``(missing, stale)`` from the host's inventory and repository listing."""
+    missing: List[str] = []
+    stale: List[str] = []
+    state = judged.inventory["state"]
+    if state != "fresh":
+        stale.append("installed package inventory")
+        missing.append(
+            "installed package inventory is "
+            + ("never collected" if state == "missing" else "stale")
+        )
+    if (
+        judged.verdict == VERDICT_CONFIRMED
+        and judged.fixed_version is not None
+        and judged.repo.get("state") not in ("candidate", "none")
+    ):
+        stale.append("repository listing")
+        missing.append(
+            judged.repo.get("reason") or "no fresh repository listing for this host"
+        )
+    return missing, stale
+
+
+def _feed_gaps(
+    judged: _Judgement, vendor_view: Optional[Dict[str, Any]], sources: _Sources
+) -> _Gaps:
+    """``(missing, stale)`` from the publisher feeds behind this finding."""
+    missing: List[str] = []
+    stale: List[str] = []
+    catalog = sources.catalog
+    if vendor_view and vendor_view["freshness"] in ("stale", "never"):
+        stale.append("vendor advisory feed")
+        missing.append("the vendor advisory feed is not fresh")
+    if (
+        judged.acc.cve_id is not None
+        and bool(catalog.get("known"))
+        and catalog.get("freshness") == "stale"
+    ):
+        stale.append("known-exploitation catalog")
+        missing.append("the known-exploitation catalog is stale")
+    if judged.acc.match is not None and sources.feeds.get("cve_list_v5") in (
+        "stale",
+        "never",
+    ):
+        stale.append("CVE record feed")
+        missing.append("the CVE record feed is not fresh")
+    return missing, stale
+
+
+def _evidence_gaps(
+    judged: _Judgement,
+    vendor_view: Optional[Dict[str, Any]],
+    potential: Optional[Dict[str, Any]],
+    sources: _Sources,
+) -> _Gaps:
+    """What the finding is missing and which of its sources are stale, in the
+    order they are shown."""
+    missing, stale = _host_evidence_gaps(judged)
+    feed_missing, feed_stale = _feed_gaps(judged, vendor_view, sources)
+    missing.extend(feed_missing)
+    stale.extend(feed_stale)
+    if judged.verdict == VERDICT_POTENTIAL and potential:
+        missing.extend(potential["uncertainty"][:4])
+    if judged.verdict == VERDICT_UNKNOWN and judged.row is not None:
+        if judged.row.reason:
+            missing.append(judged.row.reason)
+    missing.extend(f"superseded evidence: {r}" for r in judged.reasons)
+    if not judged.host.assessed:
+        missing.append("no completed assessment for this host")
+    return missing, stale
+
+
+def _kev_standing(
+    cve_id: Optional[str], kev_row: Optional[CisaKevEntry], catalog: Dict[str, Any]
+) -> str:
+    if cve_id is None:
+        return kev.KEV_NO_CVE
+    if kev_row is not None:
+        return kev.KEV_LISTED if kev_row.removed_at is None else kev.KEV_REMOVED
+    return kev.KEV_NOT_LISTED if catalog.get("known") else kev.KEV_UNKNOWN
+
+
+def _exploitation(
+    standing: str, kev_row: Optional[CisaKevEntry], catalog: Dict[str, Any]
+) -> Dict[str, Any]:
+    return {
+        "status": standing,
+        "entry": kev.entry_to_dict(kev_row) if kev_row is not None else None,
+        "catalog_freshness": catalog.get("freshness"),
+        "catalog_revision": catalog.get("revision"),
+        "catalog_last_success_at": catalog.get("last_success_at"),
+        "source": "cisa_kev",
+    }
+
+
+def _installed_fixed(judged: _Judgement, status: str) -> Optional[bool]:
+    """Installed only on affirmative proof: a current evaluation, fresh
+    inventory and an installed revision at or above the fixed version. A dispatch
+    that reported success, a pending verification or a stored verdict alone
+    proves nothing about what is installed or active."""
+    if status in (REMEDIATION_IN_PROGRESS, REMEDIATION_VERIFICATION_PENDING):
+        # The inventory predates a run that is under way or just finished, so
+        # what was collected says nothing yet about what is installed now.
+        return None
+    proven = (
+        not judged.reasons
+        and judged.inventory["state"] == "fresh"
+        and judged.host.assessed
+        and judged.threshold is not None
+    )
+    return judged.threshold if proven else None
+
+
+def _active(
+    installed: Optional[bool],
+    kernel: Optional[Dict[str, Any]],
+    restart: Optional[bool],
+) -> Optional[bool]:
+    if installed is not True:
+        return None
+    if kernel is not None:
+        return {
+            patch_activation.ACTIVE: True,
+            patch_activation.REBOOT_PENDING: False,
+        }.get(kernel["state"])
+    if restart is True:
+        return False
+    return True if restart is False else None
+
+
+def _activation_note(
+    installed: Optional[bool],
+    kernel: Optional[Dict[str, Any]],
+    restart: Optional[bool],
+    status: str,
+) -> Optional[str]:
+    if kernel is not None and kernel["state"] == patch_activation.REBOOT_PENDING:
+        return (
+            "Fixed package installed - reboot pending. The vulnerable kernel "
+            "is still running."
+        )
+    if kernel is not None and kernel["state"] == patch_activation.UNKNOWN:
+        return "The running kernel could not be shown to be the fixed one: " + str(
+            kernel.get("reason") or "no evidence"
+        )
+    if installed is True and restart is True:
+        return (
+            "The fixed package is installed but is not active until the host "
+            "restarts or reboots."
+        )
+    if status == REMEDIATION_VERIFICATION_PENDING:
+        return (
+            "A completed update run does not show the fixed package is "
+            "installed; collect this package again."
+        )
+    return None
+
+
+def _progress(
+    db: Session, judged: _Judgement, sources: _Sources
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The finding's remediation progress and whether the fix is installed and
+    active, each separate from its verdict."""
+    acc, host = judged.acc, judged.host
+    restart = host.facts.reboot_required if host.facts else None
+    remed, record = _remediation(
+        sources.remediation.get((acc.system_id, acc.package)),
+        advisory_ids={adv.id for _, adv in acc.vendor},
+        arch=acc.arch,
+        fixed_version=judged.fixed_version,
+        package=judged.package,
+        verdict=judged.verdict,
+        evaluation_current=not judged.reasons,
+        inventory_state=judged.inventory["state"],
+    )
+    reboot = record["reboot"] if record else None
+    if reboot is not None and reboot.state in _OPEN_REBOOT_STATES:
+        restart = True
+    installed = _installed_fixed(judged, remed["status"])
+    kernel = None
+    if installed is True and patch_activation.is_kernel_package(acc.package):
+        kernel = _running_kernel(
+            db,
+            host=host,
+            package=judged.package,
+            scheme=judged.scheme,
+            fixed_version=judged.fixed_version,
+            record=record,
+        )
+        remed = _apply_kernel(remed, kernel)
+    activation = {
+        "installed": installed,
+        "active": _active(installed, kernel, restart),
+        "kernel": kernel,
+        "restart_outstanding": restart,
+        "note": _activation_note(installed, kernel, restart, remed["status"]),
+    }
+    return remed, activation
+
+
+def _rankable(judged: _Judgement) -> bool:
+    """An evaluation that no longer matches current evidence on an assessed host
+    stays in the ranking: an unproven finding is not a clear one."""
+    if judged.verdict in OPEN_VERDICTS:
+        return True
+    return (
+        judged.verdict == VERDICT_UNKNOWN
+        and bool(judged.reasons)
+        and judged.host.assessed
+        and judged.evaluated_verdict
+        in (VERDICT_CONFIRMED, VERDICT_FIXED, VERDICT_POTENTIAL)
+    )
+
+
+@dataclasses.dataclass
+class _Ranking:
+    """The inputs of a finding's priority that are not part of its judgement."""
+
+    severity: Optional[str]
+    standing: str
+    kev_row: Optional[CisaKevEntry]
+    restart: Optional[bool]
+    missing: List[str]
+    stale: List[str]
+
+
+def _first_detected(judged: _Judgement, slot: Any, sources: _Sources) -> Any:
+    acc = judged.acc
+    earliest = sources.earliest.get((acc.system_id, acc.key))
+    timeline = sources.timelines.get(slot)
+    return (earliest or {}).get("detected") or (
+        timeline.first_detected_at if timeline else None
+    )
+
+
+def _priority(
+    judged: _Judgement, slot: Any, ranking: _Ranking, sources: _Sources
+) -> Optional[Dict[str, Any]]:
+    if not _rankable(judged):
+        return None
+    kev_row, advisory = ranking.kev_row, judged.advisory
+    listed = kev_row is not None and kev_row.removed_at is None
+    return scoring.score_finding(
+        scoring.ScoreInputs(
+            verdict=judged.verdict,
+            severity=ranking.severity,
+            kev_status=ranking.standing,
+            kev_ransomware=bool(listed and kev_row.known_ransomware_use == "Known"),
+            kev_due_date=(
+                _iso(kev_row.due_date)[:10]
+                if kev_row is not None and kev_row.due_date
+                else None
+            ),
+            environment=judged.host.environment,
+            first_detected_at=_first_detected(judged, slot, sources),
+            advisory_published_at=advisory.published_at if advisory else None,
+            restart_outstanding=ranking.restart,
+            stale_evidence=tuple(dict.fromkeys(ranking.stale)),
+            superseded_evidence=tuple(dict.fromkeys(judged.reasons)),
+            # Superseded evidence is reported on its own line.
+            missing_evidence=tuple(
+                dict.fromkeys(
+                    m
+                    for m in ranking.missing
+                    if not m.startswith("superseded evidence:")
+                )
+            ),
+        ),
+        now=sources.now,
+    )
+
+
+def _offered(judged: _Judgement) -> bool:
+    return judged.eligibility == ELIGIBILITY_ELIGIBLE and judged.candidate is not None
+
+
+def _fix_offer(judged: _Judgement) -> Optional[Dict[str, Any]]:
+    """The qualifying fix a fresh repository listing offers an affected host."""
+    if judged.verdict != VERDICT_CONFIRMED or not _offered(judged):
+        return None
+    update = judged.update
+    return {
+        "version": judged.candidate,
+        "observed_at": (
+            judged.host.repo_observed
+            if update is None or update.observed_at is None
+            else update.observed_at
+        ),
+    }
+
+
+def _evaluated(judged: _Judgement) -> Dict[str, Any]:
+    """What the stored evaluation itself saw and concluded."""
+    row = judged.row
+    match = judged.acc.match[0] if judged.acc.match is not None else None
+    installed = match.installed_version if match is not None else None
+    times = (
+        row.evaluated_at if row is not None else None,
+        match.evaluated_at if match is not None else None,
+    )
+    return {
+        "verdict": judged.evaluated_verdict,
+        "installed_version": row.installed_version if row is not None else installed,
+        "fixed_version": judged.fixed_version,
+        "advisory_revision": row.advisory_revision if row is not None else None,
+        "record_revision": match.record_revision if match is not None else None,
+        "evaluated_at": _iso(max((t for t in times if t is not None), default=None)),
+    }
+
+
+def _current_evidence(
+    judged: _Judgement, record: Optional[CveRecord], sources: _Sources
+) -> Dict[str, Any]:
+    row, package, advisory = judged.row, judged.package, judged.advisory
+    targets = sources.ctx["target_rows"]
+    return {
+        "installed_version": package.installed_version if package else None,
+        "installed_observed_at": judged.inventory["observed_at"],
+        "advisory_revision": advisory.source_revision if advisory else None,
+        "fixed_version": (
+            targets[row.fixed_package_id].fixed_version
+            if row is not None and row.fixed_package_id in targets
+            else None
+        ),
+        "record_revision": record.record_revision if record is not None else None,
+    }
+
+
+def _evaluation_view(
+    judged: _Judgement, record: Optional[CveRecord], sources: _Sources
+) -> Dict[str, Any]:
+    assessed = judged.host.assessed
+    unassessed = (
+        ["the host has no completed assessment"]
+        if not assessed and judged.evaluated_verdict != VERDICT_POTENTIAL
+        else []
+    )
+    return {
+        "current": not judged.reasons
+        and (assessed or judged.verdict == VERDICT_POTENTIAL),
+        "reasons": judged.reasons + unassessed,
+        "evaluated": _evaluated(judged),
+        "current_evidence": _current_evidence(judged, record, sources),
+    }
+
+
+def _package_view(judged: _Judgement) -> Dict[str, Any]:
+    package = judged.package
+    return {
+        "name": judged.acc.package,
+        "arch": judged.acc.arch or None,
+        "installed_version": (
+            package.installed_version if package is not None else None
+        ),
+        "installed_epoch": package.epoch if package is not None else None,
+        "candidate_version": judged.candidate,
+        "fixed_version": judged.fixed_version,
+    }
+
+
+def _advisory_summaries(advisories: List[PatchAdvisory]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": adv.id,
+            "source_kind": adv.source_kind,
+            "source_advisory_id": adv.source_advisory_id,
+            "severity": adv.severity,
+            "title": adv.title,
+        }
+        for adv in dict.fromkeys(advisories)
+    ]
+
+
+def _record_view(record: Optional[CveRecord]) -> Optional[Dict[str, Any]]:
+    if record is None:
+        return None
+    return {
+        "cve_id": record.cve_id,
+        "title": record.title,
+        "revision": record.record_revision,
+        "observed_at": _iso(record.observed_at),
+        "assigner": record.assigner,
+    }
+
+
+def _evidence_view(
+    judged: _Judgement, vendor_view: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    repo, match = judged.repo, judged.acc.match
+    return {
+        "installed": judged.inventory,
+        "repository": {
+            "state": repo.get("state"),
+            "reason": repo.get("reason"),
+            "observed_at": repo.get("observed_at"),
+            "candidate_version": judged.candidate,
+            "source": repo.get("source"),
+        },
+        "vendor_observed_at": vendor_view["observed_at"] if vendor_view else None,
+        "match_evaluated_at": (
+            _iso(match[0].evaluated_at) if match is not None else None
+        ),
+    }
+
+
+def _identity_view(judged: _Judgement) -> Dict[str, Any]:
+    acc, host = judged.acc, judged.host
+    return {
+        "id": finding_id(acc.system_id, acc.key, acc.package, acc.arch),
+        "system_id": acc.system_id,
+        "hostname": host.system.hostname,
+        "environment": host.environment,
+        "distro_id": host.distro,
+        "release": host.release,
+        "finding_key": acc.key,
+        "cve_id": acc.cve_id,
+    }
+
+
+def _assemble_finding(
+    db: Session, slot: Any, judged: _Judgement, sources: _Sources
+) -> Dict[str, Any]:
+    acc, host, row, advisory = judged.acc, judged.host, judged.row, judged.advisory
+    backport_released = _backport_released(judged, sources)
+    vendor_view = _vendor_view(judged, backport_released, sources)
+    potential, record = None, None
+    if acc.match is not None:
+        potential = _potential_basis(*acc.match)
+        record = acc.match[1]
+    missing, stale = _evidence_gaps(judged, vendor_view, potential, sources)
+    kev_row = sources.ctx["kev"].get(acc.cve_id) if acc.cve_id else None
+    standing = _kev_standing(acc.cve_id, kev_row, sources.catalog)
+    exploitation = _exploitation(standing, kev_row, sources.catalog)
+    severity = (
+        advisory.severity
+        if advisory is not None
+        else sources.ctx["cve_severity"].get(acc.cve_id or "")
+    )
+    remed, activation = _progress(db, judged, sources)
+    priority = _priority(
+        judged,
+        slot,
+        _Ranking(
+            severity,
+            standing,
+            kev_row,
+            activation["restart_outstanding"],
+            missing,
+            stale,
+        ),
+        sources,
+    )
+    advisory_list = [adv for _, adv in acc.vendor]
+    fingerprint = review_fingerprint(host, judged.package, acc)
+    evaluation = _evaluation_view(judged, record, sources)
+    review = (
+        _review_view(
+            sources.reviews.get(slot), fingerprint, sources.review_events.get(slot, [])
+        )
+        if judged.verdict == VERDICT_POTENTIAL
+        else {"status": "none"}
+    )
+    finding = {
+        **_identity_view(judged),
+        "verdict": judged.verdict,
+        "evaluated_verdict": judged.evaluated_verdict,
+        "evaluation": evaluation,
+        "verdict_reason": (
+            row.reason
+            if row is not None and judged.verdict != VERDICT_POTENTIAL
+            else (potential or {}).get("reason")
+        ),
+        "next_action": {
+            "state": judged.action,
+            "label": ACTION_LABELS[judged.action],
+            "why": judged.why,
+        },
+        "package": _package_view(judged),
+        "advisories": _advisory_summaries(advisory_list),
+        "vendor": vendor_view,
+        "backport_released": backport_released,
+        "potential": potential,
+        "record": _record_view(record),
+        "exploitation": exploitation,
+        "evidence": _evidence_view(judged, vendor_view),
+        "timeline": _timeline_view(
+            sources.timelines.get(slot),
+            sources.earliest.get((acc.system_id, acc.key)),
+            sources.now,
+            offered_now=_offered(judged),
+        ),
+        "remediation": remed,
+        "activation": activation,
+        "review": review,
+        "review_basis": review_basis(fingerprint),
+        "priority": priority,
+        "missing_evidence": list(dict.fromkeys(missing)),
+        "last_change_at": evaluation["evaluated"]["evaluated_at"],
+        "links": _links(acc.cve_id, advisory_list),
+        "_fingerprint": fingerprint,
+    }
+    if priority is not None:
+        finding["_order"] = scoring.ordering_key(
+            score=priority["score"],
+            kev_listed=standing == kev.KEV_LISTED,
+            severity=severity,
+            finding_key=acc.key,
+            hostname=host.system.hostname,
+            system_id=acc.system_id,
+            package_name=acc.package,
+            package_arch=acc.arch,
+        )
+    return finding
+
+
+def _load_sources(
+    db: Session,
+    accs: Dict[Tuple[int, str, str, str], _Acc],
+    ids: List[int],
+    *,
+    now: datetime,
+    catalog: Dict[str, Any],
+    feeds: Dict[str, str],
+    scope: Optional[Set[int]],
+    observing: bool,
+    exact_rows: Optional[Set[int]],
+    redact_scope: Optional[Set[int]],
+) -> _Sources:
+    ctx = _load_context(db, accs)
+    if observing:
+        # Observation runs right after a recompute has refreshed the evidence,
+        # while that recompute's queue entry may not be cleared yet.
+        ctx["queued"] = {}
+    remediation = _load_remediation(db, accs, scope, exact_rows, redact_scope)
+    backports = _fixed_target_backport(
+        db, (row for acc in accs.values() for row, _ in acc.vendor)
+    )
+    timelines, earliest = _load_timelines(db, ids)
+    reviews, review_events = _load_reviews(db, ids)
+    return _Sources(
+        now=now,
+        ctx=ctx,
+        catalog=catalog,
+        feeds=feeds,
+        remediation=remediation,
+        backports=backports,
+        timelines=timelines,
+        earliest=earliest,
+        reviews=reviews,
+        review_events=review_events,
+    )
+
+
 def build_snapshot(
     db: Session,
     system_ids: Optional[Set[int]],
@@ -1694,7 +2671,7 @@ def build_snapshot(
     hosts = _load_hosts(db, system_ids, now)
     catalog = kev.catalog_state(db, now=now)
     feeds = {
-        s.source_kind: feed_sync.derive_freshness(s, now)
+        s.source_kind: freshness_state.derive_freshness(s, now)
         for s in db.query(PatchAdvisoryFeedSource).all()
     }
     if not hosts:
@@ -1705,501 +2682,29 @@ def build_snapshot(
         _match_rows(db, ids, cve_id),
         cve_id,
     )
-    ctx = _load_context(db, accs)
-    if observing:
-        # Observation runs right after a recompute has refreshed the evidence,
-        # while that recompute's queue entry may not be cleared yet.
-        ctx["queued"] = {}
-    remediation = _load_remediation(db, accs, scope, exact_rows, redact_scope)
-    backports = _fixed_target_backport(
-        db, (row for acc in accs.values() for row, _ in acc.vendor)
+    sources = _load_sources(
+        db,
+        accs,
+        ids,
+        now=now,
+        catalog=catalog,
+        feeds=feeds,
+        scope=scope,
+        observing=observing,
+        exact_rows=exact_rows,
+        redact_scope=redact_scope,
     )
-    timelines, earliest = _load_timelines(db, ids)
-    reviews, review_events = _load_reviews(db, ids)
-
     findings: List[Dict[str, Any]] = []
     fix_offers: Dict[Tuple[int, str, str, str], Dict[str, Any]] = {}
-    catalog_known = bool(catalog.get("known"))
     for slot, acc in sorted(accs.items()):
         host = hosts.get(acc.system_id)
         if host is None:
             continue
-        verdict, primary = _verdict(acc)
-        evaluated_verdict = verdict
-        row, advisory = primary if primary else (None, None)
-        package = ctx["packages"].get((acc.system_id, acc.package, acc.arch))
-        update = ctx["updates"].get(package.id) if package is not None else None
-        repo = advisories_svc._candidate_evidence(
-            host.repo_state, host.repo_reason, host.repo_observed, update
-        )
-        scheme = advisories_svc._scheme_for(
-            host.distro or "", package.package_type if package else None
-        )
-        reasons = _evaluation_reasons(acc, host, package, ctx)
-        # A verdict is asserted only from an evaluation that still describes the
-        # evidence, on a host that has a completed assessment. Otherwise it is
-        # unknown, and the verdict it last had is kept as history.
-        decided = (
-            VERDICT_CONFIRMED,
-            VERDICT_FIXED,
-            VERDICT_NOT_APPLICABLE,
-            VERDICT_POTENTIAL,
-        )
-        if (
-            verdict in decided
-            and (reasons or not host.assessed)
-            and (verdict != VERDICT_POTENTIAL or reasons)
-        ):
-            verdict = VERDICT_UNKNOWN
-        fixed_target = (
-            ctx["target_rows"].get(row.fixed_package_id)
-            if row is not None and row.fixed_package_id is not None
-            else None
-        )
-        threshold = _threshold_proof(scheme, package, fixed_target)
-        if verdict == VERDICT_FIXED and not reasons and threshold is not True:
-            # A stored "fixed" is asserted only while the installed revision
-            # collected now is shown to meet the fixed version.
-            reasons = [
-                *reasons,
-                "the installed version could not be shown to meet the fixed version",
-            ]
-            verdict = VERDICT_UNKNOWN
-        pending_reason = "; ".join(reasons) if reasons else None
-        eligibility = None
-        if row is not None:
-            eligibility = (
-                ELIGIBILITY_PENDING_REASSESSMENT
-                if reasons
-                else advisories_svc._eligibility(row, scheme, repo)
-            )
-        inventory = _inventory_evidence(host, package)
-        action, why = _next_action(
-            host=host,
-            verdict=verdict,
-            eligibility=eligibility,
-            pending=bool(reasons),
-            pending_reason=pending_reason,
-            required_version=row.required_version if row is not None else None,
-            inventory_state=inventory["state"],
-            reason=row.reason if row is not None else None,
-        )
-        stored_vendor = ((row.evidence or {}).get("vendor") if row else None) or None
-        backport_released = None
-        if row is not None and row.fixed_package_id is not None:
-            target = ctx["target_rows"].get(row.fixed_package_id)
-            backport_released = backports.get(
-                row.fixed_package_id
-            ) == "vendor_backport" or (
-                target is not None and target.backport == "vendor_backport"
-            )
-            if not backport_released and stored_vendor is not None:
-                backport_released = stored_vendor.get("backport") == "vendor_backport"
-        vendor_view = None
-        if row is not None and advisory is not None:
-            vendor_view = {
-                "advisory_id": advisory.id,
-                "source_kind": advisory.source_kind,
-                "source_advisory_id": advisory.source_advisory_id,
-                "title": advisory.title,
-                "severity": advisory.severity,
-                "origin": advisory.origin,
-                "source_revision": advisory.source_revision,
-                "evaluated_revision": row.advisory_revision,
-                "state": row.state,
-                "fixed_version": row.required_version,
-                "backport_released": backport_released,
-                "superseded": bool(reasons),
-                "pending_reason": pending_reason,
-                "observed_at": _iso(ctx["vendor_seen"].get(advisory.id)),
-                "freshness": (
-                    feeds.get(advisory.source_kind)
-                    if advisory.origin == "feed"
-                    else None
-                ),
-                "evaluated_at": _iso(row.evaluated_at),
-            }
-        potential = None
-        record = None
-        if acc.match is not None:
-            potential = _potential_basis(*acc.match)
-            record = acc.match[1]
-        candidate = None
-        if repo.get("state") == "candidate":
-            candidate = repo.get("candidate_version")
-        missing: List[str] = []
-        stale: List[str] = []
-        if inventory["state"] != "fresh":
-            stale.append("installed package inventory")
-            missing.append(
-                "installed package inventory is "
-                + ("never collected" if inventory["state"] == "missing" else "stale")
-            )
-        if (
-            verdict in (VERDICT_CONFIRMED,)
-            and row is not None
-            and row.required_version is not None
-            and repo.get("state") not in ("candidate", "none")
-        ):
-            stale.append("repository listing")
-            missing.append(
-                repo.get("reason") or "no fresh repository listing for this host"
-            )
-        if vendor_view and vendor_view["freshness"] in ("stale", "never"):
-            stale.append("vendor advisory feed")
-            missing.append("the vendor advisory feed is not fresh")
-        if (
-            acc.cve_id is not None
-            and catalog_known
-            and catalog.get("freshness") == "stale"
-        ):
-            stale.append("known-exploitation catalog")
-            missing.append("the known-exploitation catalog is stale")
-        if acc.match is not None and feeds.get("cve_list_v5") in ("stale", "never"):
-            stale.append("CVE record feed")
-            missing.append("the CVE record feed is not fresh")
-        if verdict == VERDICT_POTENTIAL and potential:
-            missing.extend(potential["uncertainty"][:4])
-        if verdict == VERDICT_UNKNOWN and row is not None and row.reason:
-            missing.append(row.reason)
-        if reasons:
-            missing.extend(f"superseded evidence: {r}" for r in reasons)
-        if not host.assessed:
-            missing.append("no completed assessment for this host")
-        cve_for_kev = acc.cve_id
-        kev_row = ctx["kev"].get(cve_for_kev) if cve_for_kev else None
-        if cve_for_kev is None:
-            standing = kev.KEV_NO_CVE
-        elif kev_row is not None and kev_row.removed_at is None:
-            standing = kev.KEV_LISTED
-        elif kev_row is not None:
-            standing = kev.KEV_REMOVED
-        else:
-            standing = kev.KEV_NOT_LISTED if catalog_known else kev.KEV_UNKNOWN
-        exploitation = {
-            "status": standing,
-            "entry": kev.entry_to_dict(kev_row) if kev_row is not None else None,
-            "catalog_freshness": catalog.get("freshness"),
-            "catalog_revision": catalog.get("revision"),
-            "catalog_last_success_at": catalog.get("last_success_at"),
-            "source": "cisa_kev",
-        }
-        severity = (
-            advisory.severity
-            if advisory is not None
-            else ctx["cve_severity"].get(acc.cve_id or "")
-        )
-        timeline_row = timelines.get(slot)
-        reboot_required = host.facts.reboot_required if host.facts else None
-        restart = reboot_required
-        advisory_ids = {adv.id for _, adv in acc.vendor}
-        remed, rem_record = _remediation(
-            remediation.get((acc.system_id, acc.package)),
-            advisory_ids=advisory_ids,
-            arch=acc.arch,
-            fixed_version=row.required_version if row is not None else None,
-            package=package,
-            verdict=verdict,
-            evaluation_current=not reasons,
-            inventory_state=inventory["state"],
-        )
-        reboot_row = rem_record["reboot"] if rem_record else None
-        if reboot_row is not None and reboot_row.state in _OPEN_REBOOT_STATES:
-            restart = True
-        # Installed only on affirmative proof: a current evaluation, fresh
-        # inventory and an installed revision at or above the fixed version. A
-        # dispatch that reported success, a pending verification or a stored
-        # verdict alone proves nothing about what is installed or active.
-        proven = (
-            not reasons
-            and inventory["state"] == "fresh"
-            and host.assessed
-            and threshold is not None
-        )
-        installed_fixed: Optional[bool] = threshold if proven else None
-        if remed["status"] in (
-            REMEDIATION_IN_PROGRESS,
-            REMEDIATION_VERIFICATION_PENDING,
-        ):
-            # The inventory predates a run that is under way or just finished, so
-            # what was collected says nothing yet about what is installed now.
-            installed_fixed = None
-        kernel = None
-        if installed_fixed is True and patch_activation.is_kernel_package(acc.package):
-            kernel = _running_kernel(
-                db,
-                host=host,
-                package=package,
-                scheme=scheme,
-                fixed_version=row.required_version if row is not None else None,
-                record=rem_record,
-            )
-        if kernel is not None:
-            remed = _apply_kernel(remed, kernel)
-        activation = {
-            "installed": installed_fixed,
-            "active": (
-                None
-                if installed_fixed is not True
-                else (
-                    (
-                        True
-                        if kernel["state"] == patch_activation.ACTIVE
-                        else (
-                            False
-                            if kernel["state"] == patch_activation.REBOOT_PENDING
-                            else None
-                        )
-                    )
-                    if kernel is not None
-                    else (
-                        False
-                        if restart is True
-                        else (True if restart is False else None)
-                    )
-                )
-            ),
-            "kernel": kernel,
-            "restart_outstanding": restart,
-            "note": (
-                "Fixed package installed - reboot pending. The vulnerable kernel "
-                "is still running."
-                if kernel is not None
-                and kernel["state"] == patch_activation.REBOOT_PENDING
-                else (
-                    "The running kernel could not be shown to be the fixed one: "
-                    + str(kernel.get("reason") or "no evidence")
-                    if kernel is not None
-                    and kernel["state"] == patch_activation.UNKNOWN
-                    else None
-                )
-            )
-            or (
-                "The fixed package is installed but is not active until the host "
-                "restarts or reboots."
-                if installed_fixed is True and restart is True
-                else (
-                    "A completed update run does not show the fixed package is "
-                    "installed; collect this package again."
-                    if remed["status"] == REMEDIATION_VERIFICATION_PENDING
-                    else None
-                )
-            ),
-        }
-        # An evaluation that no longer matches current evidence on an assessed
-        # host stays in the ranking: an unproven finding is not a clear one.
-        rankable = verdict in OPEN_VERDICTS or (
-            verdict == VERDICT_UNKNOWN
-            and bool(reasons)
-            and host.assessed
-            and evaluated_verdict
-            in (VERDICT_CONFIRMED, VERDICT_FIXED, VERDICT_POTENTIAL)
-        )
-        priority = None
-        host_earliest = earliest.get((acc.system_id, acc.key))
-        if rankable:
-            first_detected = (host_earliest or {}).get("detected") or (
-                timeline_row.first_detected_at if timeline_row else None
-            )
-            priority = scoring.score_finding(
-                scoring.ScoreInputs(
-                    verdict=verdict,
-                    severity=severity,
-                    kev_status=standing,
-                    kev_ransomware=bool(
-                        kev_row is not None
-                        and kev_row.removed_at is None
-                        and kev_row.known_ransomware_use == "Known"
-                    ),
-                    kev_due_date=(
-                        _iso(kev_row.due_date)[:10]
-                        if kev_row is not None and kev_row.due_date
-                        else None
-                    ),
-                    environment=host.environment,
-                    first_detected_at=first_detected,
-                    advisory_published_at=advisory.published_at if advisory else None,
-                    restart_outstanding=restart,
-                    stale_evidence=tuple(dict.fromkeys(stale)),
-                    superseded_evidence=tuple(dict.fromkeys(reasons)),
-                    # Superseded evidence is reported on its own line.
-                    missing_evidence=tuple(
-                        dict.fromkeys(
-                            m
-                            for m in missing
-                            if not m.startswith("superseded evidence:")
-                        )
-                    ),
-                ),
-                now=now,
-            )
-        offered = eligibility == ELIGIBILITY_ELIGIBLE and candidate is not None
-        if verdict == VERDICT_CONFIRMED and offered:
-            fix_offers[slot] = {
-                "version": candidate,
-                "observed_at": (
-                    host.repo_observed
-                    if update is None or update.observed_at is None
-                    else update.observed_at
-                ),
-            }
-        advisory_list = [adv for _, adv in acc.vendor]
-        fingerprint = review_fingerprint(host, package, acc)
-        evaluated = {
-            "verdict": evaluated_verdict,
-            "installed_version": (
-                row.installed_version
-                if row is not None
-                else (acc.match[0].installed_version if acc.match is not None else None)
-            ),
-            "fixed_version": row.required_version if row is not None else None,
-            "advisory_revision": row.advisory_revision if row is not None else None,
-            "record_revision": (
-                acc.match[0].record_revision if acc.match is not None else None
-            ),
-            "evaluated_at": _iso(
-                max(
-                    (
-                        t
-                        for t in (
-                            row.evaluated_at if row is not None else None,
-                            (
-                                acc.match[0].evaluated_at
-                                if acc.match is not None
-                                else None
-                            ),
-                        )
-                        if t is not None
-                    ),
-                    default=None,
-                )
-            ),
-        }
-        current_evidence = {
-            "installed_version": package.installed_version if package else None,
-            "installed_observed_at": inventory["observed_at"],
-            "advisory_revision": advisory.source_revision if advisory else None,
-            "fixed_version": (
-                (ctx["target_rows"].get(row.fixed_package_id).fixed_version)
-                if row is not None and row.fixed_package_id in ctx["target_rows"]
-                else None
-            ),
-            "record_revision": record.record_revision if record is not None else None,
-        }
-        review = (
-            _review_view(reviews.get(slot), fingerprint, review_events.get(slot, []))
-            if verdict == VERDICT_POTENTIAL
-            else {"status": "none"}
-        )
-        finding = {
-            "id": finding_id(acc.system_id, acc.key, acc.package, acc.arch),
-            "system_id": acc.system_id,
-            "hostname": host.system.hostname,
-            "environment": host.environment,
-            "distro_id": host.distro,
-            "release": host.release,
-            "finding_key": acc.key,
-            "cve_id": acc.cve_id,
-            "verdict": verdict,
-            "evaluated_verdict": evaluated_verdict,
-            "evaluation": {
-                "current": not reasons
-                and (host.assessed or verdict == VERDICT_POTENTIAL),
-                "reasons": reasons
-                + (
-                    ["the host has no completed assessment"]
-                    if not host.assessed and evaluated_verdict != VERDICT_POTENTIAL
-                    else []
-                ),
-                "evaluated": evaluated,
-                "current_evidence": current_evidence,
-            },
-            "verdict_reason": (
-                row.reason
-                if row is not None and verdict != VERDICT_POTENTIAL
-                else (potential or {}).get("reason")
-            ),
-            "next_action": {
-                "state": action,
-                "label": ACTION_LABELS[action],
-                "why": why,
-            },
-            "package": {
-                "name": acc.package,
-                "arch": acc.arch or None,
-                "installed_version": (
-                    package.installed_version if package is not None else None
-                ),
-                "installed_epoch": package.epoch if package is not None else None,
-                "candidate_version": candidate,
-                "fixed_version": row.required_version if row is not None else None,
-            },
-            "advisories": [
-                {
-                    "id": adv.id,
-                    "source_kind": adv.source_kind,
-                    "source_advisory_id": adv.source_advisory_id,
-                    "severity": adv.severity,
-                    "title": adv.title,
-                }
-                for adv in dict.fromkeys(advisory_list)
-            ],
-            "vendor": vendor_view,
-            "backport_released": backport_released,
-            "potential": potential,
-            "record": (
-                {
-                    "cve_id": record.cve_id,
-                    "title": record.title,
-                    "revision": record.record_revision,
-                    "observed_at": _iso(record.observed_at),
-                    "assigner": record.assigner,
-                }
-                if record is not None
-                else None
-            ),
-            "exploitation": exploitation,
-            "evidence": {
-                "installed": inventory,
-                "repository": {
-                    "state": repo.get("state"),
-                    "reason": repo.get("reason"),
-                    "observed_at": repo.get("observed_at"),
-                    "candidate_version": candidate,
-                    "source": repo.get("source"),
-                },
-                "vendor_observed_at": (
-                    vendor_view["observed_at"] if vendor_view else None
-                ),
-                "match_evaluated_at": (
-                    _iso(acc.match[0].evaluated_at) if acc.match is not None else None
-                ),
-            },
-            "timeline": _timeline_view(
-                timeline_row, host_earliest, now, offered_now=offered
-            ),
-            "remediation": remed,
-            "activation": activation,
-            "review": review,
-            "review_basis": review_basis(fingerprint),
-            "priority": priority,
-            "missing_evidence": list(dict.fromkeys(missing)),
-            "last_change_at": evaluated["evaluated_at"],
-            "links": _links(acc.cve_id, advisory_list),
-            "_fingerprint": fingerprint,
-        }
-        if priority is not None:
-            finding["_order"] = scoring.ordering_key(
-                score=priority["score"],
-                kev_listed=standing == kev.KEV_LISTED,
-                severity=severity,
-                finding_key=acc.key,
-                hostname=host.system.hostname,
-                system_id=acc.system_id,
-                package_name=acc.package,
-                package_arch=acc.arch,
-            )
-        findings.append(finding)
+        judged = _judge(acc, host, sources)
+        findings.append(_assemble_finding(db, slot, judged, sources))
+        offer = _fix_offer(judged)
+        if offer is not None:
+            fix_offers[slot] = offer
     return Snapshot(now, hosts, findings, catalog, feeds, fix_offers)
 
 
@@ -2213,6 +2718,75 @@ def ranked(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 # -- timeline -------------------------------------------------------------------
+
+
+def _new_timeline(system_id: int, slot: Any, now: datetime) -> PatchFindingTimeline:
+    # The row is this package's own first detection; the host and CVE earliest is
+    # read across rows, so it cannot move later.
+    return PatchFindingTimeline(
+        system_id=system_id,
+        finding_key=slot[1],
+        package_name=slot[2],
+        package_arch=slot[3],
+        first_detected_at=now,
+        episode_started_at=now,
+        episode=1,
+    )
+
+
+def _start_episode(row: PatchFindingTimeline, now: datetime) -> None:
+    """A new episode of the same finding. The first detection and the earliest fix
+    are history and stay; only the episode's own fields are taken again."""
+    row.episode = (row.episode or 1) + 1
+    row.episode_started_at = now
+    row.episode_fix_first_available_at = None
+    row.episode_fix_available_version = None
+    row.resolved_at = None
+
+
+def _record_offer(
+    row: PatchFindingTimeline, offer: Dict[str, Any], now: datetime
+) -> int:
+    observed = offer["observed_at"] or now
+    written = 0
+    if row.fix_first_available_at is None:
+        row.fix_first_available_at = observed
+        row.fix_available_version = offer["version"]
+        written += 1
+    if row.episode_fix_first_available_at is None:
+        row.episode_fix_first_available_at = observed
+        row.episode_fix_available_version = offer["version"]
+        written += 1
+    if row.fix_last_observed_at is None or observed > row.fix_last_observed_at:
+        row.fix_last_observed_at = observed
+        written += 1
+    return written
+
+
+def _observe_open(
+    db: Session,
+    system_id: int,
+    slot: Any,
+    existing: Dict[Any, PatchFindingTimeline],
+    carried: Set[Any],
+    offer: Optional[Dict[str, Any]],
+    now: datetime,
+) -> int:
+    """Open or reopen the timeline of an open finding and note an offered fix."""
+    row = existing.get(slot)
+    written = 0
+    if row is None:
+        row = _new_timeline(system_id, slot, now)
+        db.add(row)
+        existing[slot] = row
+        written = 1
+    elif row.resolved_at is not None:
+        carried.discard(slot)
+        _start_episode(row, now)
+        written = 1
+    if offer is not None:
+        written += _record_offer(row, offer, now)
+    return written
 
 
 def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None) -> int:
@@ -2247,56 +2821,22 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
             finding["package"]["arch"] or "",
         )
         verdict = finding["verdict"]
-        row = existing.get(slot)
         if verdict in OPEN_VERDICTS:
-            if row is None:
-                # The row is this package's own first detection; the host and
-                # CVE earliest is read across rows, so it cannot move later.
-                row = PatchFindingTimeline(
-                    system_id=system_id,
-                    finding_key=slot[1],
-                    package_name=slot[2],
-                    package_arch=slot[3],
-                    first_detected_at=now,
-                    episode_started_at=now,
-                    episode=1,
-                )
-                db.add(row)
-                existing[slot] = row
-                written += 1
-            elif row.resolved_at is not None:
-                # A new episode of the same finding. The first detection and the
-                # earliest fix are history and stay; only the episode's own
-                # fields are taken again.
-                carried.discard(slot)
-                row.episode = (row.episode or 1) + 1
-                row.episode_started_at = now
-                row.episode_fix_first_available_at = None
-                row.episode_fix_available_version = None
-                row.resolved_at = None
-                written += 1
-            offer = snap.fix_offers.get(slot)
-            if offer is not None:
-                observed = offer["observed_at"] or now
-                if row.fix_first_available_at is None:
-                    row.fix_first_available_at = observed
-                    row.fix_available_version = offer["version"]
-                    written += 1
-                if row.episode_fix_first_available_at is None:
-                    row.episode_fix_first_available_at = observed
-                    row.episode_fix_available_version = offer["version"]
-                    written += 1
-                if (
-                    row.fix_last_observed_at is None
-                    or observed > row.fix_last_observed_at
-                ):
-                    row.fix_last_observed_at = observed
-                    written += 1
+            written += _observe_open(
+                db,
+                system_id,
+                slot,
+                existing,
+                carried,
+                snap.fix_offers.get(slot),
+                now,
+            )
         elif verdict in (VERDICT_FIXED, VERDICT_NOT_APPLICABLE):
+            row = existing.get(slot)
             if row is not None and row.resolved_at is None:
                 row.resolved_at = now
                 written += 1
-    written += cve_changes.record_host(
+    written += cve_transitions.record_host(
         db, system_id, snap.findings, snap.fix_offers, existing, carried, now
     )
     if written:
@@ -2305,6 +2845,13 @@ def observe_host(db: Session, system_id: int, *, now: Optional[datetime] = None)
 
 
 # -- queries --------------------------------------------------------------------
+
+
+def _severity_of(finding: Dict[str, Any]) -> str:
+    sev = (finding["vendor"] or {}).get("severity") or (
+        (finding["advisories"] or [{}])[0].get("severity")
+    )
+    return scoring.normalize_severity(sev)
 
 
 def _matches(
@@ -2320,31 +2867,19 @@ def _matches(
     review_status: Optional[str] = None,
     remediation: Optional[str] = None,
 ) -> bool:
-    if verdict is not None and finding["verdict"] != verdict:
-        return False
-    if next_action is not None and finding["next_action"]["state"] != next_action:
-        return False
-    if kev_only is not None:
-        listed = finding["exploitation"]["status"] == kev.KEV_LISTED
-        if listed != kev_only:
-            return False
-    if severity is not None:
-        sev = (finding["vendor"] or {}).get("severity") or (
-            (finding["advisories"] or [{}])[0].get("severity")
-        )
-        if scoring.normalize_severity(sev) != severity:
-            return False
-    if band is not None and (finding["priority"] or {}).get("band") != band:
-        return False
-    if cve_id is not None and finding["cve_id"] != cve_id:
-        return False
-    if system_id is not None and finding["system_id"] != system_id:
-        return False
-    if review_status is not None and finding["review"]["status"] != review_status:
-        return False
-    if remediation is not None and finding["remediation"]["status"] != remediation:
-        return False
-    return True
+    """Whether a finding satisfies every filter that is given."""
+    filters = (
+        (verdict, lambda f: f["verdict"]),
+        (next_action, lambda f: f["next_action"]["state"]),
+        (kev_only, lambda f: f["exploitation"]["status"] == kev.KEV_LISTED),
+        (severity, _severity_of),
+        (band, lambda f: (f["priority"] or {}).get("band")),
+        (cve_id, lambda f: f["cve_id"]),
+        (system_id, lambda f: f["system_id"]),
+        (review_status, lambda f: f["review"]["status"]),
+        (remediation, lambda f: f["remediation"]["status"]),
+    )
+    return all(wanted is None or read(finding) == wanted for wanted, read in filters)
 
 
 def _counts(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2590,15 +3125,7 @@ def outcome_groups(db: Session, scope: Optional[Set[int]]) -> Dict[str, Any]:
     }
 
 
-def coverage(db: Session, scope: Optional[Set[int]]) -> Dict[str, Any]:
-    """What the assessment can and cannot see, within the caller's scope."""
-    now = datetime.utcnow()
-    hosts = _load_hosts(db, scope, now)
-    total = len(hosts)
-    assessed = [h for h in hosts.values() if h.assessed]
-    inventory = defaultdict(int)
-    for h in hosts.values():
-        inventory[h.inventory_state] += 1
+def _supported_distributions(db: Session) -> List[Dict[str, str]]:
     supported = sorted(
         {
             (row[0], row[1])
@@ -2613,55 +3140,93 @@ def coverage(db: Session, scope: Optional[Set[int]]) -> Dict[str, Any]:
             .distinct()
         }
     )
+    return [{"distro_id": d, "release": r} for d, r in supported]
+
+
+def _hosts_by_distribution(hosts: Iterable[_Host]) -> List[Dict[str, Any]]:
     by_distro: Dict[str, Dict[str, int]] = {}
-    for h in hosts.values():
+    for h in hosts:
         label = f"{h.distro or 'unknown'} {h.release or ''}".strip()
         slot = by_distro.setdefault(label, {"hosts": 0, "assessed": 0})
         slot["hosts"] += 1
         slot["assessed"] += 1 if h.assessed else 0
-    sources = db.query(PatchAdvisoryFeedSource).all()
+    return [{"distribution": k, **v} for k, v in sorted(by_distro.items())]
+
+
+def _feed_coverage(
+    sources: List[PatchAdvisoryFeedSource], now: datetime
+) -> Dict[str, Any]:
     refreshed = [s.last_success_at for s in sources if s.enabled and s.last_success_at]
-    assessed_times = [
-        h.assessment.assessed_at for h in assessed if h.assessment is not None
-    ]
     return {
-        "hosts_total": total,
-        "hosts_assessed": len(assessed),
-        "hosts_unassessed": total - len(assessed),
-        "hosts_not_current": sum(1 for h in assessed if h.not_current),
-        "inventory": {
-            "fresh": inventory.get("fresh", 0),
-            "stale": inventory.get("stale", 0),
-            "missing": inventory.get("missing", 0),
-            "max_age_hours": int(INVENTORY_MAX_AGE.total_seconds() // 3600),
-        },
-        "repository": {
-            "observed": sum(1 for h in hosts.values() if h.repo_state == "observed"),
-            "unknown": sum(1 for h in hosts.values() if h.repo_state != "observed"),
-        },
-        "supported_distributions": [
-            {"distro_id": d, "release": r} for d, r in supported
-        ],
-        "hosts_by_distribution": [
-            {"distribution": k, **v} for k, v in sorted(by_distro.items())
-        ],
         "last_feed_refresh_at": _iso(max(refreshed)) if refreshed else None,
         "feeds": [
             {
                 "source_kind": s.source_kind,
                 "enabled": s.enabled,
-                "freshness": feed_sync.derive_freshness(s, now),
+                "freshness": freshness_state.derive_freshness(s, now),
                 "last_success_at": _iso(s.last_success_at),
             }
             for s in sorted(sources, key=lambda s: s.source_kind)
         ],
-        "oldest_assessment_at": _iso(min(assessed_times)) if assessed_times else None,
-        "newest_assessment_at": _iso(max(assessed_times)) if assessed_times else None,
-        "complete": bool(total)
+    }
+
+
+def _inventory_coverage(hosts: Iterable[_Host]) -> Dict[str, int]:
+    counts: Dict[str, int] = defaultdict(int)
+    for h in hosts:
+        counts[h.inventory_state] += 1
+    return {
+        "fresh": counts.get("fresh", 0),
+        "stale": counts.get("stale", 0),
+        "missing": counts.get("missing", 0),
+        "max_age_hours": int(INVENTORY_MAX_AGE.total_seconds() // 3600),
+    }
+
+
+def _assessment_span(assessed: List[_Host]) -> Dict[str, Optional[str]]:
+    times = [h.assessment.assessed_at for h in assessed if h.assessment is not None]
+    return {
+        "oldest_assessment_at": _iso(min(times)) if times else None,
+        "newest_assessment_at": _iso(max(times)) if times else None,
+    }
+
+
+def _coverage_complete(
+    total: int, assessed: List[_Host], inventory: Dict[str, int]
+) -> bool:
+    """Every host in scope assessed and current on a fresh inventory."""
+    return (
+        bool(total)
         and len(assessed) == total
-        and not inventory.get("stale", 0)
-        and not inventory.get("missing", 0)
-        and not any(h.not_current for h in assessed),
+        and not inventory["stale"]
+        and not inventory["missing"]
+        and not any(h.not_current for h in assessed)
+    )
+
+
+def coverage(db: Session, scope: Optional[Set[int]]) -> Dict[str, Any]:
+    """What the assessment can and cannot see, within the caller's scope."""
+    now = datetime.utcnow()
+    hosts = _load_hosts(db, scope, now)
+    total = len(hosts)
+    assessed = [h for h in hosts.values() if h.assessed]
+    inventory = _inventory_coverage(hosts.values())
+    supported = _supported_distributions(db)
+    by_distribution = _hosts_by_distribution(hosts.values())
+    feeds = _feed_coverage(db.query(PatchAdvisoryFeedSource).all(), now)
+    observed = sum(1 for h in hosts.values() if h.repo_state == "observed")
+    return {
+        "hosts_total": total,
+        "hosts_assessed": len(assessed),
+        "hosts_unassessed": total - len(assessed),
+        "hosts_not_current": sum(1 for h in assessed if h.not_current),
+        "inventory": inventory,
+        "repository": {"observed": observed, "unknown": total - observed},
+        "supported_distributions": supported,
+        "hosts_by_distribution": by_distribution,
+        **feeds,
+        **_assessment_span(assessed),
+        "complete": _coverage_complete(total, assessed, inventory),
         "generated_at": _iso(now),
     }
 
@@ -2731,6 +3296,122 @@ def _host_item(host: _Host) -> Dict[str, Any]:
     }
 
 
+@dataclasses.dataclass
+class _LookupHosts:
+    """The hosts of one CVE lookup, grouped by what is known about them."""
+
+    snap: Snapshot
+    assessed: Set[int]
+    unassessed: Set[int]
+    not_current: Set[int]
+    without_finding: Set[int]
+    stale_feeds: List[str]
+    verdicts: Dict[str, int]
+
+    @property
+    def clean(self) -> Set[int]:
+        return self.without_finding - self.not_current
+
+    @property
+    def complete(self) -> bool:
+        """One definition of "current and complete" for the status, the coverage
+        block and the drill-down groups: every host in scope assessed and
+        current, no undecided finding, and no stale evidence feed."""
+        return (
+            bool(self.snap.hosts)
+            and not self.unassessed
+            and not self.not_current
+            and not self.verdicts[VERDICT_UNKNOWN]
+            and not self.stale_feeds
+        )
+
+
+def _lookup_hosts(snap: Snapshot, verdicts: Dict[str, int]) -> _LookupHosts:
+    in_scope = snap.hosts
+    assessed = {i for i, h in in_scope.items() if h.assessed}
+    return _LookupHosts(
+        snap=snap,
+        assessed=assessed,
+        unassessed=set(in_scope) - assessed,
+        not_current={i for i in assessed if in_scope[i].not_current},
+        without_finding=assessed - {f["system_id"] for f in snap.findings},
+        stale_feeds=sorted(k for k, v in snap.feeds.items() if v in ("stale", "never")),
+        verdicts=verdicts,
+    )
+
+
+def _lookup_status(present: bool, hosts: _LookupHosts) -> str:
+    if not present:
+        return "not_in_catalog"
+    if hosts.verdicts[VERDICT_CONFIRMED] + hosts.verdicts[VERDICT_POTENTIAL]:
+        return "affected_hosts"
+    if not hosts.snap.hosts:
+        return "no_hosts_in_scope"
+    if not hosts.complete:
+        return "incomplete_assessment"
+    return "assessed_no_affected_hosts"
+
+
+def _host_group_items(hosts: _LookupHosts, host_group: str) -> List[Dict[str, Any]]:
+    wanted = {
+        "unassessed": hosts.unassessed,
+        "not_current": hosts.without_finding & hosts.not_current,
+        "assessed_no_finding": hosts.clean,
+    }[host_group]
+    in_scope = hosts.snap.hosts
+    return [
+        _host_item(in_scope[i])
+        for i in sorted(wanted, key=lambda i: (in_scope[i].system.hostname, i))
+    ]
+
+
+def _known_exploited(
+    kev_row: Optional[CisaKevEntry], catalog: Dict[str, Any]
+) -> Dict[str, Any]:
+    if kev_row is None:
+        return {
+            "status": kev.KEV_NOT_LISTED if catalog.get("known") else kev.KEV_UNKNOWN,
+            "entry": None,
+        }
+    return {
+        "status": kev.KEV_LISTED if kev_row.removed_at is None else kev.KEV_REMOVED,
+        "entry": kev.entry_to_dict(kev_row),
+    }
+
+
+def _lookup_coverage(hosts: _LookupHosts) -> Dict[str, Any]:
+    in_scope = hosts.snap.hosts
+    oldest = min(
+        (
+            h.assessment.assessed_at
+            for h in in_scope.values()
+            if h.assessed and h.assessment is not None
+        ),
+        default=None,
+    )
+    return {
+        "hosts_in_scope": len(in_scope),
+        "hosts_assessed": len(hosts.assessed),
+        "hosts_unassessed": len(hosts.unassessed),
+        "hosts_with_stale_or_missing_inventory": sum(
+            1 for h in in_scope.values() if h.inventory_state != "fresh"
+        ),
+        "hosts_not_current": len(hosts.not_current),
+        "stale_feeds": hosts.stale_feeds,
+        "complete": hosts.complete,
+        "oldest_assessment_at": _iso(oldest),
+        "kev_catalog": hosts.snap.kev_catalog,
+        "feeds": hosts.snap.feeds,
+    }
+
+
+def _hosts_by_outcome(findings: List[Dict[str, Any]]) -> Dict[str, int]:
+    outcomes: Dict[str, Set[int]] = defaultdict(set)
+    for f in findings:
+        outcomes[f["next_action"]["state"]].add(f["system_id"])
+    return {s: len(h) for s, h in sorted(outcomes.items())}
+
+
 def cve_lookup(
     db: Session,
     scope: Optional[Set[int]],
@@ -2762,113 +3443,38 @@ def cve_lookup(
     snap = build_snapshot(
         db, scope, cve_id=normalized, viewer_scope=None, redact_scope=scope
     )
-    in_scope = snap.hosts
-    assessed_ids = {i for i, h in in_scope.items() if h.assessed}
     found = snap.findings
     counts = _counts(found)
-    hosts_by_verdict = {v: counts["hosts"][v] for v in VALID_VERDICTS}
-    with_finding = {f["system_id"] for f in found}
-    unassessed_ids = set(in_scope) - assessed_ids
-    stale_inventory = sum(1 for h in in_scope.values() if h.inventory_state != "fresh")
-    not_current_ids = {i for i in assessed_ids if in_scope[i].not_current}
-    stale_feeds = sorted(k for k, v in snap.feeds.items() if v in ("stale", "never"))
-    undecided = hosts_by_verdict[VERDICT_UNKNOWN]
-    # One definition of "current and complete" for the status, the coverage block
-    # and the drill-down groups: every host in scope assessed and current, no
-    # undecided finding, and no stale evidence feed.
-    complete = (
-        bool(in_scope)
-        and not unassessed_ids
-        and not not_current_ids
-        and not undecided
-        and not stale_feeds
-    )
-    if not presence["present"]:
-        status = "not_in_catalog"
-    elif hosts_by_verdict[VERDICT_CONFIRMED] + hosts_by_verdict[VERDICT_POTENTIAL]:
-        status = "affected_hosts"
-    elif not in_scope:
-        status = "no_hosts_in_scope"
-    elif not complete:
-        status = "incomplete_assessment"
-    else:
-        status = "assessed_no_affected_hosts"
-
-    without_finding = assessed_ids - with_finding
-    clean_ids = without_finding - not_current_ids
+    hosts = _lookup_hosts(snap, {v: counts["hosts"][v] for v in VALID_VERDICTS})
     if host_group is None or host_group == "with_finding":
         drill = _drill_findings(found, verdict, outcome, remediation, fix)
         kind = "finding"
     else:
-        wanted = {
-            "unassessed": unassessed_ids,
-            "not_current": without_finding & not_current_ids,
-            "assessed_no_finding": clean_ids,
-        }[host_group]
-        drill = [
-            _host_item(in_scope[i])
-            for i in sorted(wanted, key=lambda i: (in_scope[i].system.hostname, i))
-        ]
+        drill = _host_group_items(hosts, host_group)
         kind = "host"
     kev_row = (
         db.query(CisaKevEntry).filter(CisaKevEntry.cve_id == normalized).one_or_none()
     )
     record = db.query(CveRecord).filter(CveRecord.cve_id == normalized).one_or_none()
-    outcomes: Dict[str, Set[int]] = defaultdict(set)
-    for f in found:
-        outcomes[f["next_action"]["state"]].add(f["system_id"])
+    page = drill[offset : offset + limit]
     return {
         "cve_id": normalized,
-        "status": status,
+        "status": _lookup_status(presence["present"], hosts),
         "catalog": presence,
         "links": {"cve": f"https://www.cve.org/CVERecord?id={normalized}"},
         "title": record.title if record is not None else None,
-        "known_exploited": (
-            {
-                "status": (
-                    kev.KEV_LISTED if kev_row.removed_at is None else kev.KEV_REMOVED
-                ),
-                "entry": kev.entry_to_dict(kev_row),
-            }
-            if kev_row is not None
-            else {
-                "status": (
-                    kev.KEV_NOT_LISTED
-                    if snap.kev_catalog.get("known")
-                    else kev.KEV_UNKNOWN
-                ),
-                "entry": None,
-            }
-        ),
+        "known_exploited": _known_exploited(kev_row, snap.kev_catalog),
         "counts": {
-            "hosts": hosts_by_verdict,
+            "hosts": hosts.verdicts,
             "findings": counts["findings"],
-            "unassessed_hosts": len(unassessed_ids),
-            "assessed_hosts_without_finding": len(clean_ids),
-            "not_current_hosts_without_finding": len(without_finding & not_current_ids),
-            "hosts_by_outcome": {s: len(h) for s, h in sorted(outcomes.items())},
-        },
-        "coverage": {
-            "hosts_in_scope": len(in_scope),
-            "hosts_assessed": len(assessed_ids),
-            "hosts_unassessed": len(unassessed_ids),
-            "hosts_with_stale_or_missing_inventory": stale_inventory,
-            "hosts_not_current": len(not_current_ids),
-            "stale_feeds": stale_feeds,
-            "complete": complete,
-            "oldest_assessment_at": _iso(
-                min(
-                    (
-                        h.assessment.assessed_at
-                        for h in in_scope.values()
-                        if h.assessed and h.assessment is not None
-                    ),
-                    default=None,
-                )
+            "unassessed_hosts": len(hosts.unassessed),
+            "assessed_hosts_without_finding": len(hosts.clean),
+            "not_current_hosts_without_finding": len(
+                hosts.without_finding & hosts.not_current
             ),
-            "kev_catalog": snap.kev_catalog,
-            "feeds": snap.feeds,
+            "hosts_by_outcome": _hosts_by_outcome(found),
         },
+        "coverage": _lookup_coverage(hosts),
         "by_distribution": _by_distribution(found),
         "filter": {
             "verdict": verdict,
@@ -2881,10 +3487,7 @@ def cve_lookup(
         "total": len(drill),
         "offset": offset,
         "limit": limit,
-        "items": [
-            public(f) if kind == "finding" else f
-            for f in drill[offset : offset + limit]
-        ],
+        "items": [public(f) if kind == "finding" else f for f in page],
         "generated_at": _iso(snap.now),
     }
 

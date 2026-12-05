@@ -184,48 +184,63 @@ class _Segment:
         }
 
 
-def _segments(statement: Dict[str, Any]) -> List[_Segment]:
-    """Split one version statement into the segments it implies."""
-    if statement.get("malformed"):
-        raise RangeUnsupported(str(statement["malformed"]))
-    status = str(statement.get("status") or "unknown").lower()
+def _status_of(item: Dict[str, Any], subject: str) -> str:
+    status = str(item.get("status") or "unknown").lower()
     if status not in _STATUSES:
-        raise RangeUnsupported(f"a version statement has the status {status!r}")
-    scheme = normalize_scheme(statement.get("version_type"))
-    start = statement.get("version")
-    if not isinstance(start, str) or start in ("", "unspecified"):
-        raise RangeUnsupported("a version statement names no version")
-    upper_exclusive = statement.get("less_than")
-    upper_inclusive = statement.get("less_than_or_equal")
-    if upper_exclusive and upper_inclusive:
+        raise RangeUnsupported(f"{subject} has the status {status!r}")
+    return status
+
+
+def _upper_bound(statement: Dict[str, Any]) -> Tuple[bool, Optional[str], bool]:
+    """``(stated, bound, inclusive)`` for a statement's upper bound. A bound of
+    ``*`` is stated but open."""
+    exclusive = statement.get("less_than")
+    inclusive = statement.get("less_than_or_equal")
+    if exclusive and inclusive:
         raise RangeUnsupported("a version range states two upper bounds")
-    if "unspecified" in (upper_exclusive, upper_inclusive):
+    if "unspecified" in (exclusive, inclusive):
         raise RangeUnsupported("a version range has an unspecified upper bound")
-    upper = upper_exclusive or upper_inclusive
-    inclusive = upper_exclusive is None and upper_inclusive is not None
-    if upper == "*":
-        upper = None
-    low = None if start in ("0", "*") else start
-    changes = statement.get("changes") or []
-    if not upper_exclusive and not upper_inclusive and not changes:
-        # A single named version.
-        return [_Segment(None, None, True, start, status, scheme, "exact version")]
-    if not changes:
-        return [_Segment(low, upper, inclusive, None, status, scheme, "range")]
-    # ``changes`` move the status at named versions inside the range, in order.
+    upper = exclusive or inclusive
+    return (
+        bool(upper),
+        None if upper == "*" else upper,
+        exclusive is None and inclusive is not None,
+    )
+
+
+def _change_points(changes: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """``(version, status from there on)`` for each change, in order."""
     points: List[Tuple[str, str]] = []
     for change in changes:
         at = change.get("at")
         if not isinstance(at, str) or at in ("", "unspecified"):
             raise RangeUnsupported("a status change names no version")
-        change_status = str(change.get("status") or "unknown").lower()
-        if change_status not in _STATUSES:
-            raise RangeUnsupported(f"a status change has the status {change_status!r}")
-        points.append((at, change_status))
+        points.append((at, _status_of(change, "a status change")))
+    return points
+
+
+def _segments(statement: Dict[str, Any]) -> List[_Segment]:
+    """Split one version statement into the segments it implies."""
+    if statement.get("malformed"):
+        raise RangeUnsupported(str(statement["malformed"]))
+    status = _status_of(statement, "a version statement")
+    scheme = normalize_scheme(statement.get("version_type"))
+    start = statement.get("version")
+    if not isinstance(start, str) or start in ("", "unspecified"):
+        raise RangeUnsupported("a version statement names no version")
+    bounded, upper, inclusive = _upper_bound(statement)
+    low = None if start in ("0", "*") else start
+    changes = statement.get("changes") or []
+    if not changes:
+        if not bounded:
+            # A single named version.
+            return [_Segment(None, None, True, start, status, scheme, "exact version")]
+        return [_Segment(low, upper, inclusive, None, status, scheme, "range")]
+    # ``changes`` move the status at named versions inside the range, in order.
     out: List[_Segment] = []
     current_low = low
     current_status = status
-    for at, next_status in points:
+    for at, next_status in _change_points(changes):
         out.append(
             _Segment(current_low, at, False, None, current_status, scheme, "change")
         )
@@ -249,70 +264,79 @@ def _contains(segment: _Segment, installed: InstalledVersion) -> bool:
     return True
 
 
-def evaluate_entry(entry: Dict[str, Any], installed: InstalledVersion) -> RangeOutcome:
-    """Decide whether ``installed`` is inside the affected ranges of one
-    ``affected`` entry of a CVE record."""
-    default = str(entry.get("default_status") or "").lower() or None
+@dataclasses.dataclass
+class _Statements:
+    """What the version statements of one entry established."""
+
+    records: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    matched: List[str] = dataclasses.field(default_factory=list)
+    problems: List[str] = dataclasses.field(default_factory=list)
+    # Unsupported statements that could have cleared the package.
+    clearing_problems: int = 0
+
+    def unsupported_statement(self, statement: Dict[str, Any], why: str) -> None:
+        self.problems.append(why)
+        # A statement that carries status changes, or that was not stored
+        # whole, can carve an unaffected range out of an affected one, so it
+        # is never assumed to only add to what is affected.
+        if (
+            str(statement.get("status") or "").lower() != "affected"
+            or statement.get("changes")
+            or statement.get("malformed")
+        ):
+            self.clearing_problems += 1
+        self.records.append(
+            {"version": statement.get("version"), "result": f"unsupported: {why}"}
+        )
+
+    def segment(self, segment: _Segment, installed: InstalledVersion) -> None:
+        record = segment.describe()
+        try:
+            inside = _contains(segment, installed)
+        except RangeUnsupported as exc:
+            self.problems.append(str(exc))
+            if segment.status != "affected":
+                self.clearing_problems += 1
+            record["result"] = f"unsupported: {exc}"
+        else:
+            record["result"] = "inside" if inside else "outside"
+            if inside:
+                self.matched.append(segment.status)
+        self.records.append(record)
+
+
+def _evaluate_statements(
+    versions: List[Dict[str, Any]], installed: InstalledVersion
+) -> _Statements:
+    found = _Statements()
+    for statement in versions:
+        try:
+            segments = _segments(statement)
+        except RangeUnsupported as exc:
+            found.unsupported_statement(statement, str(exc))
+            continue
+        for segment in segments:
+            found.segment(segment, installed)
+    return found
+
+
+def _bounded_statements(entry: Dict[str, Any]) -> Tuple[List[Any], List[str]]:
+    """The version statements to evaluate and why the entry is incomplete."""
     versions = list(entry.get("versions") or [])
-    comparison: Dict[str, Any] = {
-        "installed": installed.version,
-        "installed_family": installed.scheme,
-        "default_status": default,
-        "statements": [],
-    }
     incomplete = [str(item) for item in entry.get("incomplete") or []]
     if len(versions) > MAX_VERSION_STATEMENTS:
         incomplete.append(
             f"the entry has more than {MAX_VERSION_STATEMENTS} version statements"
         )
         versions = versions[:MAX_VERSION_STATEMENTS]
-    restrictions = [
-        name
-        for name, key in (
-            ("modules", "modules"),
-            ("program files", "program_files"),
-            ("program routines", "program_routines"),
-        )
-        if entry.get(key)
-    ]
+    return versions, incomplete
 
-    matched_statuses: List[str] = []
-    problems: List[str] = []
-    clearing_problems = 0
-    for statement in versions:
-        try:
-            segments = _segments(statement)
-        except RangeUnsupported as exc:
-            problems.append(str(exc))
-            # A statement that carries status changes, or that was not stored
-            # whole, can carve an unaffected range out of an affected one, so it
-            # is never assumed to only add to what is affected.
-            if (
-                str(statement.get("status") or "").lower() != "affected"
-                or statement.get("changes")
-                or statement.get("malformed")
-            ):
-                clearing_problems += 1
-            comparison["statements"].append(
-                {"version": statement.get("version"), "result": f"unsupported: {exc}"}
-            )
-            continue
-        for segment in segments:
-            record = segment.describe()
-            try:
-                inside = _contains(segment, installed)
-            except RangeUnsupported as exc:
-                problems.append(str(exc))
-                if segment.status != "affected":
-                    clearing_problems += 1
-                record["result"] = f"unsupported: {exc}"
-            else:
-                record["result"] = "inside" if inside else "outside"
-                if inside:
-                    matched_statuses.append(segment.status)
-            comparison["statements"].append(record)
 
-    outcome = _decide(sorted(set(matched_statuses)), default, restrictions, comparison)
+def _account_for_gaps(
+    outcome: RangeOutcome, incomplete: List[str], found: _Statements
+) -> RangeOutcome:
+    """Withdraw or caveat a conclusion that unread statements could overturn."""
+    comparison = outcome.comparison
     if incomplete:
         # Part of what the record states was not kept, so neither "affected" nor
         # "not affected" can be concluded from what was.
@@ -324,21 +348,46 @@ def evaluate_entry(entry: Dict[str, Any], installed: InstalledVersion) -> RangeO
             comparison,
             sorted(set(outcome.missing) | set(notes)),
         )
-    if problems:
-        notes = sorted(set(problems))
-        if outcome.state == STATE_IN_RANGE and not clearing_problems:
-            outcome.caveats = [
-                f"{len(problems)} version statement(s) could not be compared and "
-                "were not considered: " + "; ".join(notes[:3])
-            ]
-        else:
-            return RangeOutcome(
-                STATE_UNKNOWN,
-                "a version statement cannot be compared credibly",
-                comparison,
-                sorted(set(outcome.missing) | set(notes)),
-            )
-    return outcome
+    if not found.problems:
+        return outcome
+    notes = sorted(set(found.problems))
+    if outcome.state == STATE_IN_RANGE and not found.clearing_problems:
+        outcome.caveats = [
+            f"{len(found.problems)} version statement(s) could not be compared and "
+            "were not considered: " + "; ".join(notes[:3])
+        ]
+        return outcome
+    return RangeOutcome(
+        STATE_UNKNOWN,
+        "a version statement cannot be compared credibly",
+        comparison,
+        sorted(set(outcome.missing) | set(notes)),
+    )
+
+
+def evaluate_entry(entry: Dict[str, Any], installed: InstalledVersion) -> RangeOutcome:
+    """Decide whether ``installed`` is inside the affected ranges of one
+    ``affected`` entry of a CVE record."""
+    default = str(entry.get("default_status") or "").lower() or None
+    versions, incomplete = _bounded_statements(entry)
+    restrictions = [
+        name
+        for name, key in (
+            ("modules", "modules"),
+            ("program files", "program_files"),
+            ("program routines", "program_routines"),
+        )
+        if entry.get(key)
+    ]
+    found = _evaluate_statements(versions, installed)
+    comparison: Dict[str, Any] = {
+        "installed": installed.version,
+        "installed_family": installed.scheme,
+        "default_status": default,
+        "statements": found.records,
+    }
+    outcome = _decide(sorted(set(found.matched)), default, restrictions, comparison)
+    return _account_for_gaps(outcome, incomplete, found)
 
 
 def _decide(

@@ -20,7 +20,7 @@ as it always does; this module adds the audit record of who asked.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -45,28 +45,8 @@ class FindingReviewError(ValueError):
         self.code = code
 
 
-def record_review(
-    db: Session,
-    *,
-    system_id: int,
-    finding_key: str,
-    package_name: str,
-    package_arch: str,
-    decision: str,
-    reason: str,
-    evidence_basis: str,
-    previous_event_id: Optional[int],
-    viewer_scope: Optional[Set[int]],
-    actor_user_id: Optional[int],
-    actor_username: Optional[str],
-    actor_ip: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Append a review of one potential match and make it the current one.
-
-    ``evidence_basis`` is the digest the operator was shown with the finding and
-    ``previous_event_id`` the review they saw (``None`` when there was none).
-    Either one no longer being current is a ``stale`` error and nothing is
-    written."""
+def _review_text(decision: str, reason: str) -> str:
+    """The trimmed reason of a well-formed review request."""
     if decision not in VALID_DECISIONS:
         raise FindingReviewError(f"decision must be one of {list(VALID_DECISIONS)}")
     text = (reason or "").strip()
@@ -75,19 +55,12 @@ def record_review(
             f"a reason of {MIN_REASON_CHARS} to {MAX_REASON_CHARS} characters "
             "is required"
         )
-    arch = package_arch or ""
-    # Reviews of one host are serialized, so the staleness checks below and the
-    # write that follows cannot interleave with another reviewer's.
-    locked = (
-        db.query(System.id).filter(System.id == system_id).with_for_update().first()
-    )
-    if locked is None:
-        raise FindingReviewError("finding not found", "not_found")
-    finding = findings.find_finding(
-        db, system_id, finding_key, package_name, arch, viewer_scope=viewer_scope
-    )
-    if finding is None:
-        raise FindingReviewError("finding not found", "not_found")
+    return text
+
+
+def _require_reviewable(finding: Dict[str, Any], evidence_basis: str) -> None:
+    """Refuse a finding that is stale, not a potential match, or no longer
+    rests on the evidence the operator was shown."""
     if (
         finding["verdict"] == findings.VERDICT_UNKNOWN
         and finding["evaluated_verdict"] == findings.VERDICT_POTENTIAL
@@ -110,13 +83,87 @@ def record_review(
             "and review it again",
             "stale",
         )
+
+
+def _slot_filters(
+    model: Any, system_id: int, finding_key: str, package_name: str, arch: str
+) -> Tuple[Any, ...]:
+    """The criteria naming one finding of one package on one host."""
+    return (
+        model.system_id == system_id,
+        model.finding_key == finding_key,
+        model.package_name == package_name,
+        model.package_arch == arch,
+    )
+
+
+def _current_review_row(
+    db: Session, system_id: int, finding_key: str, package_name: str, arch: str
+) -> PatchFindingReview:
+    """The slot's current review row, added to the session when there is none."""
+    row = (
+        db.query(PatchFindingReview)
+        .filter(
+            *_slot_filters(
+                PatchFindingReview, system_id, finding_key, package_name, arch
+            )
+        )
+        .one_or_none()
+    )
+    if row is None:
+        row = PatchFindingReview(
+            system_id=system_id,
+            finding_key=finding_key,
+            package_name=package_name,
+            package_arch=arch,
+        )
+        db.add(row)
+    return row
+
+
+def record_review(
+    db: Session,
+    *,
+    system_id: int,
+    finding_key: str,
+    package_name: str,
+    package_arch: str,
+    decision: str,
+    reason: str,
+    evidence_basis: str,
+    previous_event_id: Optional[int],
+    viewer_scope: Optional[Set[int]],
+    actor_user_id: Optional[int],
+    actor_username: Optional[str],
+    actor_ip: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Append a review of one potential match and make it the current one.
+
+    ``evidence_basis`` is the digest the operator was shown with the finding and
+    ``previous_event_id`` the review they saw (``None`` when there was none).
+    Either one no longer being current is a ``stale`` error and nothing is
+    written."""
+    text = _review_text(decision, reason)
+    arch = package_arch or ""
+    # Reviews of one host are serialized, so the staleness checks below and the
+    # write that follows cannot interleave with another reviewer's.
+    locked = (
+        db.query(System.id).filter(System.id == system_id).with_for_update().first()
+    )
+    if locked is None:
+        raise FindingReviewError("finding not found", "not_found")
+    finding = findings.find_finding(
+        db, system_id, finding_key, package_name, arch, viewer_scope=viewer_scope
+    )
+    if finding is None:
+        raise FindingReviewError("finding not found", "not_found")
+    _require_reviewable(finding, evidence_basis)
     latest = (
         db.query(PatchFindingReviewEvent)
         .filter(
-            PatchFindingReviewEvent.system_id == system_id,
-            PatchFindingReviewEvent.finding_key == finding_key,
-            PatchFindingReviewEvent.package_name == package_name,
-            PatchFindingReviewEvent.package_arch == arch,
+            *_slot_filters(
+                PatchFindingReviewEvent, system_id, finding_key, package_name, arch
+            )
         )
         .order_by(PatchFindingReviewEvent.id.desc())
         .first()
@@ -144,24 +191,7 @@ def record_review(
         reviewed_at=now,
     )
     db.add(event)
-    row = (
-        db.query(PatchFindingReview)
-        .filter(
-            PatchFindingReview.system_id == system_id,
-            PatchFindingReview.finding_key == finding_key,
-            PatchFindingReview.package_name == package_name,
-            PatchFindingReview.package_arch == arch,
-        )
-        .one_or_none()
-    )
-    if row is None:
-        row = PatchFindingReview(
-            system_id=system_id,
-            finding_key=finding_key,
-            package_name=package_name,
-            package_arch=arch,
-        )
-        db.add(row)
+    row = _current_review_row(db, system_id, finding_key, package_name, arch)
     row.decision = decision
     row.reason = text
     row.evidence_fingerprint = finding["_fingerprint"]

@@ -371,10 +371,10 @@ def _english(values: Any) -> Optional[str]:
     return texts[0]["value"] if texts else None
 
 
-def normalize_cve_record(
-    document: Any, *, expected_id: Optional[str] = None
-) -> CveRecordPayload:
-    """Normalize one CVE List V5 record. Raises ``CveRecordError``."""
+def _record_identity(
+    document: Any, expected_id: Optional[str]
+) -> Tuple[Dict[str, Any], str, str, Dict[str, Any]]:
+    """``(metadata, cve_id, state, cna_container)`` of a usable record."""
     if not isinstance(document, dict):
         raise CveRecordError("record is not a JSON object")
     meta = document.get("cveMetadata")
@@ -393,6 +393,54 @@ def normalize_cve_record(
     cna = containers.get("cna") if isinstance(containers, dict) else None
     if not isinstance(cna, dict):
         raise CveRecordError(f"{cve_id}: record has no CNA container")
+    return meta, cve_id, state, cna
+
+
+def _affected_entries(raw_affected: Any) -> List[Dict[str, Any]]:
+    """The bounded affected statements; every kept entry is marked incomplete
+    when anything beside it had to be dropped."""
+    if not isinstance(raw_affected, list):
+        raw_affected = []
+    affected: List[Dict[str, Any]] = []
+    dropped: List[str] = []
+    if len(raw_affected) > MAX_AFFECTED_ENTRIES:
+        dropped.append(
+            f"the record lists more than {MAX_AFFECTED_ENTRIES} affected entries"
+        )
+    for item in raw_affected[:MAX_AFFECTED_ENTRIES]:
+        entry = _affected_entry(item)
+        if entry is None:
+            dropped.append("an affected entry is not an object")
+        else:
+            affected.append(entry)
+    if dropped:
+        # What was not kept might include the statement that clears a host.
+        for entry in affected:
+            entry["incomplete"] = sorted(
+                set(entry.get("incomplete") or []) | set(dropped)
+            )
+    return affected
+
+
+def _add_reference_aliases(refs: Any, aliases: List[str]) -> None:
+    """Append the advisory identifiers the record's references name, bounded."""
+    if not isinstance(refs, list):
+        return
+    for ref in refs[:200]:
+        if not isinstance(ref, dict):
+            continue
+        for field in ("url", "name"):
+            for match in _GHSA.findall(str(ref.get(field) or "")):
+                value = "GHSA" + match[4:].lower()
+                if value not in aliases and len(aliases) < MAX_LIST_ITEMS:
+                    aliases.append(value)
+
+
+def normalize_cve_record(
+    document: Any, *, expected_id: Optional[str] = None
+) -> CveRecordPayload:
+    """Normalize one CVE List V5 record. Raises ``CveRecordError``."""
+    meta, cve_id, state, cna = _record_identity(document, expected_id)
 
     date_updated = _timestamp(meta, "dateUpdated", cve_id)
     date_published = _timestamp(meta, "datePublished", cve_id)
@@ -407,36 +455,8 @@ def normalize_cve_record(
     if state == "REJECTED":
         rejected_reason = bounded_text(_english(cna.get("rejectedReasons")), 2000)
     else:
-        raw_affected = cna.get("affected")
-        if not isinstance(raw_affected, list):
-            raw_affected = []
-        dropped: List[str] = []
-        if len(raw_affected) > MAX_AFFECTED_ENTRIES:
-            dropped.append(
-                f"the record lists more than {MAX_AFFECTED_ENTRIES} affected entries"
-            )
-        for item in raw_affected[:MAX_AFFECTED_ENTRIES]:
-            entry = _affected_entry(item)
-            if entry is None:
-                dropped.append("an affected entry is not an object")
-            else:
-                affected.append(entry)
-        if dropped:
-            # What was not kept might include the statement that clears a host.
-            for entry in affected:
-                entry["incomplete"] = sorted(
-                    set(entry.get("incomplete") or []) | set(dropped)
-                )
-    refs = cna.get("references")
-    if isinstance(refs, list):
-        for ref in refs[:200]:
-            if not isinstance(ref, dict):
-                continue
-            for field in ("url", "name"):
-                for match in _GHSA.findall(str(ref.get(field) or "")):
-                    value = "GHSA" + match[4:].lower()
-                    if value not in aliases and len(aliases) < MAX_LIST_ITEMS:
-                        aliases.append(value)
+        affected = _affected_entries(cna.get("affected"))
+    _add_reference_aliases(cna.get("references"), aliases)
     fields = {
         "cve_id": cve_id,
         "state": state.lower(),
@@ -539,6 +559,88 @@ def _log_time(value: Any, what: str) -> Optional[datetime]:  # noqa: ARG001
     return parsed
 
 
+def _delta_document(data: bytes) -> List[Any]:
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except ValueError as exc:
+        raise FeedParseError("CVE delta log is not valid JSON") from exc
+    if not isinstance(document, list):
+        raise FeedParseError("CVE delta log is not a list of deltas")
+    return document
+
+
+def _delta_stamp(index: int, delta: Any) -> str:
+    if not isinstance(delta, dict):
+        raise FeedParseError(f"CVE delta log entry {index} is not an object")
+    fetched = _log_time(delta.get("fetchTime"), f"entry {index} fetchTime")
+    if fetched is None:
+        raise FeedParseError(f"CVE delta log entry {index} has no valid fetchTime")
+    return fetched.isoformat()
+
+
+def _change_cve_id(index: int, entry: Any) -> str:
+    """The CVE one change names, after checking the change could have happened."""
+    found = clean_cve_ids([entry.get("cveId")]) if isinstance(entry, dict) else []
+    if not found:
+        raise FeedParseError(
+            f"CVE delta log entry {index} names a change without a "
+            "valid CVE identifier"
+        )
+    if int(found[0].split("-")[1]) > datetime.utcnow().year + 1:
+        raise FeedParseError(
+            f"CVE delta log entry {index} names {found[0]}, which cannot exist yet"
+        )
+    if entry.get("dateUpdated") is not None and (
+        _log_time(entry.get("dateUpdated"), f"{found[0]} dateUpdated") is None
+    ):
+        raise FeedParseError(
+            f"CVE delta log entry {index} has an invalid dateUpdated for {found[0]}"
+        )
+    return found[0]
+
+
+def _delta_changes(index: int, delta: Dict[str, Any]) -> Tuple[List[str], int]:
+    """``(distinct identifiers, changes listed)`` of one delta."""
+    ids: List[str] = []
+    listed = 0
+    for group in ("new", "updated"):
+        changes = delta.get(group)
+        if changes is None:
+            continue
+        if not isinstance(changes, list):
+            raise FeedParseError(
+                f"CVE delta log entry {index} has a {group} list that is not a list"
+            )
+        for entry in changes:
+            cve_id = _change_cve_id(index, entry)
+            listed += 1
+            if cve_id not in ids:
+                ids.append(cve_id)
+    return ids, listed
+
+
+def _delta_error_count(index: int, delta: Dict[str, Any]) -> int:
+    errors = delta.get("error")
+    if errors is not None and not isinstance(errors, list):
+        raise FeedParseError(f"CVE delta log entry {index} has an invalid error list")
+    return len(errors or [])
+
+
+def _check_declared_changes(index: int, delta: Dict[str, Any], listed: int) -> None:
+    declared = delta.get("numberOfChanges")
+    if declared is None:
+        return
+    if not isinstance(declared, int) or isinstance(declared, bool):
+        raise FeedParseError(
+            f"CVE delta log entry {index} has an invalid numberOfChanges"
+        )
+    if declared != listed:
+        raise FeedParseError(
+            f"CVE delta log entry {index} declares {declared} changes but lists "
+            f"{listed}"
+        )
+
+
 def _delta_items(data: bytes) -> DeltaLog:
     """Every ``(fetch_time, position, cve_id)`` of the delta log, oldest first.
 
@@ -552,78 +654,15 @@ def _delta_items(data: bytes) -> DeltaLog:
     year that cannot have happened yet, fails the whole refresh, because
     trusting it would silently skip records or move the cursor past real work.
     An empty log, and deltas that name no record, are valid."""
-    try:
-        document = json.loads(data.decode("utf-8"))
-    except ValueError as exc:
-        raise FeedParseError("CVE delta log is not valid JSON") from exc
-    if not isinstance(document, list):
-        raise FeedParseError("CVE delta log is not a list of deltas")
     items: List[Tuple[str, int, str]] = []
     stamps: List[str] = []
     reported_errors = 0
-    for index, delta in enumerate(document):
-        if not isinstance(delta, dict):
-            raise FeedParseError(f"CVE delta log entry {index} is not an object")
-        fetched = _log_time(delta.get("fetchTime"), f"entry {index} fetchTime")
-        if fetched is None:
-            raise FeedParseError(f"CVE delta log entry {index} has no valid fetchTime")
-        stamp = fetched.isoformat()
+    for index, delta in enumerate(_delta_document(data)):
+        stamp = _delta_stamp(index, delta)
         stamps.append(stamp)
-        ids: List[str] = []
-        listed = 0
-        for group in ("new", "updated"):
-            changes = delta.get(group)
-            if changes is None:
-                continue
-            if not isinstance(changes, list):
-                raise FeedParseError(
-                    f"CVE delta log entry {index} has a {group} list that is not a list"
-                )
-            for entry in changes:
-                found = (
-                    clean_cve_ids([entry.get("cveId")])
-                    if isinstance(entry, dict)
-                    else []
-                )
-                if not found:
-                    raise FeedParseError(
-                        f"CVE delta log entry {index} names a change without a "
-                        "valid CVE identifier"
-                    )
-                if int(found[0].split("-")[1]) > datetime.utcnow().year + 1:
-                    raise FeedParseError(
-                        f"CVE delta log entry {index} names {found[0]}, which "
-                        "cannot exist yet"
-                    )
-                if entry.get("dateUpdated") is not None and (
-                    _log_time(entry.get("dateUpdated"), f"{found[0]} dateUpdated")
-                    is None
-                ):
-                    raise FeedParseError(
-                        f"CVE delta log entry {index} has an invalid dateUpdated "
-                        f"for {found[0]}"
-                    )
-                listed += 1
-                if found[0] not in ids:
-                    ids.append(found[0])
-        errors = delta.get("error")
-        if errors is not None and not isinstance(errors, list):
-            raise FeedParseError(
-                f"CVE delta log entry {index} has an invalid error list"
-            )
-        reported_errors += len(errors or [])
-        declared = delta.get("numberOfChanges")
-        if declared is not None and (
-            not isinstance(declared, int) or isinstance(declared, bool)
-        ):
-            raise FeedParseError(
-                f"CVE delta log entry {index} has an invalid numberOfChanges"
-            )
-        if declared is not None and declared != listed:
-            raise FeedParseError(
-                f"CVE delta log entry {index} declares {declared} changes but lists "
-                f"{listed}"
-            )
+        ids, listed = _delta_changes(index, delta)
+        reported_errors += _delta_error_count(index, delta)
+        _check_declared_changes(index, delta, listed)
         items.extend((stamp, pos, cve) for pos, cve in enumerate(ids))
     items.sort(key=lambda item: (item[0], item[1]))
     return DeltaLog(
@@ -654,6 +693,38 @@ def _cursor_position(cursor: Dict[str, Any]) -> Optional[Position]:
     return None
 
 
+def _plan_bounds(options: Dict[str, Any]) -> Tuple[Optional[int], int]:
+    """``(since_year, records_per_run)`` from the configured options."""
+    since_year = options.get("since_year")
+    since_year = since_year if isinstance(since_year, int) else None
+    limit = max(
+        1,
+        min(
+            int(options.get("max_documents_per_run") or DEFAULT_MAX_DOCUMENTS),
+            HARD_MAX_DOCUMENTS,
+        ),
+    )
+    return since_year, limit
+
+
+def _select_in_scope(
+    fresh: List[Tuple[str, int, str]],
+    since_year: Optional[int],
+    stored_ids: Optional[Callable[[Iterable[str]], Set[str]]],
+) -> Tuple[List[Tuple[str, int, str]], int, int]:
+    """``(selected, skipped_outside_scope, followed_outside_scope)``."""
+    outside_ids = {
+        i[2]
+        for i in fresh
+        if since_year is not None and int(i[2].split("-")[1]) < since_year
+    }
+    followed: Set[str] = set()
+    if outside_ids and stored_ids is not None:
+        followed = stored_ids(sorted(outside_ids))
+    selected = [i for i in fresh if i[2] not in outside_ids or i[2] in followed]
+    return selected, len(fresh) - len(selected), len(followed)
+
+
 def build_plan(
     fetcher: Fetcher,
     scope: Dict[str, Any],
@@ -668,15 +739,7 @@ def build_plan(
     a correction or rejection still reaches evidence recorded earlier."""
     options = scope.get("options") or {}
     base = str(options.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
-    since_year = options.get("since_year")
-    since_year = since_year if isinstance(since_year, int) else None
-    limit = max(
-        1,
-        min(
-            int(options.get("max_documents_per_run") or DEFAULT_MAX_DOCUMENTS),
-            HARD_MAX_DOCUMENTS,
-        ),
-    )
+    since_year, limit = _plan_bounds(options)
     cursor = dict(cursor or {})
     after = _cursor_position(cursor)
     backlog = int(cursor.get("backlog") or 0)
@@ -691,25 +754,9 @@ def build_plan(
     if result.not_modified:
         return FeedPlan(unchanged=True, validators={url: validators.get(url, {})})
     log = _delta_items(result.body or b"")
-    items = log.items
     gap = bool(after is not None and log.oldest is not None and log.oldest > after[0])
-    fresh = [i for i in items if _after(i, after)]
-    outside = [
-        i
-        for i in fresh
-        if since_year is not None and int(i[2].split("-")[1]) < since_year
-    ]
-    followed: Set[str] = set()
-    if outside and stored_ids is not None:
-        followed = stored_ids(sorted({i[2] for i in outside}))
-    outside_ids = {i[2] for i in outside}
-    selected: List[Tuple[str, int, str]] = []
-    skipped_scope = 0
-    for item in fresh:
-        if item[2] in outside_ids and item[2] not in followed:
-            skipped_scope += 1
-            continue
-        selected.append(item)
+    fresh = [i for i in log.items if _after(i, after)]
+    selected, skipped_scope, followed = _select_in_scope(fresh, since_year, stored_ids)
     chosen = selected[:limit]
     remaining = len(selected) - len(chosen)
     newest = parse_utc(log.newest) if log.newest else None
@@ -723,7 +770,7 @@ def build_plan(
             "delta_log_gap": gap,
             "records_per_run": limit,
             "skipped_outside_scope": skipped_scope,
-            "followed_outside_scope": len(followed),
+            "followed_outside_scope": followed,
             "publisher_reported_errors": log.publisher_errors,
         },
         bytes_fetched=result.transferred_bytes,

@@ -27,7 +27,7 @@ import dataclasses
 import hashlib
 import json
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy import ARRAY, String, and_, bindparam, false, text
 from sqlalchemy.orm import Session
@@ -41,9 +41,11 @@ from .common import (
     FeedPlan,
     bounded_text,
     clean_cve_ids,
+    is_offline_mode,
     parse_utc,
 )
 from .fetcher import Fetcher
+from .freshness_state import derive_freshness
 
 SOURCE_KIND_CISA_KEV = "cisa_kev"
 DEFAULT_BASE_URL = "https://www.cisa.gov/sites/default/files/feeds"
@@ -138,10 +140,7 @@ def _entry(item: Any) -> KevEntryPayload:
     )
 
 
-def parse_catalog(data: Any) -> KevCatalog:
-    """Parse a KEV catalog document (bytes, text or an already decoded object).
-
-    Raises ``FeedParseError`` for a document that is not a usable catalog."""
+def _catalog_document(data: Any) -> Dict[str, Any]:
     if isinstance(data, (bytes, bytearray)):
         if len(data) > MAX_KEV_BYTES:
             raise FeedParseError("KEV catalog exceeds the size limit")
@@ -151,6 +150,11 @@ def parse_catalog(data: Any) -> KevCatalog:
             raise FeedParseError("KEV catalog is not valid JSON") from exc
     if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
         raise FeedParseError("KEV catalog has no vulnerabilities list")
+    return data
+
+
+def _catalog_items(data: Dict[str, Any]) -> Tuple[List[Any], Optional[int]]:
+    """The bounded entry list and the publisher's matching declared count."""
     items = data["vulnerabilities"]
     if not items:
         raise FeedParseError("KEV catalog lists no vulnerabilities")
@@ -162,6 +166,12 @@ def parse_catalog(data: Any) -> KevCatalog:
         raise FeedParseError(
             "KEV catalog entry count does not match the entries received"
         )
+    return items, declared
+
+
+def _catalog_entries(
+    items: List[Any],
+) -> Tuple[List[KevEntryPayload], List[Dict[str, str]]]:
     entries: Dict[str, KevEntryPayload] = {}
     errors: List[Dict[str, str]] = []
     for index, item in enumerate(items):
@@ -178,8 +188,10 @@ def parse_catalog(data: Any) -> KevCatalog:
         raise FeedParseError("KEV catalog has too many malformed entries")
     if not entries:
         raise FeedParseError("KEV catalog has no usable entries")
-    version = data.get("catalogVersion")
-    released = data.get("dateReleased")
+    return list(entries.values()), errors
+
+
+def _release_time(released: Any) -> datetime:
     released_at = parse_utc(released) if isinstance(released, str) else None
     if released_at is None:
         # Without a release time the catalog cannot be ordered against the one
@@ -187,10 +199,22 @@ def parse_catalog(data: Any) -> KevCatalog:
         raise FeedParseError("KEV catalog has no valid release timestamp")
     if (released_at - datetime.utcnow()).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
         raise FeedParseError("KEV catalog release timestamp is in the future")
+    return released_at
+
+
+def parse_catalog(data: Any) -> KevCatalog:
+    """Parse a KEV catalog document (bytes, text or an already decoded object).
+
+    Raises ``FeedParseError`` for a document that is not a usable catalog."""
+    data = _catalog_document(data)
+    items, declared = _catalog_items(data)
+    entries, errors = _catalog_entries(items)
+    version = data.get("catalogVersion")
+    released_at = _release_time(data.get("dateReleased"))
     return KevCatalog(
         revision=bounded_text(version, 128) if version is not None else None,
         released_at=released_at,
-        entries=list(entries.values()),
+        entries=entries,
         errors=errors[:50],
         declared_count=declared,
     )
@@ -337,8 +361,6 @@ def catalog_state(db: Session, *, now: Optional[datetime] = None) -> Dict[str, A
     ``known`` is false until a catalog has been loaded; only then can a CVE be
     called not listed. ``freshness`` is the feed's own derived state, so a stale
     or offline catalog keeps answering with its age instead of being hidden."""
-    from . import sync as feed_sync
-
     now = now or datetime.utcnow()
     source = (
         db.query(PatchAdvisoryFeedSource)
@@ -354,16 +376,44 @@ def catalog_state(db: Session, *, now: Optional[datetime] = None) -> Dict[str, A
             "revision": None,
             "released_at": None,
             "last_success_at": None,
-            "offline": feed_sync.is_offline_mode(),
+            "offline": is_offline_mode(),
         }
     return {
         "known": has_entries or source.last_success_at is not None,
         "enabled": source.enabled,
-        "freshness": feed_sync.derive_freshness(source, now),
+        "freshness": derive_freshness(source, now),
         "revision": source.last_revision,
         "released_at": _iso(source.last_source_timestamp),
         "last_success_at": _iso(source.last_success_at),
-        "offline": feed_sync.is_offline_mode(),
+        "offline": is_offline_mode(),
+    }
+
+
+def _standing(
+    items: List[str],
+    rows: Dict[str, CisaKevEntry],
+    catalog: Dict[str, Any],
+) -> Dict[str, Any]:
+    """The KEV standing of one normalized CVE list against the stored rows."""
+    listed = [rows[c] for c in items if c in rows and rows[c].removed_at is None]
+    removed = [rows[c] for c in items if c in rows and rows[c].removed_at is not None]
+    if not items:
+        status = KEV_NO_CVE
+    elif listed:
+        status = KEV_LISTED
+    elif removed:
+        status = KEV_REMOVED
+    elif catalog["known"]:
+        status = KEV_NOT_LISTED
+    else:
+        status = KEV_UNKNOWN
+    return {
+        "kev": {
+            "status": status,
+            "entries": [entry_to_dict(r) for r in listed],
+            "removed_entries": [entry_to_dict(r) for r in removed],
+            "catalog": catalog,
+        }
     }
 
 
@@ -389,33 +439,7 @@ def prioritization_for_cves(
             r.cve_id: r
             for r in db.query(CisaKevEntry).filter(CisaKevEntry.cve_id.in_(wanted))
         }
-    out: List[Dict[str, Any]] = []
-    for items in lists:
-        listed = [rows[c] for c in items if c in rows and rows[c].removed_at is None]
-        removed = [
-            rows[c] for c in items if c in rows and rows[c].removed_at is not None
-        ]
-        if not items:
-            status = KEV_NO_CVE
-        elif listed:
-            status = KEV_LISTED
-        elif removed:
-            status = KEV_REMOVED
-        elif catalog["known"]:
-            status = KEV_NOT_LISTED
-        else:
-            status = KEV_UNKNOWN
-        out.append(
-            {
-                "kev": {
-                    "status": status,
-                    "entries": [entry_to_dict(r) for r in listed],
-                    "removed_entries": [entry_to_dict(r) for r in removed],
-                    "catalog": catalog,
-                }
-            }
-        )
-    return out
+    return [_standing(items, rows, catalog) for items in lists]
 
 
 def active_kev_ids(db: Session) -> List[str]:

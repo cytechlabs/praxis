@@ -54,11 +54,10 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import distinct, func, select
 from sqlalchemy import update as sql_update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from ..db.models import (
@@ -69,16 +68,22 @@ from ..db.models import (
     System,
 )
 from . import operator_notice_service as notices
+from .patch_cve_transitions import (
+    KIND_BASELINE,
+    KIND_EXPOSURE,
+    KIND_STILL_AFFECTED,
+    KIND_UPDATE,
+    KIND_VENDOR_FIX,
+    KIND_VERIFICATION_PENDING,
+    KIND_VERIFIED_FIXED,
+)
+from .patch_cve_transitions import (  # noqa: F401; pylint: disable=unused-import
+    REMEDIATION_KINDS as _REMEDIATION_KINDS,
+)
+from .patch_cve_transitions import record_host
 
 logger = logging.getLogger(__name__)
 
-KIND_BASELINE = "host_baseline"
-KIND_EXPOSURE = "exposure_confirmed"
-KIND_VENDOR_FIX = "vendor_fix_published"
-KIND_UPDATE = "update_available"
-KIND_VERIFICATION_PENDING = "verification_pending"
-KIND_VERIFIED_FIXED = "verified_fixed"
-KIND_STILL_AFFECTED = "still_affected"
 
 KINDS = (
     KIND_EXPOSURE,
@@ -144,11 +149,6 @@ _VIEW_FOR_KIND: Dict[str, str] = {
     KIND_STILL_AFFECTED: "remediation:still_affected",
 }
 
-_REMEDIATION_KINDS = (
-    KIND_VERIFICATION_PENDING,
-    KIND_VERIFIED_FIXED,
-    KIND_STILL_AFFECTED,
-)
 
 # History older than this is not listed unless the CVE changed again inside it.
 WINDOW_DAYS = 30
@@ -181,155 +181,6 @@ def cve_href(cve_id: str, kind: Optional[str] = None) -> str:
 
 
 # -- recording ------------------------------------------------------------------
-
-
-def _facts(
-    finding: Dict[str, Any],
-    offer: Optional[Dict[str, Any]],
-    now: datetime,
-) -> List[Tuple[str, str, Dict[str, Any], datetime]]:
-    """The change-worthy facts that are true of one finding right now, as
-    ``(kind, basis, detail, observed_at)``."""
-    out: List[Tuple[str, str, Dict[str, Any], datetime]] = []
-    package = finding["package"]
-    if finding["verdict"] == "confirmed_affected":
-        out.append((KIND_EXPOSURE, "", {"package": package["name"]}, now))
-        vendor = finding.get("vendor") or {}
-        fixed = vendor.get("fixed_version")
-        if fixed:
-            out.append(
-                (
-                    KIND_VENDOR_FIX,
-                    str(fixed)[:255],
-                    {
-                        "package": package["name"],
-                        "fixed_version": fixed,
-                        "backport_released": bool(finding.get("backport_released")),
-                        "advisory": vendor.get("source_advisory_id"),
-                    },
-                    now,
-                )
-            )
-        if offer is not None and offer.get("version"):
-            out.append(
-                (
-                    KIND_UPDATE,
-                    str(offer["version"])[:255],
-                    {
-                        "package": package["name"],
-                        "candidate_version": offer["version"],
-                    },
-                    offer.get("observed_at") or now,
-                )
-            )
-    remediation = finding.get("remediation") or {}
-    kind = {
-        "verification_pending": KIND_VERIFICATION_PENDING,
-        "verified_fixed": KIND_VERIFIED_FIXED,
-        "still_affected": KIND_STILL_AFFECTED,
-    }.get(remediation.get("status"))
-    if kind is not None:
-        run = remediation.get("execution_id") or remediation.get("plan_id")
-        out.append(
-            (
-                kind,
-                f"run:{run}",
-                {
-                    "package": package["name"],
-                    "plan_id": remediation.get("plan_id"),
-                    "execution_id": remediation.get("execution_id"),
-                },
-                now,
-            )
-        )
-    return out
-
-
-def record_host(
-    db: Session,
-    system_id: int,
-    findings: Iterable[Dict[str, Any]],
-    fix_offers: Dict[Tuple[int, str, str, str], Dict[str, Any]],
-    timelines: Dict[Tuple[int, str, str, str], Any],
-    carried: Set[Tuple[int, str, str, str]],
-    now: datetime,
-    *,
-    remediation_only: bool = False,
-) -> int:
-    """Store each fact of the host's findings that has no row yet.
-
-    ``remediation_only`` stores just the update-run facts (pending, fixed, still
-    affected), for the moment an execution finishes. It never baselines the host:
-    that is decided by the host's own first observation.
-
-    ``timelines`` are the host's finding timeline rows after the current
-    observation and ``carried`` the slots that already had one before it began:
-    a slot in ``carried`` on a host that has never been observed here is history
-    the host arrived with, so its facts are stored as silent baseline rather
-    than as new. Returns the number of rows written."""
-    first_look = not remediation_only and (
-        db.query(PatchCveTransition.id)
-        .filter(
-            PatchCveTransition.system_id == system_id,
-            PatchCveTransition.kind == KIND_BASELINE,
-        )
-        .first()
-        is None
-    )
-    rows: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
-    for finding in findings:
-        if not finding.get("cve_id"):
-            continue
-        slot = (
-            system_id,
-            finding["finding_key"],
-            finding["package"]["name"],
-            finding["package"]["arch"] or "",
-        )
-        timeline = timelines.get(slot)
-        episode = (timeline.episode if timeline is not None else None) or 1
-        silent = first_look and slot in carried
-        for kind, basis, detail, observed in _facts(finding, fix_offers.get(slot), now):
-            if remediation_only and kind not in _REMEDIATION_KINDS:
-                continue
-            key = (finding["finding_key"], kind, basis, episode)
-            if key in rows:
-                continue
-            rows[key] = {
-                "system_id": system_id,
-                "finding_key": finding["finding_key"],
-                "kind": kind,
-                "basis": basis,
-                "episode": episode,
-                "occurred_at": observed,
-                "detail": detail,
-                "baseline": silent,
-                "notified_at": now if silent else None,
-                "created_at": now,
-                "updated_at": now,
-            }
-    if first_look:
-        rows[("", KIND_BASELINE, "", 1)] = {
-            "system_id": system_id,
-            "finding_key": "",
-            "kind": KIND_BASELINE,
-            "basis": "",
-            "episode": 1,
-            "occurred_at": now,
-            "detail": None,
-            "baseline": True,
-            "notified_at": now,
-            "created_at": now,
-            "updated_at": now,
-        }
-    if not rows:
-        return 0
-    result = db.execute(
-        pg_insert(PatchCveTransition)
-        .values(list(rows.values()))
-        .on_conflict_do_nothing(constraint="uq_patch_cve_transitions_occurrence")
-    )
-    return max(int(result.rowcount or 0), 0)
 
 
 def record_execution_host(
@@ -438,6 +289,50 @@ def _visible(scope: Optional[Set[int]]) -> List[Any]:
     return clauses
 
 
+# The remediation statuses that are themselves a kind of change.
+_KIND_FOR_STATUS = {
+    "verification_pending": KIND_VERIFICATION_PENDING,
+    "verified_fixed": KIND_VERIFIED_FIXED,
+    "still_affected": KIND_STILL_AFFECTED,
+}
+
+
+def _kinds_holding(finding: Dict[str, Any], status: str) -> List[str]:
+    """The kinds of change that are true of one live finding."""
+    kinds: List[str] = []
+    if finding["verdict"] == "confirmed_affected":
+        kinds.append(KIND_EXPOSURE)
+        if (finding.get("vendor") or {}).get("fixed_version"):
+            kinds.append(KIND_VENDOR_FIX)
+    if finding["next_action"]["state"] == "update_available":
+        # The hosts the update link lists: the same field it filters on.
+        kinds.append(KIND_UPDATE)
+    if status in _KIND_FOR_STATUS:
+        kinds.append(_KIND_FOR_STATUS[status])
+    return kinds
+
+
+def _state_summary(
+    worst: Dict[int, Dict[str, Any]],
+    still: Dict[str, Set[int]],
+    remediation_hosts: Dict[str, Set[int]],
+) -> Dict[str, Any]:
+    """Host counts over each host's worst finding and its remediation states."""
+    verdicts: Counter = Counter(f["verdict"] for f in worst.values())
+    actions: Counter = Counter(f["next_action"]["state"] for f in worst.values())
+    return {
+        "hosts": len(worst),
+        "affected_hosts": verdicts.get("confirmed_affected", 0),
+        "hosts_with_update_offer": len(still[KIND_UPDATE]),
+        "by_verdict": dict(sorted(verdicts.items())),
+        "by_remediation": {
+            status: len(members)
+            for status, members in sorted(remediation_hosts.items())
+        },
+        "by_next_action": dict(sorted(actions.items())),
+    }
+
+
 def _current_state(
     db: Session,
     cve_id: str,
@@ -460,50 +355,80 @@ def _current_state(
     snap = findings_svc.build_snapshot(
         db, scope, cve_id=cve_id, now=now, viewer_scope=None, redact_scope=scope
     )
-    per_host: Dict[int, Dict[str, Any]] = {}
+    ranks: Dict[int, int] = {}
+    worst: Dict[int, Dict[str, Any]] = {}
     still: Dict[str, Set[int]] = {kind: set() for kind in KINDS}
     remediation_hosts: Dict[str, Set[int]] = defaultdict(set)
     for finding in snap.findings:
         if finding["cve_id"] != cve_id:
             continue
         system_id = finding["system_id"]
-        held = per_host.get(system_id)
         rank = _VERDICT_ORDER.index(finding["verdict"])
-        if held is None or rank < held["rank"]:
-            per_host[system_id] = {"rank": rank, "finding": finding}
+        if rank < ranks.get(system_id, len(_VERDICT_ORDER)):
+            ranks[system_id], worst[system_id] = rank, finding
         status = (finding.get("remediation") or {}).get("status") or "none"
         if status != "none":
             remediation_hosts[status].add(system_id)
-        if finding["verdict"] == "confirmed_affected":
-            still[KIND_EXPOSURE].add(system_id)
-            if (finding.get("vendor") or {}).get("fixed_version"):
-                still[KIND_VENDOR_FIX].add(system_id)
-        if finding["next_action"]["state"] == "update_available":
-            # The hosts the update link lists: the same field it filters on.
-            still[KIND_UPDATE].add(system_id)
-        if status == "verification_pending":
-            still[KIND_VERIFICATION_PENDING].add(system_id)
-        elif status == "verified_fixed":
-            still[KIND_VERIFIED_FIXED].add(system_id)
-        elif status == "still_affected":
-            still[KIND_STILL_AFFECTED].add(system_id)
-    verdicts: Counter = Counter()
-    actions: Counter = Counter()
-    for held in per_host.values():
-        verdicts[held["finding"]["verdict"]] += 1
-        actions[held["finding"]["next_action"]["state"]] += 1
-    summary = {
-        "hosts": len(per_host),
-        "affected_hosts": verdicts.get("confirmed_affected", 0),
-        "hosts_with_update_offer": len(still[KIND_UPDATE]),
-        "by_verdict": dict(sorted(verdicts.items())),
-        "by_remediation": {
-            status: len(members)
-            for status, members in sorted(remediation_hosts.items())
-        },
-        "by_next_action": dict(sorted(actions.items())),
-    }
-    return summary, still
+        for kind in _kinds_holding(finding, status):
+            still[kind].add(system_id)
+    return _state_summary(worst, still, remediation_hosts), still
+
+
+def _occurrence_counts(
+    db: Session, visible: List[Any], keys: List[str]
+) -> Dict[Tuple[str, str], List[int]]:
+    """Per CVE and kind, how many times each visible host saw it."""
+    # Every stored row is one distinct occurrence (its key holds the episode and
+    # the run or fix it is about), so two runs inside one episode count as two.
+    seen: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+    for key, kind, per_host_count in (
+        db.query(
+            PatchCveTransition.finding_key,
+            PatchCveTransition.kind,
+            func.count(PatchCveTransition.id),
+        )
+        .join(System, System.id == PatchCveTransition.system_id)
+        .filter(*visible, PatchCveTransition.finding_key.in_(keys))
+        .group_by(
+            PatchCveTransition.finding_key,
+            PatchCveTransition.kind,
+            PatchCveTransition.system_id,
+        )
+        .all()
+    ):
+        seen[(key, kind)].append(int(per_host_count))
+    return seen
+
+
+def _recent_occurrence_times(
+    db: Session, visible: List[Any], keys: List[str]
+) -> Dict[Tuple[str, str], List[datetime]]:
+    """The most recent occurrences of each CVE and kind, oldest first."""
+    ranked = (
+        db.query(
+            PatchCveTransition.finding_key.label("finding_key"),
+            PatchCveTransition.kind.label("kind"),
+            PatchCveTransition.occurred_at.label("occurred_at"),
+            func.row_number()
+            .over(
+                partition_by=(PatchCveTransition.finding_key, PatchCveTransition.kind),
+                order_by=PatchCveTransition.occurred_at.desc(),
+            )
+            .label("place"),
+        )
+        .join(System, System.id == PatchCveTransition.system_id)
+        .filter(*visible, PatchCveTransition.finding_key.in_(keys))
+        .subquery()
+    )
+    times: Dict[Tuple[str, str], List[datetime]] = defaultdict(list)
+    for key, kind, at in (
+        db.query(ranked.c.finding_key, ranked.c.kind, ranked.c.occurred_at)
+        .filter(ranked.c.place <= LISTED_OCCURRENCES)
+        .order_by(ranked.c.occurred_at.asc())
+        .all()
+    ):
+        times[(key, kind)].append(at)
+    return times
 
 
 def changes(
@@ -572,51 +497,8 @@ def changes(
         .group_by(PatchCveTransition.finding_key, PatchCveTransition.kind)
         .all()
     )
-    # Every stored row is one distinct occurrence (its key holds the episode and
-    # the run or fix it is about), so two runs inside one episode count as two.
-    # Per host and kind: how many times that host saw it.
-    seen: Dict[Tuple[str, str], List[int]] = defaultdict(list)
-    for key, kind, per_host_count in (
-        db.query(
-            PatchCveTransition.finding_key,
-            PatchCveTransition.kind,
-            func.count(PatchCveTransition.id),
-        )
-        .join(System, System.id == PatchCveTransition.system_id)
-        .filter(*visible, PatchCveTransition.finding_key.in_(keys))
-        .group_by(
-            PatchCveTransition.finding_key,
-            PatchCveTransition.kind,
-            PatchCveTransition.system_id,
-        )
-        .all()
-    ):
-        seen[(key, kind)].append(int(per_host_count))
-    # The most recent occurrences of each kind, newest first, for display.
-    ranked = (
-        db.query(
-            PatchCveTransition.finding_key.label("finding_key"),
-            PatchCveTransition.kind.label("kind"),
-            PatchCveTransition.occurred_at.label("occurred_at"),
-            func.row_number()
-            .over(
-                partition_by=(PatchCveTransition.finding_key, PatchCveTransition.kind),
-                order_by=PatchCveTransition.occurred_at.desc(),
-            )
-            .label("place"),
-        )
-        .join(System, System.id == PatchCveTransition.system_id)
-        .filter(*visible, PatchCveTransition.finding_key.in_(keys))
-        .subquery()
-    )
-    times: Dict[Tuple[str, str], List[datetime]] = defaultdict(list)
-    for key, kind, at in (
-        db.query(ranked.c.finding_key, ranked.c.kind, ranked.c.occurred_at)
-        .filter(ranked.c.place <= LISTED_OCCURRENCES)
-        .order_by(ranked.c.occurred_at.asc())
-        .all()
-    ):
-        times[(key, kind)].append(at)
+    seen = _occurrence_counts(db, visible, keys)
+    times = _recent_occurrence_times(db, visible, keys)
     states = {key: _current_state(db, key, now, scope) for key in keys}
     transitions: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for key, kind, count, first, last in grouped:

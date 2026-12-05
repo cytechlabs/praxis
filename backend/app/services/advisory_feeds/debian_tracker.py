@@ -113,6 +113,57 @@ def iter_source_packages(text: str) -> Iterator[Tuple[str, Dict[str, Any]]]:
         raise FeedParseError("Debian tracker document is not valid JSON") from exc
 
 
+def _target_evidence(
+    source: str,
+    info: Dict[str, Any],
+    status: str,
+    urgency: str,
+    sid_fixed: Optional[str],
+) -> Dict[str, Any]:
+    evidence: Dict[str, Any] = {
+        "publisher": "debian-security-tracker",
+        "source_package": source,
+        "status": status,
+        "urgency": urgency or None,
+        "unstable_fixed_version": sid_fixed if sid_fixed != "0" else None,
+    }
+    if info.get("nodsa"):
+        evidence["nodsa"] = str(info["nodsa"])[:200]
+    if info.get("nodsa_reason"):
+        evidence["nodsa_reason"] = str(info["nodsa_reason"])[:200]
+    return evidence
+
+
+def _source_target(
+    source: str,
+    release: str,
+    fixed: Optional[str],
+    vendor_state: str,
+    evidence: Dict[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "distro_id": "debian",
+        "distro_release": release,
+        "package_name": source,
+        "package_kind": "source",
+        "arch": "",
+        "fixed_version": fixed,
+        "vendor_state": vendor_state,
+        "backport": None,
+        "evidence": evidence,
+    }
+
+
+def _resolved_before_scope(
+    cve_year: Optional[int], resolved_since_year: Optional[int]
+) -> bool:
+    return (
+        resolved_since_year is not None
+        and cve_year is not None
+        and cve_year < resolved_since_year
+    )
+
+
 def _release_target(
     source: str,
     release: str,
@@ -125,54 +176,125 @@ def _release_target(
 ) -> Optional[Dict[str, Any]]:
     status = str(info.get("status") or "").lower()
     urgency = str(info.get("urgency") or "").lower()
-    evidence: Dict[str, Any] = {
-        "publisher": "debian-security-tracker",
-        "source_package": source,
-        "status": status,
-        "urgency": urgency or None,
-        "unstable_fixed_version": sid_fixed if sid_fixed != "0" else None,
-    }
-    if info.get("nodsa"):
-        evidence["nodsa"] = str(info["nodsa"])[:200]
-    if info.get("nodsa_reason"):
-        evidence["nodsa_reason"] = str(info["nodsa_reason"])[:200]
+    evidence = _target_evidence(source, info, status, urgency, sid_fixed)
     if status == "open":
         if urgency in SKIPPED_URGENCIES:
             return None
-        return {
-            "distro_id": "debian",
-            "distro_release": release,
-            "package_name": source,
-            "package_kind": "source",
-            "arch": "",
-            "fixed_version": None,
-            "vendor_state": "affected",
-            "backport": None,
-            "evidence": evidence,
-        }
+        return _source_target(source, release, None, "affected", evidence)
     if status == "resolved":
         fixed = str(info.get("fixed_version") or "").strip()
         if not fixed or fixed == "0":
             return None
-        if (
-            not tracked_open
-            and resolved_since_year is not None
-            and cve_year is not None
-            and cve_year < resolved_since_year
-        ):
+        if not tracked_open and _resolved_before_scope(cve_year, resolved_since_year):
             return None
-        return {
-            "distro_id": "debian",
-            "distro_release": release,
-            "package_name": source,
-            "package_kind": "source",
-            "arch": "",
-            "fixed_version": fixed,
-            "vendor_state": "fixed",
-            "backport": None,
-            "evidence": evidence,
-        }
+        return _source_target(source, release, fixed, "fixed", evidence)
     return None
+
+
+def _cve_targets(
+    source: str,
+    cve: str,
+    entry: Any,
+    wanted: AbstractSet[str],
+    since_year: Optional[int],
+    tracked: bool,
+) -> List[Dict[str, Any]]:
+    """The targets one source package entry contributes to ``cve``."""
+    if not isinstance(entry, dict) or not str(cve).startswith("CVE-"):
+        return []
+    rels = entry.get("releases")
+    if not isinstance(rels, dict):
+        return []
+    year_match = _CVE_YEAR.match(cve)
+    cve_year = int(year_match.group(1)) if year_match else None
+    sid = rels.get("sid") if isinstance(rels.get("sid"), dict) else {}
+    sid_fixed = str(sid.get("fixed_version") or "") or None
+    targets: List[Dict[str, Any]] = []
+    for release in wanted:
+        info = rels.get(release)
+        if not isinstance(info, dict):
+            continue
+        target = _release_target(
+            source,
+            release,
+            info,
+            sid_fixed,
+            cve_year=cve_year,
+            resolved_since_year=since_year,
+            tracked_open=tracked,
+        )
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+def _add_source(
+    slot: Dict[str, Any],
+    source: str,
+    entry: Dict[str, Any],
+    targets: List[Dict[str, Any]],
+) -> None:
+    slot["targets"].extend(targets)
+    slot["sources"][source] = {
+        "scope": entry.get("scope"),
+        "releases": {
+            t["distro_release"]: {
+                "status": t["evidence"]["status"],
+                "fixed_version": t["fixed_version"],
+                "urgency": t["evidence"]["urgency"],
+            }
+            for t in targets
+        },
+    }
+    if slot["description"] is None:
+        slot["description"] = bounded_text(entry.get("description"))
+
+
+def _group_by_cve(
+    text: str,
+    wanted: AbstractSet[str],
+    since_year: Optional[int],
+    tracked_open: AbstractSet[str],
+) -> Dict[str, Dict[str, Any]]:
+    per_cve: Dict[str, Dict[str, Any]] = {}
+    seen_packages = 0
+    for source, cves in iter_source_packages(text):
+        seen_packages += 1
+        for cve, entry in cves.items():
+            targets = _cve_targets(
+                source, cve, entry, wanted, since_year, cve in tracked_open
+            )
+            if not targets:
+                continue
+            slot = per_cve.setdefault(
+                cve, {"targets": [], "sources": {}, "description": None}
+            )
+            _add_source(slot, source, entry, targets)
+    if seen_packages == 0:
+        raise FeedParseError("Debian tracker document lists no packages")
+    return per_cve
+
+
+def _advisory_payload(
+    cve: str, slot: Dict[str, Any], tracked_open: AbstractSet[str]
+) -> CanonicalAdvisoryPayload:
+    severity = _max_urgency(slot["targets"])
+    sources = sorted(slot["sources"])
+    title = f"{cve} ({', '.join(sources[:4])}{', ...' if len(sources) > 4 else ''})"
+    return CanonicalAdvisoryPayload(
+        source_kind=SOURCE_KIND_DEBIAN_SECURITY,
+        source_advisory_id=cve,
+        advisory_class=ADVISORY_CLASS_SECURITY,
+        severity=severity,
+        title=title[:512],
+        summary=slot["description"],
+        distro_family=DISTRO_FAMILY_DEBIAN,
+        cve_ids=[cve],
+        external_refs=[f"https://security-tracker.debian.org/tracker/{cve}"],
+        raw=_raw(cve, slot, tracked_open),
+        fixed_packages=_dedupe_targets(slot["targets"]),
+        origin="feed",
+    )
 
 
 def collect_advisories(
@@ -185,86 +307,16 @@ def collect_advisories(
     Returns ``(advisories, skipped, per_release_targets)``.
     """
     releases = [str(r) for r in (scope.get("releases") or DEFAULT_RELEASES)]
-    wanted = set(releases)
     options = scope.get("options") or {}
     since = options.get("resolved_since_year")
     since_year = int(since) if isinstance(since, int) else None
-
-    per_cve: Dict[str, Dict[str, Any]] = {}
-    seen_packages = 0
-    for source, cves in iter_source_packages(text):
-        seen_packages += 1
-        for cve, entry in cves.items():
-            if not isinstance(entry, dict) or not str(cve).startswith("CVE-"):
-                continue
-            rels = entry.get("releases")
-            if not isinstance(rels, dict):
-                continue
-            year_match = _CVE_YEAR.match(cve)
-            cve_year = int(year_match.group(1)) if year_match else None
-            sid = rels.get("sid") if isinstance(rels.get("sid"), dict) else {}
-            sid_fixed = str(sid.get("fixed_version") or "") or None
-            targets: List[Dict[str, Any]] = []
-            for release in wanted:
-                info = rels.get(release)
-                if not isinstance(info, dict):
-                    continue
-                target = _release_target(
-                    source,
-                    release,
-                    info,
-                    sid_fixed,
-                    cve_year=cve_year,
-                    resolved_since_year=since_year,
-                    tracked_open=cve in tracked_open,
-                )
-                if target is not None:
-                    targets.append(target)
-            if not targets:
-                continue
-            slot = per_cve.setdefault(
-                cve, {"targets": [], "sources": {}, "description": None}
-            )
-            slot["targets"].extend(targets)
-            slot["sources"][source] = {
-                "scope": entry.get("scope"),
-                "releases": {
-                    t["distro_release"]: {
-                        "status": t["evidence"]["status"],
-                        "fixed_version": t["fixed_version"],
-                        "urgency": t["evidence"]["urgency"],
-                    }
-                    for t in targets
-                },
-            }
-            if slot["description"] is None:
-                slot["description"] = bounded_text(entry.get("description"))
-
-    if seen_packages == 0:
-        raise FeedParseError("Debian tracker document lists no packages")
+    per_cve = _group_by_cve(text, set(releases), since_year, tracked_open)
 
     advisories: List[CanonicalAdvisoryPayload] = []
     skipped = 0
     per_release: Dict[str, int] = {r: 0 for r in releases}
     for cve in sorted(per_cve):
-        slot = per_cve[cve]
-        severity = _max_urgency(slot["targets"])
-        sources = sorted(slot["sources"])
-        title = f"{cve} ({', '.join(sources[:4])}{', ...' if len(sources) > 4 else ''})"
-        payload = CanonicalAdvisoryPayload(
-            source_kind=SOURCE_KIND_DEBIAN_SECURITY,
-            source_advisory_id=cve,
-            advisory_class=ADVISORY_CLASS_SECURITY,
-            severity=severity,
-            title=title[:512],
-            summary=slot["description"],
-            distro_family=DISTRO_FAMILY_DEBIAN,
-            cve_ids=[cve],
-            external_refs=[f"https://security-tracker.debian.org/tracker/{cve}"],
-            raw=_raw(cve, slot, tracked_open),
-            fixed_packages=_dedupe_targets(slot["targets"]),
-            origin="feed",
-        )
+        payload = _advisory_payload(cve, per_cve[cve], tracked_open)
         try:
             _validate_payload(payload)
         except PatchAdvisoryError:

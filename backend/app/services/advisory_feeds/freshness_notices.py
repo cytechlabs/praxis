@@ -43,8 +43,10 @@ from sqlalchemy.orm import Session
 
 from ...db.models import AdvisoryFeedOutage, HostFacts, PatchAdvisoryFeedSource, System
 from .. import operator_notice_service as notices
-from .. import patch_advisory_service as advisories
+from ..advisory_evidence import host_release_matches
+from . import scope as feed_scope
 from .common import is_offline_mode
+from .freshness_state import derive_freshness
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +87,6 @@ def _stamp(value: Optional[datetime]) -> str:
 
 def covered_system_ids(db: Session, source: PatchAdvisoryFeedSource) -> Set[int]:
     """Every host whose findings rely on this source, by canonical matching."""
-    from . import sync
-
     query = (
         db.query(System.id, HostFacts.distro_id_facts, HostFacts.distro_release)
         .outerjoin(HostFacts, HostFacts.system_id == System.id)
@@ -95,15 +95,15 @@ def covered_system_ids(db: Session, source: PatchAdvisoryFeedSource) -> Set[int]
     distro = _FEED_DISTRO.get(source.source_kind)
     if distro is None:
         return {row[0] for row in query}
-    releases = [str(r) for r in sync.effective_scope(source).get("releases") or []]
+    releases = [
+        str(r) for r in feed_scope.effective_scope(source).get("releases") or []
+    ]
     return {
         system_id
         for system_id, host_distro, host_release in query
         if host_distro == distro
         and host_release
-        and any(
-            advisories.host_release_matches(distro, host_release, r) for r in releases
-        )
+        and any(host_release_matches(distro, host_release, r) for r in releases)
     }
 
 
@@ -229,6 +229,77 @@ def lock_source(
     )
 
 
+def _record_outage(
+    db: Session, source: PatchAdvisoryFeedSource, now: datetime
+) -> Optional[AdvisoryFeedOutage]:
+    kind = source.source_kind
+    started = source.stale_since or now
+    db.execute(
+        pg_insert(AdvisoryFeedOutage)
+        .values(
+            source_kind=kind,
+            started_at=started,
+            last_success_at=source.last_success_at,
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_nothing(constraint="uq_advisory_feed_outages_start")
+    )
+    return _open_outage(db, kind)
+
+
+def _reconcile_stale(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    outage: Optional[AdvisoryFeedOutage],
+    offline: bool,
+    now: datetime,
+) -> None:
+    """Keep the outage of a stale source and announce it at most once."""
+    if outage is None:
+        outage = _record_outage(db, source, now)
+    # The outage itself is kept whatever happens while announcing it.
+    db.commit()
+    if outage is None or offline:
+        return
+    claimed = db.execute(
+        sql_update(AdvisoryFeedOutage)
+        .where(
+            AdvisoryFeedOutage.id == outage.id,
+            AdvisoryFeedOutage.notified_at.is_(None),
+            AdvisoryFeedOutage.closed_at.is_(None),
+        )
+        .values(notified_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount == 1:
+        _announce(db, source, outage, "stale", now)
+    db.commit()
+
+
+def _reconcile_ended(
+    db: Session,
+    source: PatchAdvisoryFeedSource,
+    outage: AdvisoryFeedOutage,
+    derived: str,
+    offline: bool,
+    now: datetime,
+) -> None:
+    """Close an open outage of a source that no longer reads as stale, when
+    something actually ended it."""
+    if derived == "disabled":
+        _close(db, outage, "disabled", now)
+    elif _has_newer_success(source, outage):
+        if not offline and outage.notified_at is not None:
+            if _close(db, outage, _CLOSED_RECOVERED, now):
+                _announce(db, source, outage, "recovered", now)
+        else:
+            _close(db, outage, "offline" if offline else "unannounced", now)
+    # Otherwise the source only reads as fresh again because its
+    # schedule was extended: no newer successful data has arrived, so the
+    # outage stays open, and neither ends nor announces a recovery.
+
+
 def reconcile(
     db: Session,
     source: PatchAdvisoryFeedSource,
@@ -246,9 +317,6 @@ def reconcile(
 
     Never raises: a failure is logged and rolled back, leaving the outage for the
     next check, and the freshness transition it follows stays recorded."""
-    del derived
-    from .sync import derive_freshness  # pylint: disable=import-outside-toplevel
-
     now = now or datetime.utcnow()
     kind = source.source_kind
     try:
@@ -257,52 +325,11 @@ def reconcile(
         outage = _open_outage(db, kind)
         offline = is_offline_mode()
         if derived == "stale":
-            if outage is None:
-                started = source.stale_since or now
-                db.execute(
-                    pg_insert(AdvisoryFeedOutage)
-                    .values(
-                        source_kind=kind,
-                        started_at=started,
-                        last_success_at=source.last_success_at,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_nothing(constraint="uq_advisory_feed_outages_start")
-                )
-                outage = _open_outage(db, kind)
-            # The outage itself is kept whatever happens while announcing it.
-            db.commit()
-            if outage is None or offline:
-                return
-            claimed = db.execute(
-                sql_update(AdvisoryFeedOutage)
-                .where(
-                    AdvisoryFeedOutage.id == outage.id,
-                    AdvisoryFeedOutage.notified_at.is_(None),
-                    AdvisoryFeedOutage.closed_at.is_(None),
-                )
-                .values(notified_at=now)
-                .execution_options(synchronize_session=False)
-            )
-            if claimed.rowcount == 1:
-                _announce(db, source, outage, "stale", now)
-            db.commit()
-        elif outage is not None:
-            if derived == "disabled":
-                _close(db, outage, "disabled", now)
-            elif _has_newer_success(source, outage):
-                if not offline and outage.notified_at is not None:
-                    if _close(db, outage, _CLOSED_RECOVERED, now):
-                        _announce(db, source, outage, "recovered", now)
-                else:
-                    _close(db, outage, "offline" if offline else "unannounced", now)
-            # Otherwise the source only reads as fresh again because its
-            # schedule was extended: no newer successful data has arrived, so the
-            # outage stays open, and neither ends nor announces a recovery.
-            db.commit()
-        else:
-            db.commit()
+            _reconcile_stale(db, source, outage, offline, now)
+            return
+        if outage is not None:
+            _reconcile_ended(db, source, outage, derived, offline, now)
+        db.commit()
     except Exception:  # pylint: disable=broad-except
         db.rollback()
         logger.exception("Advisory feed freshness notice failed")

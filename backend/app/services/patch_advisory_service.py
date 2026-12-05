@@ -62,13 +62,11 @@ import dataclasses
 import hashlib
 import json
 import logging
-import re
-from collections import defaultdict
-from datetime import datetime, timedelta
+from collections import Counter, defaultdict
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from sqlalchemy import case, or_, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..db.models import (
@@ -84,13 +82,57 @@ from ..db.models import (
     System,
     User,
 )
-from .audit_event_service import safe_emit
-from .package_version_compare import (
-    SCHEME_DEB,
-    SCHEME_RPM,
-    InvalidPackageVersion,
-    compare_versions,
+from .advisory_evidence import (  # noqa: F401; pylint: disable=unused-import
+    APPLICABILITY_STATE_APPLICABLE,
+    APPLICABILITY_STATE_FIXED,
+    APPLICABILITY_STATE_NOT_APPLICABLE,
+    APPLICABILITY_STATE_UNKNOWN,
+    ELIGIBILITY_AWAITING_VENDOR_FIX,
+    ELIGIBILITY_ELIGIBLE,
+    ELIGIBILITY_NOT_APPLICABLE,
+    ELIGIBILITY_NOT_NEEDED,
+    ELIGIBILITY_PENDING_REASSESSMENT,
+    ELIGIBILITY_REPOSITORY_BEHIND,
+    ELIGIBILITY_REPOSITORY_UNKNOWN,
+    ELIGIBILITY_UNKNOWN,
+    REASON_INSTALLED_MISSING,
+    REASON_NO_FIX,
+    REASON_NOT_INSTALLED,
+    REASON_VERSION_FAILED,
+    REPOSITORY_OBSERVATION_MAX_AGE,
+    VALID_APPLICABILITY_STATES,
+    assessed_system_ids,
 )
+from .advisory_evidence import candidate_evidence as _candidate_evidence
+from .advisory_evidence import compare_native as _compare_native
+from .advisory_evidence import (  # noqa: F401; pylint: disable=unused-import
+    compare_numeric_segments as _compare_versions,
+)
+from .advisory_evidence import eligibility as _eligibility
+from .advisory_evidence import (  # noqa: F401; pylint: disable=unused-import
+    host_release_matches,
+)
+from .advisory_evidence import installed_revision as _installed_revision
+from .advisory_evidence import iso_utc as _iso
+from .advisory_evidence import release_affirmative as _release_affirmative
+from .advisory_evidence import release_matches as _release_matches
+from .advisory_evidence import release_rank as _release_rank
+from .advisory_evidence import repository_observation as _repository_observation
+from .advisory_evidence import scheme_for as _scheme_for
+from .advisory_evidence import vendor_observation_times as _vendor_observation_times
+from .advisory_payload import CanonicalAdvisoryPayload
+from .advisory_queue import enqueue_hosts  # noqa: F401; pylint: disable=unused-import
+from .advisory_queue import (  # noqa: F401; pylint: disable=unused-import
+    COVERAGE_AND_ENRICHMENT_REASON,
+    COVERAGE_REASON,
+    ENRICHMENT_QUEUE_REASON,
+)
+from .advisory_queue import (  # noqa: F401; pylint: disable=unused-import
+    HOST_ASSESSMENT_LOCK_NAMESPACE as _HOST_ASSESSMENT_LOCK_NAMESPACE,
+)
+from .advisory_queue import PARTIAL_REASONS as _PARTIAL_REASONS
+from .advisory_queue import lock_host_assessment as _lock_host_assessment
+from .audit_event_service import safe_emit
 
 logger = logging.getLogger(__name__)
 
@@ -215,36 +257,8 @@ def normalize_severity(value: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Canonical payload shape
+# Canonical payload vocabulary
 # ---------------------------------------------------------------------------
-
-
-@dataclasses.dataclass
-class CanonicalAdvisoryPayload:
-    """Source-neutral advisory shape consumed by :func:`import_advisories`.
-
-    Per-source-kind ``normalize_*`` helpers turn a raw native dict into
-    one or more of these. ``raw`` retains the original payload as JSONB
-    so the source-of-truth context is never lost.
-    """
-
-    source_kind: str
-    source_advisory_id: str
-    advisory_class: str
-    severity: str
-    title: str
-    distro_family: str
-    summary: Optional[str] = None
-    published_at: Optional[datetime] = None
-    source_updated_at: Optional[datetime] = None
-    cve_ids: Optional[List[str]] = None
-    external_refs: Optional[List[str]] = None
-    raw: Optional[Dict[str, Any]] = None
-    fixed_packages: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
-    # ``feed`` payloads come from a publisher sync and may later be withdrawn by
-    # it; ``manual`` payloads come from operator import.
-    origin: str = "manual"
-    source_revision: Optional[str] = None
 
 
 VALID_ORIGINS = {"manual", "feed"}
@@ -276,7 +290,7 @@ def _parse_dt(value: Any) -> Optional[datetime]:
     return None
 
 
-def _validate_payload(payload: CanonicalAdvisoryPayload) -> None:
+def _validate_identity(payload: CanonicalAdvisoryPayload) -> None:
     if payload.source_kind not in VALID_SOURCE_KINDS:
         raise PatchAdvisoryError(
             f"source_kind={payload.source_kind!r} not in {sorted(VALID_SOURCE_KINDS)}"
@@ -287,6 +301,9 @@ def _validate_payload(payload: CanonicalAdvisoryPayload) -> None:
         raise PatchAdvisoryError("source_advisory_id is required")
     if len(payload.source_advisory_id) > 128:
         raise PatchAdvisoryError("source_advisory_id exceeds 128 characters")
+
+
+def _validate_classification(payload: CanonicalAdvisoryPayload) -> None:
     if payload.advisory_class not in VALID_ADVISORY_CLASSES:
         raise PatchAdvisoryError(
             f"advisory_class={payload.advisory_class!r} not in "
@@ -306,42 +323,55 @@ def _validate_payload(payload: CanonicalAdvisoryPayload) -> None:
     if len(payload.title) > 512:
         raise PatchAdvisoryError("title exceeds 512 characters")
 
+
+def _validate_target_values(entry: Dict[str, Any], kind: str, arch: Any) -> None:
+    vendor_state = entry.get("vendor_state") or (
+        "fixed" if entry.get("fixed_version") else "affected"
+    )
+    backport = entry.get("backport")
+    if kind not in VALID_PACKAGE_KINDS:
+        raise PatchAdvisoryError(f"fixed_packages package_kind {kind!r} invalid")
+    if vendor_state not in VALID_VENDOR_STATES:
+        raise PatchAdvisoryError(
+            f"fixed_packages vendor_state {vendor_state!r} invalid"
+        )
+    if backport is not None and backport not in VALID_BACKPORTS:
+        raise PatchAdvisoryError(f"fixed_packages backport {backport!r} invalid")
+    if not isinstance(arch, str) or len(arch) > 32:
+        raise PatchAdvisoryError("fixed_packages arch must be a short string")
+    if vendor_state == "fixed" and not entry.get("fixed_version"):
+        raise PatchAdvisoryError("a fixed target must name its fixed_version")
+
+
+def _validate_target(entry: Any) -> Tuple[Any, ...]:
+    """Validate one fixed-package target and return its identity."""
+    if not isinstance(entry, dict):
+        raise PatchAdvisoryError("fixed_packages entries must be dicts")
+    for key in ("distro_id", "distro_release", "package_name"):
+        v = entry.get(key)
+        if not v or not isinstance(v, str):
+            raise PatchAdvisoryError(
+                f"fixed_packages entry missing required string {key!r}"
+            )
+    kind = entry.get("package_kind") or "binary"
+    arch = entry.get("arch") or ""
+    _validate_target_values(entry, kind, arch)
+    return (
+        entry["distro_id"],
+        entry["distro_release"],
+        entry["package_name"],
+        kind,
+        arch,
+        entry.get("module") or "",
+    )
+
+
+def _validate_payload(payload: CanonicalAdvisoryPayload) -> None:
+    _validate_identity(payload)
+    _validate_classification(payload)
     seen: set = set()
     for entry in payload.fixed_packages:
-        if not isinstance(entry, dict):
-            raise PatchAdvisoryError("fixed_packages entries must be dicts")
-        for key in ("distro_id", "distro_release", "package_name"):
-            v = entry.get(key)
-            if not v or not isinstance(v, str):
-                raise PatchAdvisoryError(
-                    f"fixed_packages entry missing required string {key!r}"
-                )
-        kind = entry.get("package_kind") or "binary"
-        vendor_state = entry.get("vendor_state") or (
-            "fixed" if entry.get("fixed_version") else "affected"
-        )
-        backport = entry.get("backport")
-        arch = entry.get("arch") or ""
-        if kind not in VALID_PACKAGE_KINDS:
-            raise PatchAdvisoryError(f"fixed_packages package_kind {kind!r} invalid")
-        if vendor_state not in VALID_VENDOR_STATES:
-            raise PatchAdvisoryError(
-                f"fixed_packages vendor_state {vendor_state!r} invalid"
-            )
-        if backport is not None and backport not in VALID_BACKPORTS:
-            raise PatchAdvisoryError(f"fixed_packages backport {backport!r} invalid")
-        if not isinstance(arch, str) or len(arch) > 32:
-            raise PatchAdvisoryError("fixed_packages arch must be a short string")
-        if vendor_state == "fixed" and not entry.get("fixed_version"):
-            raise PatchAdvisoryError("a fixed target must name its fixed_version")
-        key_tuple = (
-            entry["distro_id"],
-            entry["distro_release"],
-            entry["package_name"],
-            kind,
-            arch,
-            entry.get("module") or "",
-        )
+        key_tuple = _validate_target(entry)
         if key_tuple in seen:
             raise PatchAdvisoryError(f"duplicate fixed_packages target {key_tuple!r}")
         seen.add(key_tuple)
@@ -1022,24 +1052,21 @@ def withdraw_feed_advisories(
     return count, touched
 
 
-def import_advisories(
+_AuditQueue = List[Tuple[str, PatchAdvisory, int]]
+
+_AUDIT_FOR_IMPORT_ACTION = {
+    "imported": AUDIT_PATCH_ADVISORY_IMPORTED,
+    "refreshed": AUDIT_PATCH_ADVISORY_REFRESHED,
+}
+
+
+def _require_import_request(
     db: Session,
-    *,
     source_kind: str,
     payloads: List[CanonicalAdvisoryPayload],
     actor_user_id: int,
-    actor_username: Optional[str] = None,
-    actor_ip: Optional[str] = None,
-) -> Tuple[PatchAdvisoryImport, List[ImportOutcome]]:
-    """Import a batch of canonical advisory payloads.
-
-    All payloads must declare the same ``source_kind`` as the
-    enclosing import run; mismatches raise before any DB write.
-    Per-payload errors are captured into the run's ``error_details``
-    rather than aborting the entire batch — partial imports leave the
-    successful rows in place and the run is recorded with status
-    ``partial``.
-    """
+) -> None:
+    """Refuse a whole run before anything is written."""
     if source_kind not in VALID_SOURCE_KINDS:
         raise PatchAdvisoryError(
             f"source_kind={source_kind!r} not in {sorted(VALID_SOURCE_KINDS)}"
@@ -1055,11 +1082,15 @@ def import_advisories(
                 f"run source_kind={source_kind!r}"
             )
 
-    started_at = datetime.utcnow()
-    outcomes: List[ImportOutcome] = []
-    audit_queue: List[Tuple[str, PatchAdvisory, int]] = []
-    touched_targets: Set[Tuple[str, str, str]] = set()
 
+def _apply_import_payloads(
+    db: Session, payloads: List[CanonicalAdvisoryPayload]
+) -> Tuple[List[ImportOutcome], _AuditQueue, Set[Tuple[str, str, str]]]:
+    """Upsert each valid payload without committing. Returns the outcomes, the
+    audit events owed after the commit and the targets the changes touch."""
+    outcomes: List[ImportOutcome] = []
+    audit_queue: _AuditQueue = []
+    touched_targets: Set[Tuple[str, str, str]] = set()
     for payload in payloads:
         try:
             _validate_payload(payload)
@@ -1082,19 +1113,26 @@ def import_advisories(
                 advisory_id=advisory.id,
             )
         )
-        if action == "imported":
+        if action in _AUDIT_FOR_IMPORT_ACTION:
             audit_queue.append(
-                (AUDIT_PATCH_ADVISORY_IMPORTED, advisory, len(payload.fixed_packages))
+                (
+                    _AUDIT_FOR_IMPORT_ACTION[action],
+                    advisory,
+                    len(payload.fixed_packages),
+                )
             )
-        elif action == "refreshed":
-            audit_queue.append(
-                (AUDIT_PATCH_ADVISORY_REFRESHED, advisory, len(payload.fixed_packages))
-            )
+    return outcomes, audit_queue, touched_targets
 
-    imported_count = sum(1 for o in outcomes if o.action == "imported")
-    refreshed_count = sum(1 for o in outcomes if o.action == "refreshed")
-    unchanged_count = sum(1 for o in outcomes if o.action == "unchanged")
-    error_count = sum(1 for o in outcomes if o.action == "error")
+
+def _import_run(
+    source_kind: str,
+    outcomes: List[ImportOutcome],
+    started_at: datetime,
+    actor_user_id: int,
+) -> PatchAdvisoryImport:
+    """The run record summarizing the outcomes."""
+    counted = Counter(o.action for o in outcomes)
+    error_count = counted["error"]
     error_details: Optional[List[Dict[str, Any]]] = None
     if error_count:
         error_details = [
@@ -1102,27 +1140,48 @@ def import_advisories(
             for o in outcomes
             if o.action == "error"
         ]
-
     if error_count == 0:
         status = IMPORT_STATUS_SUCCESS
-    elif imported_count or refreshed_count or unchanged_count:
+    elif counted["imported"] or counted["refreshed"] or counted["unchanged"]:
         status = IMPORT_STATUS_PARTIAL
     else:
         status = IMPORT_STATUS_FAILED
-
-    finished_at = datetime.utcnow()
-    run = PatchAdvisoryImport(
+    return PatchAdvisoryImport(
         source_kind=source_kind,
         status=status,
         started_at=started_at,
-        finished_at=finished_at,
-        imported_count=imported_count,
-        refreshed_count=refreshed_count,
-        unchanged_count=unchanged_count,
+        finished_at=datetime.utcnow(),
+        imported_count=counted["imported"],
+        refreshed_count=counted["refreshed"],
+        unchanged_count=counted["unchanged"],
         error_count=error_count,
         error_details=error_details,
         created_by=actor_user_id,
     )
+
+
+def import_advisories(
+    db: Session,
+    *,
+    source_kind: str,
+    payloads: List[CanonicalAdvisoryPayload],
+    actor_user_id: int,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+) -> Tuple[PatchAdvisoryImport, List[ImportOutcome]]:
+    """Import a batch of canonical advisory payloads.
+
+    All payloads must declare the same ``source_kind`` as the
+    enclosing import run; mismatches raise before any DB write.
+    Per-payload errors are captured into the run's ``error_details``
+    rather than aborting the entire batch - partial imports leave the
+    successful rows in place and the run is recorded with status
+    ``partial``.
+    """
+    _require_import_request(db, source_kind, payloads, actor_user_id)
+    started_at = datetime.utcnow()
+    outcomes, audit_queue, touched_targets = _apply_import_payloads(db, payloads)
+    run = _import_run(source_kind, outcomes, started_at, actor_user_id)
     db.add(run)
     # The hosts to recompute are recorded in the same transaction as the catalog
     # change, so an interruption after this commit still leaves them queued.
@@ -1162,145 +1221,12 @@ def import_advisories(
 # ---------------------------------------------------------------------------
 
 
-# Applicability state vocabulary (mirrors the DB CHECK constraint).
-APPLICABILITY_STATE_APPLICABLE = "applicable"
-APPLICABILITY_STATE_FIXED = "fixed"
-APPLICABILITY_STATE_NOT_APPLICABLE = "not_applicable"
-APPLICABILITY_STATE_UNKNOWN = "unknown"
-VALID_APPLICABILITY_STATES = {
-    APPLICABILITY_STATE_APPLICABLE,
-    APPLICABILITY_STATE_FIXED,
-    APPLICABILITY_STATE_NOT_APPLICABLE,
-    APPLICABILITY_STATE_UNKNOWN,
-}
-
-
-# Distro release alias map: native sources use either codenames
-# (Ubuntu USN: ``jammy``/``noble``; Debian DSA: ``bookworm``) or
-# version numbers (Ubuntu host facts: ``22.04``; Debian host facts:
-# ``12``). The resolver matches a fixed-package target's release
-# against a host's release if either string appears in the other's
-# alias set. RHEL major-version matching is handled separately
-# (``9.3`` host vs ``9`` source) because RHEL releases use a
-# major.minor scheme.
-_RELEASE_ALIASES: Dict[Tuple[str, str], Set[str]] = {
-    # Ubuntu codename ↔ version
-    ("ubuntu", "16.04"): {"16.04", "xenial"},
-    ("ubuntu", "xenial"): {"16.04", "xenial"},
-    ("ubuntu", "18.04"): {"18.04", "bionic"},
-    ("ubuntu", "bionic"): {"18.04", "bionic"},
-    ("ubuntu", "20.04"): {"20.04", "focal"},
-    ("ubuntu", "focal"): {"20.04", "focal"},
-    ("ubuntu", "22.04"): {"22.04", "jammy"},
-    ("ubuntu", "jammy"): {"22.04", "jammy"},
-    ("ubuntu", "24.04"): {"24.04", "noble"},
-    ("ubuntu", "noble"): {"24.04", "noble"},
-    ("ubuntu", "25.04"): {"25.04", "plucky"},
-    ("ubuntu", "plucky"): {"25.04", "plucky"},
-    ("ubuntu", "25.10"): {"25.10", "questing"},
-    ("ubuntu", "questing"): {"25.10", "questing"},
-    ("ubuntu", "26.04"): {"26.04", "resolute"},
-    ("ubuntu", "resolute"): {"26.04", "resolute"},
-    # Debian codename ↔ version
-    ("debian", "10"): {"10", "buster"},
-    ("debian", "buster"): {"10", "buster"},
-    ("debian", "11"): {"11", "bullseye"},
-    ("debian", "bullseye"): {"11", "bullseye"},
-    ("debian", "12"): {"12", "bookworm"},
-    ("debian", "bookworm"): {"12", "bookworm"},
-    ("debian", "13"): {"13", "trixie"},
-    ("debian", "trixie"): {"13", "trixie"},
-    ("debian", "14"): {"14", "forky"},
-    ("debian", "forky"): {"14", "forky"},
-}
-
-
-def _release_matches(distro_id: str, host_release: str, source_release: str) -> bool:
-    """Decide whether a host release equates to a source release for
-    advisory applicability.
-
-    * Exact string equality always matches.
-    * For ``ubuntu``/``debian`` the bidirectional codename↔version map
-      makes ``jammy`` equivalent to ``22.04``, ``bookworm`` equivalent
-      to ``12``, etc.
-    * For ``rhel`` the leading major-version segment is compared
-      (``9.3`` host equates to ``9`` source).
-    * Unknown distro_ids fall back to exact equality.
-    """
-    if not host_release or not source_release:
-        return False
-    if host_release == source_release:
-        return True
-    aliases = _RELEASE_ALIASES.get((distro_id, host_release))
-    if aliases and source_release in aliases:
-        return True
-    aliases = _RELEASE_ALIASES.get((distro_id, source_release))
-    if aliases and host_release in aliases:
-        return True
-    if distro_id == "rhel":
-        host_major = host_release.split(".", 1)[0]
-        source_major = source_release.split(".", 1)[0]
-        if host_major and host_major == source_major:
-            return True
-    return False
-
-
 # Numeric-segment comparator for fixture-defensible ordering.
 # Limitations (documented for PRA-164): epoch (``1:3.0.7``) is compared
 # as a leading integer; non-numeric pre-release suffixes (``rc1``,
 # ``beta``) are stripped; Debian-style revision (``-1~deb12u1``)
 # reduces to its remaining digits. Sufficient for the USN/DSA/RHSA
 # fixture shapes; PRA-164 may need a distro-native comparator.
-
-_VERSION_TOKEN_RE = re.compile(r"\d+")
-
-
-def _parse_version_segments(version: str) -> Optional[Tuple[int, List[int]]]:
-    """Return ``(epoch, [int_segments])`` or ``None`` if unparseable."""
-    if not version or not isinstance(version, str):
-        return None
-    epoch_part, _, rest = version.partition(":")
-    if rest:
-        try:
-            epoch = int(epoch_part)
-        except ValueError:
-            return None
-        body = rest
-    else:
-        epoch = 0
-        body = epoch_part
-    tokens = _VERSION_TOKEN_RE.findall(body)
-    if not tokens:
-        return None
-    try:
-        segments = [int(t) for t in tokens]
-    except ValueError:  # pragma: no cover - regex guarantees digits
-        return None
-    return epoch, segments
-
-
-def _compare_versions(a: str, b: str) -> Optional[int]:
-    """Return -1/0/1 (a vs b), or None when either side is unparseable.
-
-    Pads the shorter segment list with zeros so ``3.0.2`` and
-    ``3.0.2.0`` compare equal.
-    """
-    parsed_a = _parse_version_segments(a)
-    parsed_b = _parse_version_segments(b)
-    if parsed_a is None or parsed_b is None:
-        return None
-    epoch_a, segs_a = parsed_a
-    epoch_b, segs_b = parsed_b
-    if epoch_a != epoch_b:
-        return -1 if epoch_a < epoch_b else 1
-    width = max(len(segs_a), len(segs_b))
-    padded_a = segs_a + [0] * (width - len(segs_a))
-    padded_b = segs_b + [0] * (width - len(segs_b))
-    if padded_a < padded_b:
-        return -1
-    if padded_a > padded_b:
-        return 1
-    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1339,82 +1265,6 @@ class ApplicabilityResult:
 # Native version comparison + evidence
 # ---------------------------------------------------------------------------
 
-_DEB_DISTROS = {"ubuntu", "debian"}
-_RPM_DISTROS = {
-    "rhel",
-    "centos",
-    "rocky",
-    "almalinux",
-    "alma",
-    "fedora",
-    "ol",
-    "oracle",
-    "amzn",
-}
-
-# A repository observation older than this is treated as unknown rather than as
-# evidence that a candidate is, or is not, available.
-REPOSITORY_OBSERVATION_MAX_AGE = timedelta(hours=72)
-
-REASON_NO_FIX = "no published fix"
-REASON_VERSION_FAILED = "version compare failed"
-REASON_INSTALLED_MISSING = "installed_version missing"
-REASON_NOT_INSTALLED = "package not installed"
-
-_EPOCH_PREFIX = re.compile(r"^\d+:")
-
-
-def _scheme_for(distro_id: str, package_type: Optional[str]) -> Optional[str]:
-    if distro_id in _DEB_DISTROS:
-        return SCHEME_DEB
-    if distro_id in _RPM_DISTROS:
-        return SCHEME_RPM
-    return {"deb": SCHEME_DEB, "rpm": SCHEME_RPM}.get(package_type or "")
-
-
-def _compare_native(scheme: Optional[str], left: str, right: str) -> Optional[int]:
-    """Order two versions under the distro's own grammar; ``None`` when either
-    side does not parse. Without a known scheme the legacy numeric heuristic is
-    used so unrecognized distributions keep their previous behavior."""
-    if scheme is None:
-        return _compare_versions(left, right)
-    try:
-        return compare_versions(scheme, left, right)
-    except InvalidPackageVersion:
-        return None
-
-
-def _installed_revision(
-    scheme: Optional[str],
-    package: Package,
-    target: PatchAdvisoryFixedPackage,
-) -> Tuple[Optional[str], Optional[str]]:
-    """The installed revision to compare with ``target`` or a reason it cannot
-    be established.
-
-    * Source targets compare the recorded source version; a package whose
-      source mapping was never collected is unknown, not guessed.
-    * RPM revisions include the epoch. A fix that states an epoch cannot be
-      compared with an installed package whose epoch was never recorded.
-    """
-    if target.package_kind == "source":
-        if package.source_name is None:
-            return None, "source package mapping not recorded; rescan inventory"
-        version = package.source_version or package.installed_version
-    else:
-        version = package.installed_version
-    if not version:
-        return None, REASON_INSTALLED_MISSING
-    if scheme == SCHEME_RPM:
-        fixed_has_epoch = bool(
-            target.fixed_version and _EPOCH_PREFIX.match(target.fixed_version)
-        )
-        if fixed_has_epoch:
-            if package.epoch is None:
-                return None, "installed epoch not recorded; rescan inventory"
-            return f"{package.epoch}:{version}", None
-    return version, None
-
 
 def _classify(
     *,
@@ -1438,57 +1288,6 @@ def _classify(
     if cmp_result >= 0:
         return APPLICABILITY_STATE_FIXED, None
     return APPLICABILITY_STATE_APPLICABLE, None
-
-
-def _release_matches_alias(
-    distro_id: str, host_release: str, source_release: str
-) -> bool:
-    aliases = _RELEASE_ALIASES.get((distro_id, host_release))
-    if aliases and source_release in aliases:
-        return True
-    aliases = _RELEASE_ALIASES.get((distro_id, source_release))
-    return bool(aliases and host_release in aliases)
-
-
-def _release_affirmative(
-    distro_id: str, host_release: str, target_release: str
-) -> bool:
-    """Whether a target's release is an affirmative match for the host.
-
-    An exact or aliased release is. For RHEL the minor release must be the same
-    stream: a fix published for ``9.4`` says nothing about a ``9.2`` host, and a
-    host that reports only ``9`` cannot be matched to a minor stream. A target
-    with no minor (an operator import for the major release) applies to every
-    minor of that major.
-    """
-    if not host_release or not target_release:
-        return False
-    if host_release == target_release or _release_matches_alias(
-        distro_id, host_release, target_release
-    ):
-        return True
-    if distro_id == "rhel":
-        host_major, _, _host_minor = host_release.partition(".")
-        target_major, _, target_minor = target_release.partition(".")
-        return host_major == target_major and not target_minor
-    return False
-
-
-def host_release_matches(
-    distro_id: str, host_release: str, target_release: str
-) -> bool:
-    """Whether a host on ``host_release`` is affirmatively matched by a catalog
-    target for ``target_release``: the rule assessment itself applies."""
-    return _release_affirmative(distro_id, host_release, target_release)
-
-
-def _release_rank(distro_id: str, host_release: str, target_release: str) -> int:
-    """Exact (or aliased) release first, then a major-only operator target."""
-    if target_release == host_release or _release_matches_alias(
-        distro_id, host_release, target_release
-    ):
-        return 0
-    return 1
 
 
 def _vendor_evidence(
@@ -1629,20 +1428,6 @@ def _select_target(
     return usable[0], None
 
 
-def _catalog_coverage(db: Session) -> Set[Tuple[str, str]]:
-    """Every ``(distro_id, release)`` that has an active target in the catalog."""
-    return {
-        (row[0], row[1])
-        for row in db.query(
-            PatchAdvisoryFixedPackage.distro_id,
-            PatchAdvisoryFixedPackage.distro_release,
-        )
-        .join(PatchAdvisory, PatchAdvisory.id == PatchAdvisoryFixedPackage.advisory_id)
-        .filter(PatchAdvisory.withdrawn_at.is_(None))
-        .distinct()
-    }
-
-
 def _catalog_covers(db: Session, distro_id: str, host_release: str) -> bool:
     """Whether the catalog holds an active target for this distribution and a
     release the host affirmatively matches."""
@@ -1657,35 +1442,6 @@ def _catalog_covers(db: Session, distro_id: str, host_release: str) -> bool:
         .distinct()
     ]
     return any(_release_affirmative(distro_id, host_release, r) for r in releases)
-
-
-_HOST_ASSESSMENT_LOCK_NAMESPACE = 0x4148  # ASCII "AH"
-
-# Queue reasons that ask for part of a host's work. Coverage is a coverage-only
-# assessment; enrichment refreshes the CVE record evidence; the combined reason
-# is both. Every other reason (catalog, scope, import) is a full recompute of the
-# host and already includes both parts.
-COVERAGE_REASON = "coverage"
-ENRICHMENT_QUEUE_REASON = "enrichment"
-COVERAGE_AND_ENRICHMENT_REASON = "coverage+enrichment"
-_PARTIAL_REASONS = (
-    COVERAGE_REASON,
-    ENRICHMENT_QUEUE_REASON,
-    COVERAGE_AND_ENRICHMENT_REASON,
-)
-
-
-def _lock_host_assessment(db: Session, system_id: int) -> None:
-    """Serialize the computations of one host for the rest of the transaction.
-
-    A computation reads the catalog after it holds the lock and commits its rows
-    and assessment together, so a slower, older computation can never commit
-    over a newer one: whichever runs second reads the state the first left.
-    """
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, :sid)"),
-        {"ns": _HOST_ASSESSMENT_LOCK_NAMESPACE, "sid": system_id},
-    )
 
 
 def _record_host_assessment(
@@ -1759,6 +1515,265 @@ def _observe_findings(db: Session, system_id: int) -> None:
         )
 
 
+_RowKey = Tuple[int, str, str]
+
+
+def _installed_for_target(
+    target: PatchAdvisoryFixedPackage,
+    by_name: Dict[str, List[Package]],
+    by_source: Dict[str, List[Package]],
+) -> List[Package]:
+    """The installed packages a target speaks about. A source target also
+    reaches a package of that name whose source mapping was never recorded."""
+    if target.package_kind != "source":
+        return list(by_name.get(target.package_name, []))
+    installed = list(by_source.get(target.package_name, []))
+    installed += [
+        p for p in by_name.get(target.package_name, []) if p.source_name is None
+    ]
+    return installed
+
+
+def _evaluated_row(
+    advisory: PatchAdvisory,
+    targets: List[PatchAdvisoryFixedPackage],
+    pkg: Package,
+    distro_id: str,
+    host_release: str,
+) -> Dict[str, Any]:
+    """The desired finding for one advisory and one installed package."""
+    target, coverage_reason = _select_target(targets, pkg, distro_id, host_release)
+    if target is None:
+        return _row(
+            advisory,
+            None,
+            pkg,
+            APPLICABILITY_STATE_UNKNOWN,
+            coverage_reason,
+            None,
+            _installed_evidence(pkg, distro_id, host_release, None),
+            None,
+        )
+    scheme = _scheme_for(distro_id, pkg.package_type)
+    revision, why = _installed_revision(scheme, pkg, target)
+    vendor = _vendor_evidence(advisory, target, host_release)
+    if target.vendor_state == "not_affected":
+        state, reason = (
+            APPLICABILITY_STATE_NOT_APPLICABLE,
+            "vendor reports not affected",
+        )
+    elif revision is None:
+        state, reason = APPLICABILITY_STATE_UNKNOWN, why
+    else:
+        state, reason = _classify(
+            installed_version=revision,
+            required_version=target.fixed_version,
+            scheme=scheme,
+        )
+    return _row(
+        advisory,
+        target,
+        pkg,
+        state,
+        reason,
+        vendor,
+        _installed_evidence(pkg, distro_id, host_release, revision),
+        target.fixed_version,
+    )
+
+
+def _not_installed_row(
+    advisory: PatchAdvisory,
+    name: str,
+    target: PatchAdvisoryFixedPackage,
+    host_release: str,
+) -> Dict[str, Any]:
+    return {
+        "advisory_id": advisory.id,
+        "package_name": name,
+        "package_arch": "",
+        "fixed_package_id": target.id,
+        "installed_version": None,
+        "required_version": target.fixed_version,
+        "state": APPLICABILITY_STATE_NOT_APPLICABLE,
+        "reason": REASON_NOT_INSTALLED,
+        "evidence": {
+            "vendor": _vendor_evidence(advisory, target, host_release),
+            "installed": None,
+        },
+        "advisory_revision": advisory.source_revision,
+    }
+
+
+def _desired_rows(
+    db: Session, distro_id: str, host_release: str, packages: List[Package]
+) -> Dict[_RowKey, Dict[str, Any]]:
+    """The findings the catalog calls for, keyed ``(advisory, name, arch)``."""
+    by_name: Dict[str, List[Package]] = defaultdict(list)
+    by_source: Dict[str, List[Package]] = defaultdict(list)
+    for pkg in packages:
+        by_name[pkg.name].append(pkg)
+        if pkg.source_name:
+            by_source[pkg.source_name].append(pkg)
+
+    candidates = _candidate_targets(db, distro_id, set(by_name) | set(by_source))
+
+    # Group the release-matching targets by (advisory, installed package).
+    grouped: Dict[Tuple[int, int], List[PatchAdvisoryFixedPackage]] = defaultdict(list)
+    advisories: Dict[int, PatchAdvisory] = {}
+    pkg_by_id: Dict[int, Package] = {p.id: p for p in packages}
+    not_installed: Dict[Tuple[int, str], PatchAdvisoryFixedPackage] = {}
+    for target, advisory in candidates:
+        if not _release_matches(distro_id, host_release, target.distro_release):
+            continue
+        advisories[advisory.id] = advisory
+        installed = _installed_for_target(target, by_name, by_source)
+        if not installed:
+            not_installed.setdefault((advisory.id, target.package_name), target)
+            continue
+        for pkg in installed:
+            grouped[(advisory.id, pkg.id)].append(target)
+
+    desired: Dict[_RowKey, Dict[str, Any]] = {}
+    for (advisory_id, package_id), targets in grouped.items():
+        pkg = pkg_by_id[package_id]
+        desired[(advisory_id, pkg.name, pkg.architecture or "")] = _evaluated_row(
+            advisories[advisory_id], targets, pkg, distro_id, host_release
+        )
+
+    for (advisory_id, name), target in not_installed.items():
+        if target.package_kind == "source" or any(
+            k[0] == advisory_id and k[1] == name for k in desired
+        ):
+            continue
+        desired[(advisory_id, name, "")] = _not_installed_row(
+            advisories[advisory_id], name, target, host_release
+        )
+    return desired
+
+
+# The evaluated columns of a finding, rewritten together when any one changes.
+_EVALUATED_FIELDS = (
+    "fixed_package_id",
+    "installed_version",
+    "required_version",
+    "state",
+    "reason",
+    "evidence",
+    "advisory_revision",
+)
+
+
+def _finding_differs(
+    row: PatchAdvisoryHostApplicability, desired: Dict[str, Any]
+) -> bool:
+    return any(
+        (
+            _evidence_differs(row.evidence, desired[field])
+            if field == "evidence"
+            else getattr(row, field) != desired[field]
+        )
+        for field in _EVALUATED_FIELDS
+    )
+
+
+def _replace_host_rows(
+    db: Session,
+    system_id: int,
+    existing_rows: List[PatchAdvisoryHostApplicability],
+    desired: Dict[_RowKey, Dict[str, Any]],
+    now: datetime,
+) -> Tuple[int, int, int]:
+    """Make the host's stored findings equal ``desired`` without committing.
+    Returns ``(added, updated, removed)``."""
+    existing_map: Dict[_RowKey, PatchAdvisoryHostApplicability] = {
+        (row.advisory_id, row.package_name, row.package_arch or ""): row
+        for row in existing_rows
+    }
+    desired_keys = set(desired.keys())
+    existing_keys = set(existing_map.keys())
+
+    rows_added = 0
+    rows_updated = 0
+    rows_removed = 0
+
+    for key in existing_keys - desired_keys:
+        db.delete(existing_map[key])
+        rows_removed += 1
+
+    for key in desired_keys - existing_keys:
+        d = desired[key]
+        db.add(
+            PatchAdvisoryHostApplicability(
+                system_id=system_id,
+                advisory_id=d["advisory_id"],
+                package_name=d["package_name"],
+                package_arch=d["package_arch"],
+                evaluated_at=now,
+                **{field: d[field] for field in _EVALUATED_FIELDS},
+            )
+        )
+        rows_added += 1
+
+    for key in desired_keys & existing_keys:
+        d = desired[key]
+        row = existing_map[key]
+        if _finding_differs(row, d):
+            for field in _EVALUATED_FIELDS:
+                setattr(row, field, d[field])
+            row.evaluated_at = now
+            rows_updated += 1
+    return rows_added, rows_updated, rows_removed
+
+
+def _announce_applicability(
+    db: Session,
+    result: ApplicabilityResult,
+    *,
+    actor_user_id: Optional[int],
+    actor_username: Optional[str],
+    actor_ip: Optional[str],
+    emit_audit: bool,
+) -> None:
+    """Audit and fan out a real row delta, after its commit. A no-op recompute
+    does neither."""
+    if not result.changed:
+        return
+    if emit_audit:
+        _emit_applicable_recomputed(
+            system_id=result.system_id,
+            result=result,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+        )
+    _recompute_advisory_smart_groups(db)
+
+
+def _clear_unresolvable_host(
+    db: Session,
+    system_id: int,
+    existing_rows: List[PatchAdvisoryHostApplicability],
+) -> ApplicabilityResult:
+    """A host with no usable facts. Drop any stale applicability rows (the
+    host's distro/release may have become unknown since the last recompute) and
+    any recorded assessment, so operators see a clean slate and the host is not
+    counted as assessed."""
+    result = ApplicabilityResult(
+        system_id=system_id,
+        counts={s: 0 for s in VALID_APPLICABILITY_STATES},
+        host_facts_missing=True,
+    )
+    for row in existing_rows:
+        db.delete(row)
+    result.rows_removed = len(existing_rows)
+    db.query(PatchAdvisoryHostAssessment).filter(
+        PatchAdvisoryHostAssessment.system_id == system_id
+    ).delete(synchronize_session=False)
+    db.commit()
+    return result
+
+
 def _compute_host_applicability(
     db: Session,
     system_id: int,
@@ -1796,197 +1811,26 @@ def _compute_host_applicability(
         .filter(PatchAdvisoryHostApplicability.system_id == system_id)
         .all()
     )
+    announce = {
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+        "emit_audit": emit_audit,
+    }
 
     if facts is None or not facts.distro_id_facts or not facts.distro_release:
-        # Host has no usable facts. Drop any stale applicability rows
-        # (the host's distro/release may have become unknown since the
-        # last recompute) and any recorded assessment, so operators see a
-        # clean slate and the host is not counted as assessed.
-        result = ApplicabilityResult(
-            system_id=system_id,
-            counts={s: 0 for s in VALID_APPLICABILITY_STATES},
-            host_facts_missing=True,
-        )
-        for row in existing_rows:
-            db.delete(row)
-        result.rows_removed = len(existing_rows)
-        db.query(PatchAdvisoryHostAssessment).filter(
-            PatchAdvisoryHostAssessment.system_id == system_id
-        ).delete(synchronize_session=False)
-        db.commit()
-        # Audit only when there's a real delta. A host that was already
-        # unresolvable and stays unresolvable is a no-op.
-        if emit_audit and result.changed:
-            _emit_applicable_recomputed(
-                system_id=system_id,
-                result=result,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
-            )
-        if result.changed:
-            _recompute_advisory_smart_groups(db)
+        result = _clear_unresolvable_host(db, system_id, existing_rows)
+        _announce_applicability(db, result, **announce)
         return result
 
     distro_id = facts.distro_id_facts
     host_release = facts.distro_release
-
     packages = db.query(Package).filter(Package.system_id == system_id).all()
-    by_name: Dict[str, List[Package]] = defaultdict(list)
-    by_source: Dict[str, List[Package]] = defaultdict(list)
-    for pkg in packages:
-        by_name[pkg.name].append(pkg)
-        if pkg.source_name:
-            by_source[pkg.source_name].append(pkg)
-
-    candidates = _candidate_targets(db, distro_id, set(by_name) | set(by_source))
-
-    # Group the release-matching targets by (advisory, installed package).
-    grouped: Dict[Tuple[int, int], List[PatchAdvisoryFixedPackage]] = defaultdict(list)
-    advisories: Dict[int, PatchAdvisory] = {}
-    pkg_by_id: Dict[int, Package] = {p.id: p for p in packages}
-    not_installed: Dict[Tuple[int, str], PatchAdvisoryFixedPackage] = {}
-    for target, advisory in candidates:
-        if not _release_matches(distro_id, host_release, target.distro_release):
-            continue
-        advisories[advisory.id] = advisory
-        if target.package_kind == "source":
-            installed = list(by_source.get(target.package_name, []))
-            installed += [
-                p for p in by_name.get(target.package_name, []) if p.source_name is None
-            ]
-        else:
-            installed = list(by_name.get(target.package_name, []))
-        if not installed:
-            not_installed.setdefault((advisory.id, target.package_name), target)
-            continue
-        for pkg in installed:
-            grouped[(advisory.id, pkg.id)].append(target)
-
-    desired: Dict[Tuple[int, str, str], Dict[str, Any]] = {}
-    for (advisory_id, package_id), targets in grouped.items():
-        pkg = pkg_by_id[package_id]
-        advisory = advisories[advisory_id]
-        key = (advisory_id, pkg.name, pkg.architecture or "")
-        target, coverage_reason = _select_target(targets, pkg, distro_id, host_release)
-        if target is None:
-            desired[key] = _row(
-                advisory,
-                None,
-                pkg,
-                APPLICABILITY_STATE_UNKNOWN,
-                coverage_reason,
-                None,
-                _installed_evidence(pkg, distro_id, host_release, None),
-                None,
-            )
-            continue
-        scheme = _scheme_for(distro_id, pkg.package_type)
-        revision, why = _installed_revision(scheme, pkg, target)
-        vendor = _vendor_evidence(advisory, target, host_release)
-        if target.vendor_state == "not_affected":
-            state, reason = (
-                APPLICABILITY_STATE_NOT_APPLICABLE,
-                "vendor reports not affected",
-            )
-        elif revision is None:
-            state, reason = APPLICABILITY_STATE_UNKNOWN, why
-        else:
-            state, reason = _classify(
-                installed_version=revision,
-                required_version=target.fixed_version,
-                scheme=scheme,
-            )
-        desired[key] = _row(
-            advisory,
-            target,
-            pkg,
-            state,
-            reason,
-            vendor,
-            _installed_evidence(pkg, distro_id, host_release, revision),
-            target.fixed_version,
-        )
-
-    for (advisory_id, name), target in not_installed.items():
-        if target.package_kind == "source" or any(
-            k[0] == advisory_id and k[1] == name for k in desired
-        ):
-            continue
-        advisory = advisories[advisory_id]
-        desired[(advisory_id, name, "")] = {
-            "advisory_id": advisory_id,
-            "package_name": name,
-            "package_arch": "",
-            "fixed_package_id": target.id,
-            "installed_version": None,
-            "required_version": target.fixed_version,
-            "state": APPLICABILITY_STATE_NOT_APPLICABLE,
-            "reason": REASON_NOT_INSTALLED,
-            "evidence": {
-                "vendor": _vendor_evidence(advisory, target, host_release),
-                "installed": None,
-            },
-            "advisory_revision": advisory.source_revision,
-        }
-
-    existing_map: Dict[Tuple[int, str, str], PatchAdvisoryHostApplicability] = {
-        (row.advisory_id, row.package_name, row.package_arch or ""): row
-        for row in existing_rows
-    }
-    desired_keys = set(desired.keys())
-    existing_keys = set(existing_map.keys())
-
-    rows_added = 0
-    rows_updated = 0
-    rows_removed = 0
+    desired = _desired_rows(db, distro_id, host_release, packages)
     now = datetime.utcnow()
-
-    for key in existing_keys - desired_keys:
-        db.delete(existing_map[key])
-        rows_removed += 1
-
-    for key in desired_keys - existing_keys:
-        d = desired[key]
-        db.add(
-            PatchAdvisoryHostApplicability(
-                system_id=system_id,
-                advisory_id=d["advisory_id"],
-                fixed_package_id=d["fixed_package_id"],
-                package_name=d["package_name"],
-                package_arch=d["package_arch"],
-                installed_version=d["installed_version"],
-                required_version=d["required_version"],
-                state=d["state"],
-                reason=d["reason"],
-                evidence=d["evidence"],
-                advisory_revision=d["advisory_revision"],
-                evaluated_at=now,
-            )
-        )
-        rows_added += 1
-
-    for key in desired_keys & existing_keys:
-        d = desired[key]
-        row = existing_map[key]
-        if (
-            row.fixed_package_id != d["fixed_package_id"]
-            or row.installed_version != d["installed_version"]
-            or row.required_version != d["required_version"]
-            or row.state != d["state"]
-            or row.reason != d["reason"]
-            or _evidence_differs(row.evidence, d["evidence"])
-            or row.advisory_revision != d["advisory_revision"]
-        ):
-            row.fixed_package_id = d["fixed_package_id"]
-            row.installed_version = d["installed_version"]
-            row.required_version = d["required_version"]
-            row.state = d["state"]
-            row.reason = d["reason"]
-            row.evidence = d["evidence"]
-            row.advisory_revision = d["advisory_revision"]
-            row.evaluated_at = now
-            rows_updated += 1
+    rows_added, rows_updated, rows_removed = _replace_host_rows(
+        db, system_id, existing_rows, desired, now
+    )
 
     counts = {s: 0 for s in VALID_APPLICABILITY_STATES}
     for d in desired.values():
@@ -2011,17 +1855,7 @@ def _compute_host_applicability(
         counts=counts,
         now=now,
     )
-    if result.changed:
-        if emit_audit:
-            _emit_applicable_recomputed(
-                system_id=system_id,
-                result=result,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
-            )
-        _recompute_advisory_smart_groups(db)
-    # No-op recompute -> no audit and no smart-group recompute.
+    _announce_applicability(db, result, **announce)
     return result
 
 
@@ -2271,59 +2105,6 @@ def affected_system_ids(
     return recompute, coverage_only
 
 
-def enqueue_hosts(
-    db: Session, system_ids: Iterable[int], reason: str = "catalog"
-) -> int:
-    """Queue hosts for recomputation. Does not commit: the caller commits it
-    together with the change that made the recomputation necessary, so the work
-    is recorded if and only if the change is."""
-    ids = sorted(set(system_ids))
-    if not ids:
-        return 0
-    now = datetime.utcnow()
-    for start in range(0, len(ids), 1000):
-        chunk = ids[start : start + 1000]
-        stmt = pg_insert(PatchAdvisoryRecomputeQueue).values(
-            [
-                {
-                    "system_id": sid,
-                    "reason": reason,
-                    "generation": 1,
-                    "queued_at": now,
-                    "attempts": 0,
-                    "created_at": now,
-                    "updated_at": now,
-                }
-                for sid in chunk
-            ]
-        )
-        queue = PatchAdvisoryRecomputeQueue.__table__
-        # An already queued host gets a new generation, so a recompute that is
-        # running against the older catalog cannot acknowledge this work. A full
-        # reason (catalog, scope or import) replaces whatever is queued and is
-        # never narrowed by a partial one. Two different partial requests, in
-        # either arrival order, are kept together as both.
-        incoming, queued = stmt.excluded.reason, queue.c.reason
-        db.execute(
-            stmt.on_conflict_do_update(
-                index_elements=["system_id"],
-                set_={
-                    "generation": queue.c.generation + 1,
-                    "reason": case(
-                        (incoming.notin_(_PARTIAL_REASONS), incoming),
-                        (queued.notin_(_PARTIAL_REASONS), queued),
-                        (incoming == queued, queued),
-                        else_=COVERAGE_AND_ENRICHMENT_REASON,
-                    ),
-                    "attempts": 0,
-                    "last_error": None,
-                    "updated_at": now,
-                },
-            )
-        )
-    return len(ids)
-
-
 def enqueue_hosts_for_targets(
     db: Session,
     touched_targets: Iterable[Tuple[str, str, str]],
@@ -2493,144 +2274,6 @@ def list_host_advisories(
     )
 
 
-ELIGIBILITY_ELIGIBLE = "eligible"
-ELIGIBILITY_AWAITING_VENDOR_FIX = "awaiting_vendor_fix"
-ELIGIBILITY_REPOSITORY_BEHIND = "repository_behind"
-ELIGIBILITY_REPOSITORY_UNKNOWN = "repository_unknown"
-ELIGIBILITY_NOT_NEEDED = "not_needed"
-ELIGIBILITY_NOT_APPLICABLE = "not_applicable"
-ELIGIBILITY_UNKNOWN = "unknown"
-ELIGIBILITY_PENDING_REASSESSMENT = "pending_reassessment"
-
-
-def _iso(value: Optional[datetime]) -> Optional[str]:
-    return value.isoformat() + "Z" if value is not None else None
-
-
-def _repository_observation(
-    system: System, now: datetime
-) -> Tuple[str, Optional[str], Optional[datetime]]:
-    """``(state, reason, observed_at)`` for the host's available-updates
-    listing. Only a fresh, recent listing can say what the repositories
-    offer; anything else is unknown, never an assumed absence."""
-    state = system.update_listing_state
-    observed = system.update_listing_observed_at
-    if state is None or observed is None:
-        return "unknown", "no repository observation recorded", observed
-    if state != "fresh":
-        return "unknown", f"latest repository listing was {state}", observed
-    if now - observed > REPOSITORY_OBSERVATION_MAX_AGE:
-        hours = int(REPOSITORY_OBSERVATION_MAX_AGE.total_seconds() // 3600)
-        return "unknown", f"repository observation is older than {hours}h", observed
-    return "observed", None, observed
-
-
-def _eligibility(
-    row: PatchAdvisoryHostApplicability,
-    scheme: Optional[str],
-    repo: Dict[str, Any],
-) -> str:
-    if row.state == APPLICABILITY_STATE_FIXED:
-        return ELIGIBILITY_NOT_NEEDED
-    if row.state == APPLICABILITY_STATE_NOT_APPLICABLE:
-        return ELIGIBILITY_NOT_APPLICABLE
-    if row.state != APPLICABILITY_STATE_APPLICABLE:
-        return ELIGIBILITY_UNKNOWN
-    if row.required_version is None:
-        return ELIGIBILITY_AWAITING_VENDOR_FIX
-    if repo["state"] == "unknown":
-        return ELIGIBILITY_REPOSITORY_UNKNOWN
-    candidate = repo.get("candidate_version")
-    if not candidate:
-        return ELIGIBILITY_REPOSITORY_BEHIND
-    left, right = candidate, row.required_version
-    if scheme == SCHEME_RPM:
-        epoch = repo.get("candidate_epoch")
-        if _EPOCH_PREFIX.match(right):
-            # The candidate's own epoch decides; it is never borrowed from the
-            # installed package, so an unreported epoch cannot be compared.
-            if epoch is None:
-                return ELIGIBILITY_REPOSITORY_UNKNOWN
-            left = f"{epoch}:{left}"
-        elif _EPOCH_PREFIX.match(left):
-            left = _EPOCH_PREFIX.sub("", left, count=1)
-    result = _compare_native(scheme, left, right)
-    if result is None:
-        return ELIGIBILITY_REPOSITORY_UNKNOWN
-    return ELIGIBILITY_ELIGIBLE if result >= 0 else ELIGIBILITY_REPOSITORY_BEHIND
-
-
-def _candidate_evidence(
-    repo_state: str,
-    repo_reason: Optional[str],
-    repo_observed: Optional[datetime],
-    update: Optional[PackageUpdate],
-) -> Dict[str, Any]:
-    """The repository section for one installed package.
-
-    A candidate row counts only when the listing that produced it was verified
-    (``fresh``). A row left by a partial or cached scan, or by a scan that could
-    not vouch for it, is unknown rather than evidence either way.
-    """
-    out: Dict[str, Any] = {
-        "state": repo_state,
-        "reason": repo_reason,
-        "observed_at": _iso(repo_observed),
-        "candidate_version": None,
-        "candidate_epoch": None,
-        "candidate_arch": None,
-        "update_type": None,
-        "source": None,
-    }
-    if repo_state != "observed":
-        return out
-    if update is None:
-        out["state"] = "none"
-        return out
-    out["source"] = update.source
-    out["observed_at"] = _iso(update.observed_at) or out["observed_at"]
-    if update.listing_state != "fresh":
-        out["state"] = "unknown"
-        out["reason"] = (
-            "the candidate came from a listing that was "
-            f"{update.listing_state or 'not verified'}"
-        )
-        return out
-    out.update(
-        state="candidate",
-        candidate_version=update.available_version,
-        candidate_epoch=update.available_epoch,
-        candidate_arch=update.available_arch,
-        update_type=update.update_type,
-    )
-    return out
-
-
-def _vendor_observation_times(
-    db: Session, advisory_ids: Set[int]
-) -> Dict[int, Optional[datetime]]:
-    """When the vendor data behind each advisory was last observed.
-
-    A publisher advisory carries its own time: when a refresh that read its
-    statement committed it. That is not the feed's source-wide freshness, so a
-    partial incremental run that failed later still dates the statements it did
-    commit, and a later batch for other documents leaves it alone. An operator
-    import was observed when it was imported. An advisory no refresh has
-    committed has no observation time.
-    """
-    if not advisory_ids:
-        return {}
-    out: Dict[int, Optional[datetime]] = {}
-    for adv in db.query(
-        PatchAdvisory.id,
-        PatchAdvisory.origin,
-        PatchAdvisory.vendor_observed_at,
-        PatchAdvisory.updated_at,
-    ).filter(PatchAdvisory.id.in_(advisory_ids)):
-        out[adv.id] = adv.vendor_observed_at if adv.origin == "feed" else adv.updated_at
-    return out
-
-
 def current_target_versions(
     db: Session, advisory_ids: Iterable[int]
 ) -> Dict[int, Optional[str]]:
@@ -2684,6 +2327,71 @@ def superseded_reason(
     return None
 
 
+def _vendor_standing(
+    row: PatchAdvisoryHostApplicability,
+    advisory: Optional[PatchAdvisory],
+    current_targets: Dict[int, Optional[str]],
+    vendor_seen: Dict[int, Optional[datetime]],
+    scheme: Optional[str],
+    repo: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], str, Dict[str, Any]]:
+    """``(vendor section, eligibility, extra sections)`` for one finding."""
+    vendor = (row.evidence or {}).get("vendor")
+    pending = (
+        superseded_reason(row, advisory, current_targets)
+        if advisory is not None
+        else None
+    )
+    if pending is not None:
+        # The finding still describes the statement it was evaluated
+        # against, so its revision, fix and observation time are shown
+        # together as they were, marked superseded, and the statement now
+        # published is named separately with its own revision and time.
+        if vendor is not None:
+            vendor = {**vendor, "superseded": True}
+        current = {
+            "source_revision": advisory.source_revision,
+            "observed_at": _iso(advisory.vendor_observed_at),
+        }
+        return (
+            vendor,
+            ELIGIBILITY_PENDING_REASSESSMENT,
+            {"pending": {"reason": pending, "current": current}},
+        )
+    if vendor is not None:
+        # When Praxis last observed the vendor's statement: its own
+        # time, separate from the advisory revision, the installed
+        # package's observation and the repository listing's.
+        vendor = {**vendor, "observed_at": _iso(vendor_seen.get(row.advisory_id))}
+    return vendor, _eligibility(row, scheme, repo), {}
+
+
+def _installed_section(
+    row: PatchAdvisoryHostApplicability, package: Optional[Package]
+) -> Dict[str, Any]:
+    installed = dict((row.evidence or {}).get("installed") or {})
+    installed["observed_at"] = _iso(package.last_audited) if package else None
+    return installed
+
+
+def _evidence_scheme(
+    row: PatchAdvisoryHostApplicability,
+    host: Dict[str, Any],
+    package: Optional[Package],
+) -> Optional[str]:
+    stored_vendor = (row.evidence or {}).get("vendor") or {}
+    distro = stored_vendor.get("distro_id") or host["distro_id"] or ""
+    return _scheme_for(distro, package.package_type if package else None)
+
+
+def _host_section(facts: Optional[HostFacts]) -> Dict[str, Any]:
+    return {
+        "distro_id": facts.distro_id_facts if facts else None,
+        "release": facts.distro_release if facts else None,
+        "facts_collected_at": _iso(facts.collected_at) if facts else None,
+    }
+
+
 def build_host_evidence(
     db: Session,
     system_id: int,
@@ -2709,16 +2417,12 @@ def build_host_evidence(
         u.package_id: u
         for u in db.query(PackageUpdate).filter(PackageUpdate.system_id == system_id)
     }
-    repo_state, repo_reason, repo_observed = (
+    listing = (
         _repository_observation(system, now)
         if system is not None
         else ("unknown", "host not found", None)
     )
-    host = {
-        "distro_id": facts.distro_id_facts if facts else None,
-        "release": facts.distro_release if facts else None,
-        "facts_collected_at": _iso(facts.collected_at) if facts else None,
-    }
+    host = _host_section(facts)
     advisory_ids = {r.advisory_id for r in rows}
     vendor_seen = _vendor_observation_times(db, advisory_ids)
     advisories = {
@@ -2730,53 +2434,19 @@ def build_host_evidence(
     current_targets = current_target_versions(db, advisory_ids)
     out: Dict[int, Dict[str, Any]] = {}
     for row in rows:
-        stored = row.evidence or {}
         package = packages.get((row.package_name, row.package_arch or ""))
-        installed = dict(stored.get("installed") or {})
-        installed["observed_at"] = _iso(package.last_audited) if package else None
+        installed = _installed_section(row, package)
         repo = _candidate_evidence(
-            repo_state,
-            repo_reason,
-            repo_observed,
-            updates.get(package.id) if package is not None else None,
+            *listing, updates.get(package.id) if package is not None else None
         )
-        distro = (
-            (stored.get("vendor") or {}).get("distro_id") or host["distro_id"] or ""
+        vendor, eligibility, extra = _vendor_standing(
+            row,
+            advisories.get(row.advisory_id),
+            current_targets,
+            vendor_seen,
+            _evidence_scheme(row, host, package),
+            repo,
         )
-        scheme = _scheme_for(distro, package.package_type if package else None)
-        vendor = stored.get("vendor")
-        advisory = advisories.get(row.advisory_id)
-        pending = (
-            superseded_reason(row, advisory, current_targets)
-            if advisory is not None
-            else None
-        )
-        extra: Dict[str, Any] = {}
-        if pending is not None:
-            # The finding still describes the statement it was evaluated
-            # against, so its revision, fix and observation time are shown
-            # together as they were, marked superseded, and the statement now
-            # published is named separately with its own revision and time.
-            if vendor is not None:
-                vendor = {**vendor, "superseded": True}
-            extra["pending"] = {
-                "reason": pending,
-                "current": {
-                    "source_revision": advisory.source_revision,
-                    "observed_at": _iso(advisory.vendor_observed_at),
-                },
-            }
-            eligibility = ELIGIBILITY_PENDING_REASSESSMENT
-        else:
-            if vendor is not None:
-                # When Praxis last observed the vendor's statement: its own
-                # time, separate from the advisory revision, the installed
-                # package's observation and the repository listing's.
-                vendor = {
-                    **vendor,
-                    "observed_at": _iso(vendor_seen.get(row.advisory_id)),
-                }
-            eligibility = _eligibility(row, scheme, repo)
         out[row.id] = {
             "host": host,
             "vendor": vendor,
@@ -2803,42 +2473,6 @@ def get_last_assessment_at(
             PatchAdvisoryHostAssessment.system_id.in_(scope_system_ids)
         )
     return query.scalar()
-
-
-def assessed_system_ids(db: Session, host_ids: Set[int]) -> Set[int]:
-    """The hosts among ``host_ids`` that count as assessed.
-
-    Coverage is read from the catalog as it is now, so a release whose last
-    target was withdrawn stops counting at once, without waiting for every host
-    to be reassessed. Assessed means a completed assessment, made from a
-    completed package inventory, that found the catalog covering the host's
-    release, and that the catalog still covers. A host with only facts, one whose
-    assessment was made while its release was uncovered (even if the recompute
-    that would refresh it is still queued) and one never inventoried are not
-    counted.
-    """
-    if not host_ids:
-        return set()
-    covered_pairs = _catalog_coverage(db)
-    return {
-        row.system_id
-        for row in db.query(
-            PatchAdvisoryHostAssessment.system_id,
-            PatchAdvisoryHostAssessment.distro_id,
-            PatchAdvisoryHostAssessment.release,
-        ).filter(
-            PatchAdvisoryHostAssessment.system_id.in_(host_ids),
-            PatchAdvisoryHostAssessment.covered.is_(True),
-            PatchAdvisoryHostAssessment.inventory_at.isnot(None),
-        )
-        if row.distro_id
-        and row.release
-        and any(
-            distro == row.distro_id
-            and _release_affirmative(row.distro_id, row.release, target_release)
-            for distro, target_release in covered_pairs
-        )
-    }
 
 
 def assessment_summary(
