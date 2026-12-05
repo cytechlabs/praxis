@@ -29,6 +29,7 @@ import xml.parsers.expat as expat
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..advisory_evidence import RELEASE_ALIASES
 from ..package_version_compare import (
     SCHEME_DEB,
     InvalidPackageVersion,
@@ -36,7 +37,6 @@ from ..package_version_compare import (
     is_valid_version,
 )
 from ..patch_advisory_service import (
-    _RELEASE_ALIASES,
     ADVISORY_CLASS_SECURITY,
     DISTRO_FAMILY_DEBIAN,
     SOURCE_KIND_UBUNTU_USN,
@@ -105,7 +105,7 @@ _PLATFORM_VERSION = re.compile(r"\bUbuntu\s+(\d{2}\.\d{2})\b")
 def release_version(release: str) -> Optional[str]:
     """The ``YY.MM`` version for an Ubuntu codename, from the same alias table
     host releases are matched with."""
-    for alias in _RELEASE_ALIASES.get(("ubuntu", release), ()):
+    for alias in RELEASE_ALIASES.get(("ubuntu", release), ()):
         if re.fullmatch(r"\d{2}\.\d{2}", alias):
             return alias
     return None
@@ -156,14 +156,22 @@ class _OvalParser:
         self._text = []
         self._text_len = 0
         if name == "definition":
-            self.saw_definitions = True
-            self._patch = attrs.get("class") == "patch"
-            self._definition = _Definition() if self._patch else None
-            if self._patch and len(self.definitions) >= MAX_DEFINITIONS:
-                raise FeedParseError("OVAL document exceeds the definition limit")
+            self._start_definition(attrs)
         elif self._definition is not None:
             self._start_in_definition(name, attrs)
-        elif name == "dpkginfo_test":
+        else:
+            self._start_in_catalog(name, attrs)
+
+    def _start_definition(self, attrs: Dict[str, str]) -> None:
+        self.saw_definitions = True
+        self._patch = attrs.get("class") == "patch"
+        self._definition = _Definition() if self._patch else None
+        if self._patch and len(self.definitions) >= MAX_DEFINITIONS:
+            raise FeedParseError("OVAL document exceeds the definition limit")
+
+    def _start_in_catalog(self, name: str, attrs: Dict[str, str]) -> None:
+        """Elements of the test, object, state and variable sections."""
+        if name == "dpkginfo_test":
             self._test_id = attrs.get("id")
             self._test = {}
         elif self._test_id is not None and name in ("object", "state"):
@@ -220,13 +228,12 @@ class _OvalParser:
             self._finish_definition()
         elif self._definition is not None:
             self._end_in_definition(name, text)
-        elif name == "dpkginfo_test":
-            obj, state = self._test.get("object"), self._test.get("state")
-            if self._test_id and obj and state:
-                self._bounded_set(
-                    self.tests, self._test_id, {"object": obj, "state": state}
-                )
-            self._test_id = None
+        else:
+            self._end_in_catalog(name, text)
+
+    def _end_in_catalog(self, name: str, text: str) -> None:
+        if name == "dpkginfo_test":
+            self._finish_test()
         elif name == "dpkginfo_object":
             self._object_id = None
         elif name == "evr" and self._state_id is not None:
@@ -235,12 +242,23 @@ class _OvalParser:
         elif name == "dpkginfo_state":
             self._state_id = None
         elif name == "value" and self._variable_id is not None and text:
-            self._values += 1
-            if self._values > MAX_VARIABLE_VALUES:
-                raise FeedParseError("OVAL document exceeds the value limit")
-            self.variables[self._variable_id].append(text)
+            self._add_value(text)
         elif name == "constant_variable":
             self._variable_id = None
+
+    def _finish_test(self) -> None:
+        obj, state = self._test.get("object"), self._test.get("state")
+        if self._test_id and obj and state:
+            self._bounded_set(
+                self.tests, self._test_id, {"object": obj, "state": state}
+            )
+        self._test_id = None
+
+    def _add_value(self, text: str) -> None:
+        self._values += 1
+        if self._values > MAX_VARIABLE_VALUES:
+            raise FeedParseError("OVAL document exceeds the value limit")
+        self.variables[self._variable_id].append(text)
 
     def _end_in_definition(self, name: str, text: str) -> None:
         d = self._definition
@@ -360,6 +378,62 @@ def _definition_targets(
     ]
 
 
+def _merge_definition(
+    merged: Dict[str, Dict[str, Any]],
+    release: str,
+    definition: _Definition,
+    targets: List[Dict[str, Any]],
+) -> None:
+    """Fold one release's reading of a notice into the notice's single slot."""
+    slot = merged.setdefault(
+        definition.usn,
+        {"definition": definition, "targets": [], "releases": {}},
+    )
+    slot["targets"].extend(targets)
+    slot["releases"][release] = {
+        "platform": definition.platform,
+        "issued": definition.issued,
+        "packages": {t["package_name"]: t["fixed_version"] for t in targets},
+    }
+    # Prefer the first non-empty severity/description seen.
+    if not slot["definition"].description and definition.description:
+        slot["definition"].description = definition.description
+    for cve in definition.cves:
+        if cve not in slot["definition"].cves:
+            slot["definition"].cves.append(cve)
+
+
+def _revision(timestamps: Dict[str, Optional[str]]) -> Optional[str]:
+    parts = [f"{r}={timestamps[r]}" for r in sorted(timestamps) if timestamps[r]]
+    return ";".join(parts)[:128] or None
+
+
+def _notice_payload(
+    usn: str, slot: Dict[str, Any], revision: Optional[str]
+) -> CanonicalAdvisoryPayload:
+    d: _Definition = slot["definition"]
+    severity = "unknown" if d.severity.lower() in ("none", "") else d.severity
+    cves = clean_cve_ids(d.cves)
+    issued = parse_utc(d.issued)
+    return CanonicalAdvisoryPayload(
+        source_kind=SOURCE_KIND_UBUNTU_USN,
+        source_advisory_id=usn,
+        advisory_class=ADVISORY_CLASS_SECURITY,
+        severity=normalize_severity(severity),
+        title=(d.title or usn)[:512],
+        summary=bounded_text(d.description),
+        distro_family=DISTRO_FAMILY_DEBIAN,
+        published_at=issued,
+        source_updated_at=issued,
+        cve_ids=cves or None,
+        external_refs=[f"https://ubuntu.com/security/notices/{usn}"],
+        raw={"id": usn, "title": d.title, "releases": slot["releases"]},
+        fixed_packages=slot["targets"],
+        origin="feed",
+        source_revision=revision,
+    )
+
+
 def merge_releases(
     per_release: Dict[str, Tuple[List[_Definition], Dict[str, Dict[str, Any]]]],
     timestamps: Dict[str, Optional[str]],
@@ -375,51 +449,12 @@ def merge_releases(
                 skipped += 1
                 continue
             counts[release] += len(targets)
-            slot = merged.setdefault(
-                definition.usn,
-                {"definition": definition, "targets": [], "releases": {}},
-            )
-            slot["targets"].extend(targets)
-            slot["releases"][release] = {
-                "platform": definition.platform,
-                "issued": definition.issued,
-                "packages": {t["package_name"]: t["fixed_version"] for t in targets},
-            }
-            # Prefer the first non-empty severity/description seen.
-            if not slot["definition"].description and definition.description:
-                slot["definition"].description = definition.description
-            for cve in definition.cves:
-                if cve not in slot["definition"].cves:
-                    slot["definition"].cves.append(cve)
+            _merge_definition(merged, release, definition, targets)
 
-    revision_parts = [
-        f"{r}={timestamps[r]}" for r in sorted(timestamps) if timestamps[r]
-    ]
-    revision = ";".join(revision_parts)[:128] or None
+    revision = _revision(timestamps)
     advisories: List[CanonicalAdvisoryPayload] = []
     for usn in sorted(merged):
-        slot = merged[usn]
-        d: _Definition = slot["definition"]
-        severity = "unknown" if d.severity.lower() in ("none", "") else d.severity
-        cves = clean_cve_ids(d.cves)
-        issued = parse_utc(d.issued)
-        payload = CanonicalAdvisoryPayload(
-            source_kind=SOURCE_KIND_UBUNTU_USN,
-            source_advisory_id=usn,
-            advisory_class=ADVISORY_CLASS_SECURITY,
-            severity=normalize_severity(severity),
-            title=(d.title or usn)[:512],
-            summary=bounded_text(d.description),
-            distro_family=DISTRO_FAMILY_DEBIAN,
-            published_at=issued,
-            source_updated_at=issued,
-            cve_ids=cves or None,
-            external_refs=[f"https://ubuntu.com/security/notices/{usn}"],
-            raw={"id": usn, "title": d.title, "releases": slot["releases"]},
-            fixed_packages=slot["targets"],
-            origin="feed",
-            source_revision=revision,
-        )
+        payload = _notice_payload(usn, merged[usn], revision)
         try:
             _validate_payload(payload)
         except PatchAdvisoryError:
@@ -433,93 +468,103 @@ def _release_url(base: str, release: str) -> str:
     return f"{base.rstrip('/')}/com.ubuntu.{release}.usn.oval.xml.bz2"
 
 
-def build_plan(
-    fetcher: Fetcher,
-    scope: Dict[str, Any],
-    validators: Dict[str, Dict[str, str]],
-) -> FeedPlan:
+def _configured_releases(scope: Dict[str, Any]) -> List[str]:
     releases = [str(r) for r in (scope.get("releases") or DEFAULT_RELEASES)]
     for release in releases:
         if not _RELEASE_RE.match(release):
             raise FeedParseError("configured Ubuntu release name is not valid")
         if release_version(release) is None:
             raise FeedParseError(f"{release} is not a recognized Ubuntu release")
+    return releases
+
+
+def _configured_base(scope: Dict[str, Any]) -> str:
     base = str((scope.get("options") or {}).get("base_url") or DEFAULT_BASE_URL)
     if not _URL_RE.match(base):
         raise FeedParseError("configured Ubuntu OVAL URL is not valid")
+    return base
 
-    new_validators: Dict[str, Dict[str, str]] = {}
-    parsed: Dict[str, Tuple[List[_Definition], Dict[str, Dict[str, Any]]]] = {}
-    timestamps: Dict[str, Optional[str]] = {}
-    mismatches: Dict[str, int] = {}
-    unchanged_releases: List[str] = []
-    transferred = 0
-    decoded_total = 0
 
-    def load(release: str, conditional: bool) -> bool:
-        """Fetch and parse one release, keeping only its compact result. The
-        decoded body is released before the next release is fetched, so peak
-        memory is one file, never the sum of all of them."""
-        nonlocal transferred, decoded_total
-        url = _release_url(base, release)
-        result = fetcher.get(
+class _ReleaseLoader:
+    """Fetches and parses release files one at a time, keeping only their
+    compact results. Each decoded body is local to one ``load`` call, so it is
+    released before the next release is fetched and peak memory is one file,
+    never the sum of all of them."""
+
+    def __init__(
+        self, fetcher: Fetcher, base: str, validators: Dict[str, Dict[str, str]]
+    ) -> None:
+        self._fetcher = fetcher
+        self._base = base
+        self._validators = validators
+        self.validators: Dict[str, Dict[str, str]] = {}
+        self.parsed: Dict[str, Tuple[List[_Definition], Dict[str, Dict[str, Any]]]] = {}
+        self.timestamps: Dict[str, Optional[str]] = {}
+        self.mismatches: Dict[str, int] = {}
+        self.transferred = 0
+        self._decoded_total = 0
+
+    def load(self, release: str, conditional: bool) -> bool:
+        """Read one release. ``False`` when the publisher reports it unchanged."""
+        url = _release_url(self._base, release)
+        result = self._fetcher.get(
             url,
             max_transfer_bytes=MAX_OVAL_TRANSFER_BYTES,
             max_decoded_bytes=MAX_OVAL_DECODED_BYTES,
             decode="bz2",
-            validators=validators.get(url) if conditional else None,
+            validators=self._validators.get(url) if conditional else None,
         )
         if result.not_modified:
-            new_validators[url] = validators.get(url, {})
+            self.validators[url] = self._validators.get(url, {})
             return False
-        new_validators[url] = result.validators()
-        transferred += result.transferred_bytes
-        decoded_total += result.decoded_bytes
-        if decoded_total > MAX_OVAL_AGGREGATE_DECODED_BYTES:
+        self.validators[url] = result.validators()
+        self.transferred += result.transferred_bytes
+        self._decoded_total += result.decoded_bytes
+        if self._decoded_total > MAX_OVAL_AGGREGATE_DECODED_BYTES:
             raise FeedParseError("OVAL releases together exceed the size limit")
         definitions, tests, stamp, skipped = parse_oval(result.body or b"", release)
-        del result
-        parsed[release] = (definitions, tests)
-        timestamps[release] = stamp
-        mismatches[release] = skipped
+        self.parsed[release] = (definitions, tests)
+        self.timestamps[release] = stamp
+        self.mismatches[release] = skipped
         return True
 
-    for release in releases:
-        if not load(release, conditional=True):
-            unchanged_releases.append(release)
+
+def build_plan(
+    fetcher: Fetcher,
+    scope: Dict[str, Any],
+    validators: Dict[str, Dict[str, str]],
+) -> FeedPlan:
+    releases = _configured_releases(scope)
+    loader = _ReleaseLoader(fetcher, _configured_base(scope), validators)
+    unchanged_releases = [r for r in releases if not loader.load(r, conditional=True)]
     if len(unchanged_releases) == len(releases):
-        return FeedPlan(unchanged=True, validators=new_validators)
+        return FeedPlan(unchanged=True, validators=loader.validators)
 
     # At least one release changed: rebuild the whole catalog so the merged
     # advisories and the withdrawal comparison stay consistent. Releases the
     # publisher reported unchanged are fetched again without validators.
     for release in unchanged_releases:
-        load(release, conditional=False)
+        loader.load(release, conditional=False)
 
+    timestamps = loader.timestamps
     advisories, skipped, counts = merge_releases(
-        {r: parsed[r] for r in releases}, {r: timestamps[r] for r in releases}
+        {r: loader.parsed[r] for r in releases}, {r: timestamps[r] for r in releases}
     )
     stamps = [parse_utc(t) for t in timestamps.values() if t]
     newest: Optional[datetime] = max(stamps) if stamps else None
-    revision = (
-        ";".join(f"{r}={timestamps[r]}" for r in sorted(timestamps) if timestamps[r])[
-            :128
-        ]
-        or None
-    )
     return FeedPlan(
         complete=True,
         batches=iter([FeedBatch(advisories=advisories, skipped=skipped)]),
         source_timestamp=newest,
-        revision=revision,
-        validators=new_validators,
+        revision=_revision(timestamps),
+        validators=loader.validators,
         # Kernel notices are modelled by the publisher as running-kernel checks
         # rather than package versions, so they have no package target and are
         # counted here instead of being guessed at.
         coverage={
             "releases": counts,
             "unmapped_definitions": skipped,
-            "platform_mismatch": sum(mismatches.values()),
+            "platform_mismatch": sum(loader.mismatches.values()),
         },
-        bytes_fetched=transferred,
+        bytes_fetched=loader.transferred,
     )

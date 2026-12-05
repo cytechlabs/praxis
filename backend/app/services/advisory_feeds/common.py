@@ -8,8 +8,9 @@ import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import SplitResult, urlsplit
 
-from ..patch_advisory_service import CanonicalAdvisoryPayload
+from ..advisory_payload import CanonicalAdvisoryPayload
 
 OFFLINE_ENV = "ADVISORY_FEEDS_OFFLINE"
 ALLOW_PRIVATE_ENV = "ADVISORY_FEED_ALLOW_PRIVATE_TARGETS"
@@ -176,16 +177,8 @@ def parse_utc(value: Any) -> Optional[datetime]:
     return parsed
 
 
-def validate_base_url(value: Any) -> str:
-    """A mirror or publisher base URL that is safe to store, log and audit.
-
-    Rejected before it is persisted: anything but ``https`` (``http`` only when
-    private targets were explicitly opted in), credentials in the URL, a query
-    string (which can carry tokens) and a fragment. Raises ``ValueError`` with
-    text that never repeats the rejected value.
-    """
-    from urllib.parse import urlsplit
-
+def _split_base_url(value: Any) -> SplitResult:
+    """``value`` parsed, once it is short printable ASCII with a usable port."""
     if not isinstance(value, str) or not value or len(value) > 300:
         raise ValueError("base_url must be a short URL string")
     if any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
@@ -195,14 +188,19 @@ def validate_base_url(value: Any) -> str:
         _ = parts.port
     except ValueError as exc:
         raise ValueError("base_url is not a valid URL") from exc
-    if parts.scheme == "https":
-        pass
-    elif parts.scheme == "http" and allow_private_targets():
-        pass
-    else:
+    return parts
+
+
+def _require_allowed_endpoint(parts: SplitResult) -> None:
+    if not (
+        parts.scheme == "https" or (parts.scheme == "http" and allow_private_targets())
+    ):
         raise ValueError("base_url must be an https:// URL")
     if not parts.hostname:
         raise ValueError("base_url must include a host")
+
+
+def _reject_secret_bearing_parts(value: str, parts: SplitResult) -> None:
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise ValueError(
             "base_url must not contain credentials; authenticated mirrors are not supported"
@@ -211,4 +209,17 @@ def validate_base_url(value: Any) -> str:
         raise ValueError("base_url must not contain a query string")
     if parts.fragment or "#" in value:
         raise ValueError("base_url must not contain a fragment")
+
+
+def validate_base_url(value: Any) -> str:
+    """A mirror or publisher base URL that is safe to store, log and audit.
+
+    Rejected before it is persisted: anything but ``https`` (``http`` only when
+    private targets were explicitly opted in), credentials in the URL, a query
+    string (which can carry tokens) and a fragment. Raises ``ValueError`` with
+    text that never repeats the rejected value.
+    """
+    parts = _split_base_url(value)
+    _require_allowed_endpoint(parts)
+    _reject_secret_bearing_parts(value, parts)
     return value.rstrip("/")

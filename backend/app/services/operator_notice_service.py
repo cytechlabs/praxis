@@ -230,6 +230,52 @@ def _feed_text(payload: Dict[str, Any], hosts: int, wide: bool) -> Tuple[str, st
     )
 
 
+def _visible_hosts(
+    db: Session, notice_ids: List[int], scope: Optional[Set[int]]
+) -> Tuple[Dict[int, Dict[str, Set[int]]], Dict[int, Set[int]]]:
+    """The hosts of each notice that are in ``scope`` (``None`` is tenant-wide,
+    which must not be passed empty): per finding key, and altogether."""
+    query = (
+        db.query(
+            OperatorNoticeHost.notice_id,
+            OperatorNoticeHost.finding_key,
+            OperatorNoticeHost.system_id,
+        )
+        .join(System, System.id == OperatorNoticeHost.system_id)
+        .filter(
+            OperatorNoticeHost.notice_id.in_(notice_ids),
+            System.status != "Decommissioned",
+        )
+    )
+    if scope is not None:
+        query = query.filter(OperatorNoticeHost.system_id.in_(scope))
+    by_cve: Dict[int, Dict[str, Set[int]]] = defaultdict(lambda: defaultdict(set))
+    systems: Dict[int, Set[int]] = defaultdict(set)
+    for notice_id, key, system_id in query:
+        by_cve[notice_id][key].add(system_id)
+        systems[notice_id].add(system_id)
+    return by_cve, systems
+
+
+def _projected_text(
+    notice: OperatorNotice,
+    scoped: bool,
+    cve_hosts: Dict[str, Set[int]],
+    host_ids: Set[int],
+) -> Optional[Tuple[str, str]]:
+    """One notice's title and message over the viewer's visible hosts."""
+    payload = notice.payload or {}
+    if notice.kind == KIND_FEED:
+        seen = len(host_ids)
+        if scoped and not seen:
+            return None
+        return _feed_text(payload, seen, not scoped)
+    counts = {k: len(v) for k, v in cve_hosts.items()}
+    if not counts:
+        return None
+    return _cve_text(payload.get("heading") or "CVE change", counts, len(host_ids))
+
+
 def project(
     db: Session,
     user: User,
@@ -248,50 +294,22 @@ def project(
         n.id: n
         for n in db.query(OperatorNotice).filter(OperatorNotice.id.in_(notice_ids))
     }
-    query = (
-        db.query(
-            OperatorNoticeHost.notice_id,
-            OperatorNoticeHost.finding_key,
-            OperatorNoticeHost.system_id,
-        )
-        .join(System, System.id == OperatorNoticeHost.system_id)
-        .filter(
-            OperatorNoticeHost.notice_id.in_(notice_ids),
-            System.status != "Decommissioned",
-        )
-    )
-    if scope is not None:
-        if not scope:
-            return {n.id: None for n in backed}
-        query = query.filter(OperatorNoticeHost.system_id.in_(scope))
-    by_cve: Dict[int, Dict[str, Set[int]]] = defaultdict(lambda: defaultdict(set))
-    systems: Dict[int, Set[int]] = defaultdict(set)
-    for notice_id, key, system_id in query:
-        by_cve[notice_id][key].add(system_id)
-        systems[notice_id].add(system_id)
+    if scope is not None and not scope:
+        return {n.id: None for n in backed}
+    by_cve, systems = _visible_hosts(db, notice_ids, scope)
     out: Dict[int, Optional[Tuple[str, str]]] = {}
     for n in backed:
         notice = notices.get(n.notice_id)
-        if notice is None:
-            out[n.id] = None
-            continue
-        payload = notice.payload or {}
-        if notice.kind == KIND_FEED:
-            seen = len(systems.get(notice.id, ()))
-            if scope is not None and not seen:
-                out[n.id] = None
-            else:
-                out[n.id] = _feed_text(payload, seen, scope is None)
-            continue
-        counts = {k: len(v) for k, v in by_cve.get(notice.id, {}).items()}
-        if not counts:
-            out[n.id] = None
-        else:
-            out[n.id] = _cve_text(
-                payload.get("heading") or "CVE change",
-                counts,
-                len(systems.get(notice.id, ())),
+        out[n.id] = (
+            None
+            if notice is None
+            else _projected_text(
+                notice,
+                scope is not None,
+                by_cve.get(notice.id, {}),
+                systems.get(notice.id, set()),
             )
+        )
     return out
 
 
@@ -519,6 +537,75 @@ def _fresh(db: Session, model: Any, row_id: int) -> Any:
     return db.query(model).filter(model.id == row_id).populate_existing().one_or_none()
 
 
+def _linked_history(
+    db: Session,
+    delivery: OperatorNoticeDelivery,
+    config: AlertConfig,
+    event_type: str,
+    alert: Dict[str, Any],
+    token: str,
+) -> Tuple[bool, Optional[AlertHistory]]:
+    """``(claim_held, record)``: the channel's record of this delivery, created
+    and linked when missing. ``claim_held`` is false only when the claim was lost
+    while linking it."""
+    history = (
+        _fresh(db, AlertHistory, delivery.alert_history_id)
+        if delivery.alert_history_id
+        else None
+    )
+    if history is not None:
+        return True, history
+    # The channel's record and its link from the delivery commit together,
+    # so a crash can never leave a record the delivery does not know of, and
+    # a worker that lost its claim leaves no record behind.
+    history = queue_delivery(
+        db,
+        config,
+        event_type,
+        alert["title"],
+        alert["message"],
+        alert.get("severity", "info"),
+        commit=False,
+    )
+    if not _finish(db, delivery.id, token, alert_history_id=history.id):
+        return False, None
+    return True, _fresh(db, AlertHistory, history.id)
+
+
+def _attempt_once(
+    db: Session,
+    delivery_id: int,
+    token: str,
+    history: AlertHistory,
+    config: AlertConfig,
+) -> bool:
+    """Make the channel record's single attempt if it is still owed; ``False``
+    when the claim was lost before the send could be started."""
+    # The channel's own record is attempted once, here; after that its sweeper
+    # owns retries, so a crash after the attempt must not send again.
+    if history.last_attempted_at is None and history.status == "pending":
+        # The send happens only under a lease taken afresh now, and is recorded
+        # as started before it is made.
+        if not _begin_send(db, delivery_id, token, history.id):
+            return False
+        attempt_delivery(db, history, config)
+    elif history.status == "pending":
+        # A previous owner began this send and never recorded how it ended. Its
+        # outcome is unknown, so it goes to the channel's own retry rather than
+        # being assumed sent or forgotten; nothing is sent from here.
+        db.execute(
+            sql_update(AlertHistory)
+            .where(AlertHistory.id == history.id, AlertHistory.status == "pending")
+            .values(
+                status="failed",
+                next_retry_at=datetime.utcnow(),
+                error_message="delivery outcome unknown",
+            )
+            .execution_options(synchronize_session=False)
+        )
+    return True
+
+
 def _deliver_one(
     db: Session, delivery_id: int, notice_id: int, config_id: int, token: str
 ) -> str:
@@ -540,49 +627,11 @@ def _deliver_one(
         or delivery.state != "in_flight"
     ):
         return "lost"
-    history = (
-        _fresh(db, AlertHistory, delivery.alert_history_id)
-        if delivery.alert_history_id
-        else None
+    held, history = _linked_history(
+        db, delivery, config, notice.event_type, alert, token
     )
-    if history is None:
-        # The channel's record and its link from the delivery commit together,
-        # so a crash can never leave a record the delivery does not know of, and
-        # a worker that lost its claim leaves no record behind.
-        history = queue_delivery(
-            db,
-            config,
-            notice.event_type,
-            alert["title"],
-            alert["message"],
-            alert.get("severity", "info"),
-            commit=False,
-        )
-        if not _finish(db, delivery_id, token, alert_history_id=history.id):
-            return "lost"
-        history = _fresh(db, AlertHistory, history.id)
-    # The channel's own record is attempted once, here; after that its sweeper
-    # owns retries, so a crash after the attempt must not send again.
-    if history.last_attempted_at is None and history.status == "pending":
-        # The send happens only under a lease taken afresh now, and is recorded
-        # as started before it is made.
-        if not _begin_send(db, delivery_id, token, history.id):
-            return "lost"
-        attempt_delivery(db, history, config)
-    elif history.status == "pending":
-        # A previous owner began this send and never recorded how it ended. Its
-        # outcome is unknown, so it goes to the channel's own retry rather than
-        # being assumed sent or forgotten; nothing is sent from here.
-        db.execute(
-            sql_update(AlertHistory)
-            .where(AlertHistory.id == history.id, AlertHistory.status == "pending")
-            .values(
-                status="failed",
-                next_retry_at=datetime.utcnow(),
-                error_message="delivery outcome unknown",
-            )
-            .execution_options(synchronize_session=False)
-        )
+    if not held or not _attempt_once(db, delivery_id, token, history, config):
+        return "lost"
     done = _finish(db, delivery_id, token, state="handed_off", last_error=None)
     return "handed_off" if done else "lost"
 

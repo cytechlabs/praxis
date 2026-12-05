@@ -55,7 +55,9 @@ from ..db.models import (
     PatchAdvisoryFixedPackage,
     PatchAdvisoryHostApplicability,
 )
+from .advisory_evidence import release_matches, scheme_for
 from .advisory_feeds.common import clean_cve_ids
+from .advisory_queue import enqueue_hosts, lock_host_assessment
 from .cve_version_ranges import (
     STATE_IN_RANGE,
     STATE_OUT_OF_RANGE,
@@ -143,8 +145,6 @@ def hosts_for_keys(db: Session, keys: Iterable[str]) -> Set[int]:
 def enqueue_hosts_for_keys(db: Session, keys: Iterable[str]) -> int:
     """Queue the hosts a record change concerns. Does not commit: the caller
     commits it with the change, so the work is recorded if and only if it is."""
-    from .patch_advisory_service import enqueue_hosts
-
     return enqueue_hosts(db, hosts_for_keys(db, keys), ENRICHMENT_REASON)
 
 
@@ -166,9 +166,7 @@ class CveMatchResult:
 
 
 def _host_scheme(distro_id: str, package: Package) -> Optional[str]:
-    from .patch_advisory_service import _scheme_for
-
-    return _scheme_for(distro_id or "", package.package_type) or (
+    return scheme_for(distro_id or "", package.package_type) or (
         scheme_for_package_family(package.package_type)
     )
 
@@ -381,6 +379,61 @@ def _release_agrees(distro: str, want: str, release: str) -> Optional[bool]:
     return None
 
 
+@dataclasses.dataclass
+class _Qualifiers:
+    """What the tokens of one platform statement ask of a host."""
+
+    verdicts: List[Optional[bool]] = dataclasses.field(default_factory=list)
+    distros: List[str] = dataclasses.field(default_factory=list)
+    versions: List[str] = dataclasses.field(default_factory=list)
+
+
+def _qualifiers(tokens: List[str], arch: Optional[str]) -> Optional[_Qualifiers]:
+    """Sort a statement's tokens, judging the architecture ones against the
+    host; ``None`` when a token cannot be interpreted."""
+    host_arch = _host_arch(arch)
+    found = _Qualifiers()
+    for token in tokens:
+        if token in _NEUTRAL:
+            continue
+        if token in _DISTRO_CANON:
+            found.distros.append(_DISTRO_CANON[token])
+        elif token in _ARCH_CANON:
+            canon = _ARCH_CANON[token]
+            found.verdicts.append(None if host_arch is None else host_arch == canon)
+        elif token.startswith("bits") and token[4:] in ("32", "64"):
+            bits = _ARCH_BITS.get(host_arch or "")
+            found.verdicts.append(None if bits is None else bits == int(token[4:]))
+        elif _VERSION_TOKEN.match(token):
+            found.versions.append(token)
+        else:
+            return None
+    return found
+
+
+def _version_verdicts(
+    distros: List[str], versions: List[str], host_distro: Optional[str], release: str
+) -> List[Optional[bool]]:
+    """Whether the stated releases cover the host. A release number means
+    something only beside exactly one distribution."""
+    if not versions:
+        return []
+    if len(distros) != 1:
+        return [None]
+    same = _distro_agrees(distros[0], host_distro)
+    if same is not True:
+        return [same]
+    return [_release_agrees(distros[0], v, release) for v in versions]
+
+
+def _non_linux_applies(tokens: List[str]) -> Optional[bool]:
+    # One statement that names both a non-Linux system and a Linux one
+    # ("Windows and Linux", "Windows/Linux") does not say which it limits.
+    if any(token in _LINUX_WORDS or token in _DISTRO_CANON for token in tokens):
+        return None
+    return False
+
+
 def _platform_applies(
     platform: str, distro_id: str, release: str, arch: Optional[str]
 ) -> Optional[bool]:
@@ -393,44 +446,16 @@ def _platform_applies(
     if not tokens:
         return None
     if any(token in _NON_LINUX for token in tokens):
-        # One statement that names both a non-Linux system and a Linux one
-        # ("Windows and Linux", "Windows/Linux") does not say which it limits.
-        if any(token in _LINUX_WORDS or token in _DISTRO_CANON for token in tokens):
-            return None
-        return False
+        return _non_linux_applies(tokens)
+    found = _qualifiers(tokens, arch)
+    if found is None:
+        return None
     host_distro = _host_distro(distro_id)
-    host_arch = _host_arch(arch)
-    verdicts: List[Optional[bool]] = []
-    wanted_distros: List[str] = []
-    versions: List[str] = []
-    for token in tokens:
-        if token in _NEUTRAL:
-            continue
-        if token in _DISTRO_CANON:
-            wanted_distros.append(_DISTRO_CANON[token])
-        elif token in _ARCH_CANON:
-            canon = _ARCH_CANON[token]
-            verdicts.append(None if host_arch is None else host_arch == canon)
-        elif token.startswith("bits") and token[4:] in ("32", "64"):
-            bits = _ARCH_BITS.get(host_arch or "")
-            verdicts.append(None if bits is None else bits == int(token[4:]))
-        elif _VERSION_TOKEN.match(token):
-            versions.append(token)
-        else:
-            return None
-    for want in wanted_distros:
-        verdicts.append(_distro_agrees(want, host_distro))
-    if versions:
-        if len(wanted_distros) != 1:
-            verdicts.append(None)
-        else:
-            same = _distro_agrees(wanted_distros[0], host_distro)
-            if same is True:
-                verdicts.extend(
-                    _release_agrees(wanted_distros[0], v, release) for v in versions
-                )
-            else:
-                verdicts.append(same)
+    verdicts = found.verdicts
+    verdicts.extend(_distro_agrees(want, host_distro) for want in found.distros)
+    verdicts.extend(
+        _version_verdicts(found.distros, found.versions, host_distro, release)
+    )
     if False in verdicts:
         return False
     return None if None in verdicts else True
@@ -524,13 +549,10 @@ def _verdicts(
     return out
 
 
-def _stale_reasons(
+def _build_reasons(
     verdict: Dict[str, Any], package: Package, distro_id: str, release: str
 ) -> List[str]:
-    """Why a vendor verdict no longer describes this installed build, or ``[]``.
-
-    A verdict decides only for the build it was made for, against the advisory's
-    current statement for the host's release."""
+    """Why the verdict was made about a different build or host."""
     reasons: List[str] = []
     if (verdict["row_revision"] or None) != (verdict["advisory_revision"] or None):
         reasons.append("the advisory was revised after the verdict was made")
@@ -548,38 +570,131 @@ def _stale_reasons(
         "evaluated_release"
     ] not in (None, release):
         reasons.append("the host's distribution or release changed since the verdict")
+    return reasons
+
+
+def _target_is_for_host(
+    verdict: Dict[str, Any], package: Package, distro_id: str, release: str
+) -> bool:
+    target = verdict["target"]
+    # A source target names the source package the vendor tracks.
+    named = package.source_name if target["package_kind"] == "source" else package.name
+    return not (
+        target["advisory_id"] != verdict["advisory_id"]
+        or target["distro_id"] != distro_id
+        or not release_matches(distro_id, release, target["release"])
+        or target["package_name"] != named
+    )
+
+
+def _source_build_changed(verdict: Dict[str, Any], package: Package) -> bool:
+    return (verdict["evaluated_source_name"] or None) != (
+        package.source_name or None
+    ) or (verdict["evaluated_source_version"] or None) != (
+        package.source_version or None
+    )
+
+
+def _target_reason(
+    verdict: Dict[str, Any], package: Package, distro_id: str, release: str
+) -> Optional[str]:
+    """Why the advisory's current target no longer supports the verdict."""
     target = verdict["target"]
     if target is None:
-        reasons.append("the advisory no longer carries the target the verdict used")
-    else:
-        from .patch_advisory_service import _release_matches
+        return "the advisory no longer carries the target the verdict used"
+    if not _target_is_for_host(verdict, package, distro_id, release):
+        return "the advisory's target is not for this host's release"
+    if (target["fixed_version"] or None) != (verdict["required_version"] or None):
+        return "the advisory's fixed version changed since the verdict"
+    if target["arch"] and target["arch"] != (package.architecture or ""):
+        return "the advisory's target is for a different architecture"
+    # A source target is compared on the source version, which can change
+    # (across the vendor's fix) while the binary identity stays the same.
+    if target["package_kind"] == "source" and _source_build_changed(verdict, package):
+        return "the verdict was made for a different source package version"
+    return None
 
-        # A source target names the source package the vendor tracks.
-        named = (
-            package.source_name if target["package_kind"] == "source" else package.name
-        )
-        if (
-            target["advisory_id"] != verdict["advisory_id"]
-            or target["distro_id"] != distro_id
-            or not _release_matches(distro_id, release, target["release"])
-            or target["package_name"] != named
-        ):
-            reasons.append("the advisory's target is not for this host's release")
-        elif (target["fixed_version"] or None) != (verdict["required_version"] or None):
-            reasons.append("the advisory's fixed version changed since the verdict")
-        elif target["arch"] and target["arch"] != (package.architecture or ""):
-            reasons.append("the advisory's target is for a different architecture")
-        elif target["package_kind"] == "source" and (
-            (verdict["evaluated_source_name"] or None) != (package.source_name or None)
-            or (verdict["evaluated_source_version"] or None)
-            != (package.source_version or None)
-        ):
-            # A source target is compared on the source version, which can change
-            # (across the vendor's fix) while the binary identity stays the same.
-            reasons.append(
-                "the verdict was made for a different source package version"
-            )
+
+def _stale_reasons(
+    verdict: Dict[str, Any], package: Package, distro_id: str, release: str
+) -> List[str]:
+    """Why a vendor verdict no longer describes this installed build, or ``[]``.
+
+    A verdict decides only for the build it was made for, against the advisory's
+    current statement for the host's release."""
+    reasons = _build_reasons(verdict, package, distro_id, release)
+    target = _target_reason(verdict, package, distro_id, release)
+    if target is not None:
+        reasons.append(target)
     return reasons
+
+
+def _uncredible_result(
+    entry: Dict[str, Any],
+    identity: Dict[str, Any],
+    ecosystem: Optional[str],
+    installed: InstalledVersion,
+) -> Dict[str, Any]:
+    # Without a credible installed-package identity nothing about the record
+    # can be said of this package: not a version range, and not a platform
+    # or operating system exclusion either.
+    outcome = evaluate_entry(entry, installed)
+    return {
+        "state": STATE_UNKNOWN,
+        "reason": "no credible installed-package identity match: "
+        + (
+            "the record's package identity belongs to a language ecosystem"
+            if ecosystem
+            else "the product keyword matched but the record names no package identity"
+        ),
+        "identity": {**identity, "credible": False},
+        "comparison": {**_trimmed(outcome.comparison), "would_be": outcome.state},
+        "missing": [
+            (
+                f"the package identity belongs to {ecosystem}, not to a distribution package"
+                if ecosystem
+                else "only the product name matched; the record names no package or CPE identity"
+            )
+        ],
+        "caveats": [],
+        "scoped": False,
+    }
+
+
+def _host_scope(
+    entry: Dict[str, Any], host_os: Tuple[str, str], arch: Optional[str]
+) -> Tuple[Optional[bool], Optional[str], Optional[bool], Optional[str]]:
+    """``(platform_ok, platform_note, os_applies, os_note)`` for the host."""
+    distro_id, release = host_os
+    platform_ok, platform_note = _platform_scope(entry, distro_id, release, arch)
+    applies, os_note = _os_scope(entry, distro_id, release)
+    if entry.get("incomplete"):
+        # What was not stored might be the statement that covers this host, so
+        # a platform or operating system list read from what was kept can
+        # exclude nothing.
+        why = (
+            "the record's platform or operating system statements were not stored whole"
+        )
+        if platform_ok is False:
+            platform_ok, platform_note = None, why
+        if applies is False:
+            applies, os_note = None, why
+    return platform_ok, platform_note, applies, os_note
+
+
+def _excluded_result(
+    reason: Optional[str], identity: Dict[str, Any], comparison: Dict[str, Any]
+) -> Dict[str, Any]:
+    """An entry whose scope excludes this host."""
+    return {
+        "state": STATE_OUT_OF_RANGE,
+        "reason": reason,
+        "identity": {**identity, "credible": True},
+        "comparison": comparison,
+        "missing": [],
+        "caveats": [],
+        "scoped": False,
+    }
 
 
 def _evaluate_entry(
@@ -603,66 +718,17 @@ def _evaluate_entry(
     ecosystem = (
         _ecosystem(entry.get("collection_url")) if kind == "package_name" else None
     )
-    credible = kind in ("package_name", "cpe_product") and not ecosystem
-    if not credible:
-        # Without a credible installed-package identity nothing about the record
-        # can be said of this package: not a version range, and not a platform
-        # or operating system exclusion either.
-        outcome = evaluate_entry(entry, installed)
-        return {
-            "state": STATE_UNKNOWN,
-            "reason": "no credible installed-package identity match: "
-            + (
-                "the record's package identity belongs to a language ecosystem"
-                if ecosystem
-                else "the product keyword matched but the record names no package identity"
-            ),
-            "identity": {**identity, "credible": False},
-            "comparison": {**_trimmed(outcome.comparison), "would_be": outcome.state},
-            "missing": [
-                (
-                    f"the package identity belongs to {ecosystem}, not to a distribution package"
-                    if ecosystem
-                    else "only the product name matched; the record names no package or CPE identity"
-                )
-            ],
-            "caveats": [],
-            "scoped": False,
-        }
-    distro_id, release = host_os
-    platform_ok, platform_note = _platform_scope(entry, distro_id, release, arch)
-    applies, os_note = _os_scope(entry, distro_id, release)
-    if entry.get("incomplete"):
-        # What was not stored might be the statement that covers this host, so
-        # a platform or operating system list read from what was kept can
-        # exclude nothing.
-        why = (
-            "the record's platform or operating system statements were not stored whole"
-        )
-        if platform_ok is False:
-            platform_ok, platform_note = None, why
-        if applies is False:
-            applies, os_note = None, why
+    if kind not in ("package_name", "cpe_product") or ecosystem:
+        return _uncredible_result(entry, identity, ecosystem, installed)
+    platform_ok, platform_note, applies, os_note = _host_scope(entry, host_os, arch)
     if platform_ok is False:
-        return {
-            "state": STATE_OUT_OF_RANGE,
-            "reason": platform_note,
-            "identity": {**identity, "credible": True},
-            "comparison": {"platforms": entry.get("platforms")},
-            "missing": [],
-            "caveats": [],
-            "scoped": False,
-        }
+        return _excluded_result(
+            platform_note, identity, {"platforms": entry.get("platforms")}
+        )
     if applies is False:
-        return {
-            "state": STATE_OUT_OF_RANGE,
-            "reason": os_note,
-            "identity": {**identity, "credible": True},
-            "comparison": {"operating_systems": entry.get("cpes")},
-            "missing": [],
-            "caveats": [],
-            "scoped": False,
-        }
+        return _excluded_result(
+            os_note, identity, {"operating_systems": entry.get("cpes")}
+        )
     outcome = evaluate_entry(entry, installed)
     unchecked = [n for n in (platform_note, os_note) if n]
     state, reason, missing = outcome.state, outcome.reason, list(outcome.missing)
@@ -804,6 +870,138 @@ def _match_evidence(
     return state, reason, evidence
 
 
+_HostKeys = Dict[str, List[Tuple[Package, str, str]]]
+_Target = Tuple[int, str, str]
+
+
+def _host_keys(packages: List[Package]) -> _HostKeys:
+    """The product keywords the host's packages answer to, each with the package
+    and which of its names produced it."""
+    host_keys: _HostKeys = defaultdict(list)
+    for package in packages:
+        for key in _name_keys(package.name):
+            host_keys[key].append((package, "name", package.name))
+        if package.source_name and package.source_name != package.name:
+            for key in _name_keys(package.source_name):
+                host_keys[key].append((package, "source_name", package.source_name))
+    return host_keys
+
+
+def _nominations(
+    db: Session, keys: Iterable[str]
+) -> Dict[Tuple[int, int], Set[Tuple[str, str]]]:
+    """``{(record id, affected index): {(key, key kind)}}`` for the keywords."""
+    nominated: Dict[Tuple[int, int], Set[Tuple[str, str]]] = defaultdict(set)
+    for chunk in _chunks(sorted(keys)):
+        for record_id, key, kind, index in db.query(
+            CveRecordProduct.record_id,
+            CveRecordProduct.key,
+            CveRecordProduct.key_kind,
+            CveRecordProduct.affected_index,
+        ).filter(CveRecordProduct.key.in_(chunk)):
+            nominated[(record_id, index)].add((key, kind))
+    return nominated
+
+
+def _published_records(db: Session, record_ids: List[int]) -> Dict[int, CveRecord]:
+    records: Dict[int, CveRecord] = {}
+    for chunk in _chunks(record_ids):
+        for record in db.query(CveRecord).filter(
+            CveRecord.id.in_(chunk), CveRecord.state == "published"
+        ):
+            records[record.id] = record
+    return records
+
+
+def _best_matches(
+    keyed: Set[Tuple[str, str]], host_keys: _HostKeys
+) -> List[Tuple[Package, str, str, str]]:
+    """``(package, key kind, matched on, value)``: the strongest identity by
+    which each package was nominated for one affected entry."""
+    best: Dict[int, Tuple[Tuple[int, int], Tuple[Package, str, str, str]]] = {}
+    for key, kind in keyed:
+        for package, matched_on, value in host_keys.get(key, []):
+            # A name of the package itself outranks its source package's.
+            rank = (_KIND_RANK[kind], 1 if matched_on == "name" else 0)
+            current = best.get(package.id)
+            if current is None or rank > current[0]:
+                best[package.id] = (rank, (package, kind, matched_on, value))
+    return [match for _rank, match in best.values()]
+
+
+def _unrecorded_part(kind: str, matched_on: str, value: str) -> Dict[str, Any]:
+    what = (
+        "source package version" if matched_on == "source_name" else "installed version"
+    )
+    return {
+        "state": STATE_UNKNOWN,
+        "reason": f"the {what} is not recorded",
+        "identity": {
+            "level": kind,
+            "matched_on": matched_on,
+            "matched_value": value,
+            "credible": False,
+        },
+        "comparison": {"compared_on": matched_on},
+        "missing": [f"{what} not recorded; rescan the inventory"],
+        "caveats": [],
+    }
+
+
+def _evaluate_match(
+    entry: Dict[str, Any],
+    match: Tuple[Package, str, str, str],
+    host_os: Tuple[str, str],
+) -> Dict[str, Any]:
+    """What one affected entry says about one nominated package."""
+    package, kind, matched_on, value = match
+    # A source-package match is compared on the source version the inventory
+    # observed, never on the binary package's own version.
+    observed = (
+        package.source_version
+        if matched_on == "source_name"
+        else package.installed_version
+    )
+    installed = InstalledVersion(
+        version=observed or "",
+        scheme=_host_scheme(host_os[0], package),
+        epoch=package.epoch,
+    )
+    if not installed.version:
+        return _unrecorded_part(kind, matched_on, value)
+    part = _evaluate_entry(
+        entry, kind, matched_on, value, installed, host_os, package.architecture
+    )
+    part["comparison"] = {
+        **part["comparison"],
+        "compared_on": matched_on,
+        "compared_version": installed.version,
+    }
+    return part
+
+
+def _evaluate_nominations(
+    nominated: Dict[Tuple[int, int], Set[Tuple[str, str]]],
+    records: Dict[int, CveRecord],
+    host_keys: _HostKeys,
+    host_os: Tuple[str, str],
+) -> Tuple[Dict[_Target, List[Dict[str, Any]]], Dict[_Target, Package]]:
+    """The evaluated parts and the package of each ``(record, name, arch)``."""
+    per_target: Dict[_Target, List[Dict[str, Any]]] = defaultdict(list)
+    targets: Dict[_Target, Package] = {}
+    for (record_id, index), keyed in sorted(nominated.items()):
+        record = records.get(record_id)
+        affected = (record.affected or []) if record else []
+        if record is None or index >= len(affected):
+            continue
+        for match in _best_matches(keyed, host_keys):
+            package = match[0]
+            target = (record_id, package.name, package.architecture or "")
+            per_target[target].append(_evaluate_match(affected[index], match, host_os))
+            targets[target] = package
+    return per_target, targets
+
+
 def _desired_matches(
     db: Session, system_id: int
 ) -> Tuple[Dict[Tuple[int, str, str], Dict[str, Any]], bool]:
@@ -814,102 +1012,16 @@ def _desired_matches(
     distro_id = (facts.distro_id_facts if facts else None) or ""
     host_os = (distro_id, (facts.distro_release if facts else None) or "")
 
-    host_keys: Dict[str, List[Tuple[Package, str, str]]] = defaultdict(list)
-    for package in packages:
-        for key in _name_keys(package.name):
-            host_keys[key].append((package, "name", package.name))
-        if package.source_name and package.source_name != package.name:
-            for key in _name_keys(package.source_name):
-                host_keys[key].append((package, "source_name", package.source_name))
-
-    nominated: Dict[Tuple[int, int], Set[Tuple[str, str]]] = defaultdict(set)
-    for chunk in _chunks(sorted(host_keys)):
-        for record_id, key, kind, index in db.query(
-            CveRecordProduct.record_id,
-            CveRecordProduct.key,
-            CveRecordProduct.key_kind,
-            CveRecordProduct.affected_index,
-        ).filter(CveRecordProduct.key.in_(chunk)):
-            nominated[(record_id, index)].add((key, kind))
+    host_keys = _host_keys(packages)
+    nominated = _nominations(db, host_keys)
     if not nominated:
         return {}, False
-    record_ids = sorted({rid for rid, _ in nominated})
-    records: Dict[int, CveRecord] = {}
-    for chunk in _chunks(record_ids):
-        for record in db.query(CveRecord).filter(
-            CveRecord.id.in_(chunk), CveRecord.state == "published"
-        ):
-            records[record.id] = record
+    records = _published_records(db, sorted({rid for rid, _ in nominated}))
 
     verdict_map = _verdicts(db, system_id)
-    per_target: Dict[Tuple[int, str, str], List[Dict[str, Any]]] = defaultdict(list)
-    targets: Dict[Tuple[int, str, str], Package] = {}
-    for (record_id, index), keyed in sorted(nominated.items()):
-        record = records.get(record_id)
-        affected = (record.affected or []) if record else []
-        if record is None or index >= len(affected):
-            continue
-        entry = affected[index]
-        by_package: Dict[int, Tuple[Package, str, str, str, Tuple[int, int]]] = {}
-        for key, kind in keyed:
-            for package, matched_on, value in host_keys.get(key, []):
-                # A name of the package itself outranks its source package's.
-                rank = (_KIND_RANK[kind], 1 if matched_on == "name" else 0)
-                current = by_package.get(package.id)
-                if current is None or rank > current[4]:
-                    by_package[package.id] = (package, kind, matched_on, value, rank)
-        for package, kind, matched_on, value, _rank in by_package.values():
-            # A source-package match is compared on the source version the
-            # inventory observed, never on the binary package's own version.
-            observed = (
-                package.source_version
-                if matched_on == "source_name"
-                else package.installed_version
-            )
-            installed = InstalledVersion(
-                version=observed or "",
-                scheme=_host_scheme(distro_id, package),
-                epoch=package.epoch,
-            )
-            if not installed.version:
-                what = (
-                    "source package version"
-                    if matched_on == "source_name"
-                    else "installed version"
-                )
-                part = {
-                    "state": STATE_UNKNOWN,
-                    "reason": f"the {what} is not recorded",
-                    "identity": {
-                        "level": kind,
-                        "matched_on": matched_on,
-                        "matched_value": value,
-                        "credible": False,
-                    },
-                    "comparison": {"compared_on": matched_on},
-                    "missing": [f"{what} not recorded; rescan the inventory"],
-                    "caveats": [],
-                }
-            else:
-                part = _evaluate_entry(
-                    entry,
-                    kind,
-                    matched_on,
-                    value,
-                    installed,
-                    host_os,
-                    package.architecture,
-                )
-                part["comparison"] = {
-                    **part["comparison"],
-                    "compared_on": matched_on,
-                    "compared_version": installed.version,
-                }
-            target = (record_id, package.name, package.architecture or "")
-            per_target[target].append(part)
-            targets[target] = package
+    per_target, targets = _evaluate_nominations(nominated, records, host_keys, host_os)
 
-    desired: Dict[Tuple[int, str, str], Dict[str, Any]] = {}
+    desired: Dict[_Target, Dict[str, Any]] = {}
     truncated = False
     for target in sorted(per_target):
         if len(desired) >= MAX_MATCHES_PER_HOST:
@@ -917,14 +1029,12 @@ def _desired_matches(
             break
         record = records[target[0]]
         package = targets[target]
-        scheme = _host_scheme(distro_id, package)
-        combined = _combine(per_target[target])
         state, reason, evidence = _match_evidence(
             record,
-            combined,
+            _combine(per_target[target]),
             package,
             verdict_map.get((record.cve_id, package.name), []),
-            scheme,
+            _host_scheme(distro_id, package),
             host_os,
         )
         desired[target] = {
@@ -944,12 +1054,10 @@ def recompute_host_cve_matches(
 
     Reads only stored data. Rows whose content did not change are left alone, so
     their evaluation time keeps meaning "last changed"."""
-    from .patch_advisory_service import _lock_host_assessment
-
     now = now or datetime.utcnow()
     # The host's computations are serialized, so a slower, older evaluation can
     # never commit over a newer one.
-    _lock_host_assessment(db, system_id)
+    lock_host_assessment(db, system_id)
     desired, truncated = _desired_matches(db, system_id)
     existing = {
         (m.record_id, m.package_name, m.package_arch or ""): m

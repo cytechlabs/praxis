@@ -23,6 +23,7 @@ cursor so an interrupted run resumes without skipping an advisory.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import json
 import re
@@ -180,13 +181,11 @@ def _stream_release(product_id: str, cpe: str, majors: set) -> Optional[str]:
     return major
 
 
-def normalize_csaf(
-    document: Dict[str, Any], scope: Dict[str, Any]
-) -> Optional[CanonicalAdvisoryPayload]:
-    """Normalize one CSAF document. Returns ``None`` when it has no standard
-    RHEL package target (not an error: most Red Hat advisories are for other
-    products). Raises ``FeedParseError`` for a document that is not a usable
-    CSAF advisory."""
+def _csaf_header(
+    document: Any,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], str]]:
+    """``(document, tracking, advisory_id)``, or ``None`` for a status that is
+    not published. Raises ``FeedParseError`` when it is not a CSAF advisory."""
     if not isinstance(document, dict) or not isinstance(document.get("document"), dict):
         raise FeedParseError("not a CSAF document")
     doc = document["document"]
@@ -198,23 +197,34 @@ def normalize_csaf(
         raise FeedParseError("unsupported CSAF version")
     if str(tracking.get("status") or "").lower() not in ("final", "interim"):
         return None
+    return doc, tracking, advisory_id
 
-    majors = {
+
+def _scoped_majors(scope: Dict[str, Any]) -> set:
+    return {
         str(r).split(".", maxsplit=1)[0]
         for r in (scope.get("releases") or DEFAULT_RELEASES)
     }
-    tree = document.get("product_tree") or {}
-    products: Dict[str, Dict[str, Any]] = {}
-    _walk_branches(tree.get("branches"), products)
+
+
+def _product_streams(
+    products: Dict[str, Dict[str, Any]], majors: set
+) -> Dict[str, str]:
+    """Product ids that are a standard RHEL stream in scope, with its release."""
     streams: Dict[str, str] = {}
     for pid, info in products.items():
         release = _stream_release(pid, info.get("cpe") or "", majors)
         if release:
             streams[pid] = release
-    if not streams:
-        return None
+    return streams
+
+
+def _stream_components(
+    relationships: Any, streams: Dict[str, str]
+) -> Dict[str, Tuple[str, str]]:
+    """``combined product id -> (package product id, release)``."""
     components: Dict[str, Tuple[str, str]] = {}
-    for rel in tree.get("relationships") or []:
+    for rel in relationships or []:
         if not isinstance(rel, dict):
             continue
         full = rel.get("full_product_name") or {}
@@ -222,7 +232,33 @@ def normalize_csaf(
         parent = rel.get("relates_to_product_reference")
         if full.get("product_id") and child and parent in streams:
             components[str(full["product_id"])] = (str(child), streams[parent])
+    return components
 
+
+def _add_vulnerability_targets(
+    targets: Dict[Tuple[str, str, str, str], Dict[str, Any]],
+    status: Dict[str, Any],
+    products: Dict[str, Dict[str, Any]],
+    components: Dict[str, Tuple[str, str]],
+) -> None:
+    for state_key, vendor_state in (("fixed", "fixed"), ("known_affected", "affected")):
+        for entry in status.get(state_key) or []:
+            resolved = components.get(str(entry))
+            if resolved is None:
+                continue
+            child, release = resolved
+            purl = _parse_purl((products.get(child) or {}).get("purl") or "")
+            if purl is None or purl["arch"] == "src":
+                continue
+            _add_target(targets, release, purl, vendor_state)
+
+
+def _package_targets(
+    document: Dict[str, Any],
+    products: Dict[str, Dict[str, Any]],
+    components: Dict[str, Tuple[str, str]],
+) -> Tuple[Dict[Tuple[str, str, str, str], Dict[str, Any]], List[str]]:
+    """The binary package targets and the CVE identifiers the document names."""
     targets: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     cves: List[str] = []
     for vuln in document.get("vulnerabilities") or []:
@@ -230,31 +266,23 @@ def normalize_csaf(
             continue
         if vuln.get("cve"):
             cves.append(str(vuln["cve"]))
-        status = vuln.get("product_status") or {}
-        for state_key, vendor_state in (
-            ("fixed", "fixed"),
-            ("known_affected", "affected"),
-        ):
-            for entry in status.get(state_key) or []:
-                resolved = components.get(str(entry))
-                if resolved is None:
-                    continue
-                child, release = resolved
-                purl = _parse_purl((products.get(child) or {}).get("purl") or "")
-                if purl is None or purl["arch"] == "src":
-                    continue
-                _add_target(targets, release, purl, vendor_state)
+        _add_vulnerability_targets(
+            targets, vuln.get("product_status") or {}, products, components
+        )
+    return targets, cves
 
-    if not targets:
-        return None
 
-    prefix = advisory_id.split("-", 1)[0]
+def _csaf_summary(doc: Dict[str, Any]) -> Optional[str]:
     summary = None
     for note in doc.get("notes") or []:
         if isinstance(note, dict) and note.get("category") in ("summary", "general"):
             summary = bounded_text(note.get("text"))
             if summary:
                 break
+    return summary
+
+
+def _csaf_references(doc: Dict[str, Any]) -> List[str]:
     refs: List[str] = []
     for ref in doc.get("references") or []:
         if (
@@ -265,6 +293,10 @@ def normalize_csaf(
             refs.append(str(ref["url"]))
         if len(refs) >= 20:
             break
+    return refs
+
+
+def _csaf_title(doc: Dict[str, Any], advisory_id: str) -> str:
     title = str(doc.get("title") or advisory_id)
     for lead in (
         "Red Hat Security Advisory: ",
@@ -273,10 +305,24 @@ def normalize_csaf(
     ):
         if title.startswith(lead):
             title = title[len(lead) :]
+    return title
+
+
+def _csaf_payload(
+    doc: Dict[str, Any],
+    tracking: Dict[str, Any],
+    advisory_id: str,
+    targets: Dict[Tuple[str, str, str, str], Dict[str, Any]],
+    cves: List[str],
+) -> CanonicalAdvisoryPayload:
+    prefix = advisory_id.split("-", 1)[0]
+    summary = _csaf_summary(doc)
+    refs = _csaf_references(doc)
+    title = _csaf_title(doc, advisory_id)
     severity_text = (doc.get("aggregate_severity") or {}).get("text")
     version = str(tracking.get("version") or "")[:128] or None
     ordered = [targets[k] for k in sorted(targets)]
-    payload = CanonicalAdvisoryPayload(
+    return CanonicalAdvisoryPayload(
         source_kind=SOURCE_KIND_REDHAT_UPDATEINFO,
         source_advisory_id=advisory_id,
         advisory_class=_CLASS_BY_PREFIX.get(prefix, ADVISORY_CLASS_OTHER),
@@ -307,6 +353,34 @@ def normalize_csaf(
         origin="feed",
         source_revision=version,
     )
+
+
+def normalize_csaf(
+    document: Dict[str, Any], scope: Dict[str, Any]
+) -> Optional[CanonicalAdvisoryPayload]:
+    """Normalize one CSAF document. Returns ``None`` when it has no standard
+    RHEL package target (not an error: most Red Hat advisories are for other
+    products). Raises ``FeedParseError`` for a document that is not a usable
+    CSAF advisory."""
+    header = _csaf_header(document)
+    if header is None:
+        return None
+    doc, tracking, advisory_id = header
+
+    majors = _scoped_majors(scope)
+    tree = document.get("product_tree") or {}
+    products: Dict[str, Dict[str, Any]] = {}
+    _walk_branches(tree.get("branches"), products)
+    streams = _product_streams(products, majors)
+    if not streams:
+        return None
+    components = _stream_components(tree.get("relationships"), streams)
+
+    targets, cves = _package_targets(document, products, components)
+    if not targets:
+        return None
+
+    payload = _csaf_payload(doc, tracking, advisory_id, targets, cves)
     try:
         _validate_payload(payload)
     except PatchAdvisoryError as exc:
@@ -404,16 +478,8 @@ def _selected(
     return chosen
 
 
-def build_plan(
-    fetcher: Fetcher,
-    scope: Dict[str, Any],
-    validators: Dict[str, Dict[str, str]],
-    cursor: Optional[Dict[str, Any]],
-) -> FeedPlan:
-    options = _options(scope)
-    base = str(options.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
-    if not _URL_RE.match(base):
-        raise FeedParseError("configured Red Hat CSAF URL is not valid")
+def _selection_bounds(options: Dict[str, Any]) -> Tuple[Optional[int], set, int]:
+    """``(since_year, advisory_types, documents_per_run)``."""
     since_year = options.get("since_year")
     since_year = int(since_year) if isinstance(since_year, int) else None
     types = {str(t).lower() for t in (options.get("types") or DEFAULT_TYPES)}
@@ -424,6 +490,79 @@ def build_plan(
             HARD_MAX_DOCUMENTS,
         ),
     )
+    return since_year, types, limit
+
+
+def _fetch_index(
+    fetcher: Fetcher,
+    url: str,
+    validators: Dict[str, Dict[str, str]],
+    backlog: int,
+) -> Any:
+    # A pending backlog means the indexes must be re-read even if they did not
+    # change, so validators are only used when nothing is outstanding.
+    return fetcher.get(
+        url,
+        max_transfer_bytes=MAX_INDEX_BYTES,
+        max_decoded_bytes=MAX_INDEX_BYTES,
+        validators=None if backlog else validators.get(url),
+    )
+
+
+def _next_validators(
+    url: str, result: Any, validators: Dict[str, Dict[str, str]]
+) -> Dict[str, str]:
+    return validators.get(url, {}) if result.not_modified else result.validators()
+
+
+@dataclasses.dataclass
+class _Deletions:
+    """What one reading of the deletions index asks to withdraw."""
+
+    mark: Optional[_Position]
+    withdrawn: List[str] = dataclasses.field(default_factory=list)
+    paths: set = dataclasses.field(default_factory=set)
+    remaining: int = 0
+
+
+def _pending_deletions(result: Any, after: Optional[_Position]) -> _Deletions:
+    found = _Deletions(mark=after)
+    if result.not_modified:
+        return found
+    rows = sorted(parse_index(result.body or b""), key=lambda r: (r[1], r[0]))
+    fresh = [r for r in rows if after is None or (r[1], r[0]) > after]
+    applied = fresh[:MAX_DELETIONS_PER_RUN]
+    found.remaining = len(fresh) - len(applied)
+    for path, when in applied:
+        advisory_id = advisory_id_from_path(path)
+        if advisory_id:
+            found.withdrawn.append(advisory_id)
+            found.paths.add(path)
+        found.mark = (when, path)
+    return found
+
+
+def _deletions_cursor(
+    mark: Optional[_Position], after: Optional[_Position], not_modified: bool
+) -> Optional[Dict[str, Any]]:
+    if mark is not None and mark != after:
+        return _cursor_part("deletions", mark)
+    if after is not None and not not_modified:
+        return _cursor_part("deletions", after)
+    return None
+
+
+def build_plan(
+    fetcher: Fetcher,
+    scope: Dict[str, Any],
+    validators: Dict[str, Dict[str, str]],
+    cursor: Optional[Dict[str, Any]],
+) -> FeedPlan:
+    options = _options(scope)
+    base = str(options.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+    if not _URL_RE.match(base):
+        raise FeedParseError("configured Red Hat CSAF URL is not valid")
+    since_year, types, limit = _selection_bounds(options)
     cursor = dict(cursor or {})
     changes_after = _position(cursor, "changes")
     deletions_after = _position(cursor, "deletions")
@@ -431,33 +570,13 @@ def build_plan(
         cursor.get("deletions_backlog") or 0
     )
 
-    # A pending backlog means the indexes must be re-read even if they did not
-    # change, so validators are only used when nothing is outstanding.
     changes_url = f"{base}/changes.csv"
-    changes = fetcher.get(
-        changes_url,
-        max_transfer_bytes=MAX_INDEX_BYTES,
-        max_decoded_bytes=MAX_INDEX_BYTES,
-        validators=None if backlog else validators.get(changes_url),
-    )
+    changes = _fetch_index(fetcher, changes_url, validators, backlog)
     deletions_url = f"{base}/deletions.csv"
-    deletions = fetcher.get(
-        deletions_url,
-        max_transfer_bytes=MAX_INDEX_BYTES,
-        max_decoded_bytes=MAX_INDEX_BYTES,
-        validators=None if backlog else validators.get(deletions_url),
-    )
+    deletions = _fetch_index(fetcher, deletions_url, validators, backlog)
     new_validators = {
-        changes_url: (
-            validators.get(changes_url, {})
-            if changes.not_modified
-            else changes.validators()
-        ),
-        deletions_url: (
-            validators.get(deletions_url, {})
-            if deletions.not_modified
-            else deletions.validators()
-        ),
+        changes_url: _next_validators(changes_url, changes, validators),
+        deletions_url: _next_validators(deletions_url, deletions, validators),
     }
     if changes.not_modified and deletions.not_modified:
         return FeedPlan(unchanged=True, validators=new_validators)
@@ -467,59 +586,36 @@ def build_plan(
         pending = _selected(
             parse_index(changes.body or b""), since_year, types, changes_after
         )
-
-    withdrawn: List[str] = []
-    withdrawn_paths = set()
-    deletions_mark = deletions_after
-    deletions_remaining = 0
-    if not deletions.not_modified:
-        rows = sorted(parse_index(deletions.body or b""), key=lambda r: (r[1], r[0]))
-        fresh = [
-            r for r in rows if deletions_after is None or (r[1], r[0]) > deletions_after
-        ]
-        applied = fresh[:MAX_DELETIONS_PER_RUN]
-        deletions_remaining = len(fresh) - len(applied)
-        for path, when in applied:
-            advisory_id = advisory_id_from_path(path)
-            if advisory_id:
-                withdrawn.append(advisory_id)
-                withdrawn_paths.add(path)
-            deletions_mark = (when, path)
+    gone = _pending_deletions(deletions, deletions_after)
 
     selected = pending[:limit]
     remaining = max(0, len(pending) - len(selected))
     newest = max((w for _p, w in pending), default=None)
     plan = FeedPlan(
         complete=False,
-        withdrawn_ids=withdrawn,
+        withdrawn_ids=gone.withdrawn,
         source_timestamp=newest,
         revision=newest.isoformat() if newest else None,
         validators=new_validators,
         coverage={
-            "releases": sorted(
-                {
-                    str(r).split(".", maxsplit=1)[0]
-                    for r in (scope.get("releases") or DEFAULT_RELEASES)
-                }
-            ),
+            "releases": sorted(_scoped_majors(scope)),
             "since_year": since_year,
             "types": sorted(types),
         },
         bytes_fetched=changes.transferred_bytes + deletions.transferred_bytes,
         remaining=remaining,
-        deletions_remaining=deletions_remaining,
+        deletions_remaining=gone.remaining,
     )
-    if deletions_mark is not None and deletions_mark != deletions_after:
-        plan.deletions_cursor = _cursor_part("deletions", deletions_mark)
-    elif deletions_after is not None and not deletions.not_modified:
-        plan.deletions_cursor = _cursor_part("deletions", deletions_after)
+    plan.deletions_cursor = _deletions_cursor(
+        gone.mark, deletions_after, deletions.not_modified
+    )
     plan.batches = _document_batches(
         fetcher,
         base,
         scope,
         selected,
         plan,
-        withdrawn_paths=withdrawn_paths,
+        withdrawn_paths=gone.paths,
         remaining=remaining,
     )
     return plan
