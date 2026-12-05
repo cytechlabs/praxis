@@ -563,32 +563,34 @@ def test_opposite_freshness_changes_at_once_leave_one_consistent_record(
             barrier = threading.Barrier(5)
             at = T0 + timedelta(hours=9)
 
-            def stale():
+            def stale(start, moment):
                 session = Session()
                 try:
                     source = feed_sync.get_source(session, KEV)
-                    barrier.wait()
-                    feed_sync.evaluate_freshness(session, source, now=at)
+                    start.wait()
+                    feed_sync.evaluate_freshness(session, source, now=moment)
                 except Exception as exc:  # pylint: disable=broad-except
                     errors.append(exc)
                 finally:
                     session.close()
 
-            def recover():
+            def recover(start, moment):
                 session = Session()
                 try:
                     source = feed_sync.get_source(session, KEV)
-                    barrier.wait()
-                    source.last_success_at = at
+                    start.wait()
+                    source.last_success_at = moment
                     session.commit()
-                    feed_sync.evaluate_freshness(session, source, now=at)
+                    feed_sync.evaluate_freshness(session, source, now=moment)
                 except Exception as exc:  # pylint: disable=broad-except
                     errors.append(exc)
                 finally:
                     session.close()
 
-            threads = [threading.Thread(target=stale) for _ in range(4)]
-            threads.append(threading.Thread(target=recover))
+            threads = [
+                threading.Thread(target=target, args=(barrier, at))
+                for target in (stale, stale, stale, stale, recover)
+            ]
             for thread in threads:
                 thread.start()
             for thread in threads:

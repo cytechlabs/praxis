@@ -316,10 +316,18 @@ def assessment_of(db, host):
 
 
 def verify(db, host, prefix="verify"):
-    answers = iter(outputs(prefix, 4))
-    return discovery.verify_application(
-        db, host, "grafana", run=lambda _s, _a: _Answer(next(answers)), actor={}
-    )
+    answers = outputs(prefix, 4)
+    ran = []
+
+    def run(_system, argv):
+        ran.append(argv)
+        return _Answer(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "grafana", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 4 and not answers
+    return result
 
 
 def enterprise():

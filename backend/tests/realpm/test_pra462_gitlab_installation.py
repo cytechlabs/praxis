@@ -413,7 +413,8 @@ def verify_real(db, host):
         third_party_update_service as discovery,  # pylint: disable=import-outside-toplevel
     )
 
-    answers = iter(outputs("verify", 5))
+    answers = outputs("verify", 5)
+    ran = []
 
     class Out:
         error = None
@@ -422,9 +423,15 @@ def verify_real(db, host):
         def __init__(self, stdout):
             self.stdout = stdout
 
-    return discovery.verify_application(
-        db, host, "gitlab", run=lambda _s, _a: Out(next(answers)), actor={}
-    )
+    def run(_system, argv):
+        ran.append(argv)
+        return Out(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "gitlab", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 5 and not answers
+    return result
 
 
 def vendor_of(db, host):

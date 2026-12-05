@@ -466,14 +466,31 @@ def test_a_rule_preview_groups_cves_per_change_with_candidates_and_outcomes(
     assert change["would"] == "stage" and change["addressed_count"] == 1
 
 
-def test_a_scoped_viewer_gets_no_run_numbers_from_a_mixed_fleet_item(
-    client, db, admin_user, maintainer_user, fleet, monkeypatch
-):
-    """One run covered a host the viewer can see and one they cannot. The item
-    on the visible host must not carry the execution, execution-host or plan-row
-    numbers of that run, nested in its verification or anywhere else."""
-    import json
+_RUN_KEYS = {
+    "execution_id",
+    "execution_host_id",
+    "selected_package_id",
+    "plan_id",
+    "plan_host_id",
+    "approval_id",
+}
 
+
+def _run_numbers_in(node):
+    """Every ``(key, number)`` under a run key, at any depth."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in _RUN_KEYS and isinstance(v, int):
+                yield k, v
+            yield from _run_numbers_in(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _run_numbers_in(v)
+
+
+def _run_over_both_hosts(client, db, admin_user, fleet, monkeypatch):
+    """One approved run covering both hosts, dispatched to the end and read back
+    into the items. Returns the numbers of the run and of its plan rows."""
     from app.services import patch_execution_dispatch_service as dispatch
     from app.services import patch_execution_service as executions
     from tests.helpers.pra460_apt import AptHost
@@ -510,6 +527,20 @@ def test_a_scoped_viewer_gets_no_run_numbers_from_a_mixed_fleet_item(
         plan_id,
     }
     selected = {r.id for r in db.query(PatchUpdatePlanSelectedPackage)}
+    return run_numbers, selected
+
+
+def test_a_scoped_viewer_gets_no_run_numbers_from_a_mixed_fleet_item(
+    client, db, admin_user, maintainer_user, fleet, monkeypatch
+):
+    """One run covered a host the viewer can see and one they cannot. The item
+    on the visible host must not carry the execution, execution-host or plan-row
+    numbers of that run, nested in its verification or anywhere else."""
+    import json
+
+    run_numbers, selected = _run_over_both_hosts(
+        client, db, admin_user, fleet, monkeypatch
+    )
 
     admin_items = client.get(f"{BASE}/items").json()["items"]
     assert all(i["verification"]["run"]["execution_id"] for i in admin_items)
@@ -530,24 +561,7 @@ def test_a_scoped_viewer_gets_no_run_numbers_from_a_mixed_fleet_item(
     # The number itself is nowhere in the item, whatever the key is called.
     nested = json.loads(text)
 
-    RUN_KEYS = {
-        "execution_id",
-        "execution_host_id",
-        "selected_package_id",
-        "plan_id",
-        "plan_host_id",
-        "approval_id",
-    }
-
-    def numbers(node):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if k in RUN_KEYS and isinstance(v, int):
-                    yield k, v
-                yield from numbers(v)
-        elif isinstance(node, list):
-            for v in node:
-                yield from numbers(v)
-
-    leaked = [(k, v) for k, v in numbers(nested) if v in (run_numbers | selected)]
+    leaked = [
+        (k, v) for k, v in _run_numbers_in(nested) if v in (run_numbers | selected)
+    ]
     assert leaked == [], leaked

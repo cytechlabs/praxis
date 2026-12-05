@@ -45,7 +45,8 @@ def lab(db, seed_distro, admin_user):
     counter = {"n": 0}
 
     class Lab:
-        def host(self, *, listing_state="fresh", observed_hours_ago=1):
+        @staticmethod
+        def host(*, listing_state="fresh", observed_hours_ago=1):
             counter["n"] += 1
             now = datetime.utcnow()
             s = System(
@@ -64,8 +65,8 @@ def lab(db, seed_distro, admin_user):
             db.flush()
             return s
 
+        @staticmethod
         def package(
-            self,
             system,
             name,
             version,
@@ -89,8 +90,8 @@ def lab(db, seed_distro, admin_user):
             db.flush()
             return p
 
+        @staticmethod
         def candidate(
-            self,
             system,
             package,
             version,
@@ -115,8 +116,8 @@ def lab(db, seed_distro, admin_user):
             db.flush()
             return u
 
+        @staticmethod
         def finding(
-            self,
             system,
             package,
             advisory_id,
@@ -310,6 +311,10 @@ def test_rpm_candidate_epoch_is_never_inferred_from_the_installed_package(
     assert _only(_preview(db, admin_user, host)).state == SELECTION_STATE_UNRESOLVABLE
     candidate.available_epoch = 0  # the candidate's own epoch is lower than the fix's
     db.flush()
+    lower = _only(_preview(db, admin_user, host))
+    assert lower.state == SELECTION_STATE_UNRESOLVABLE
+    assert lower.selection_reason == SELECTION_REASON_NO_AVAILABLE_UPDATE
+    assert "no repository candidate meets the vendor fix" in lower.details["message"]
     host2 = lab.host()
     pkg2 = lab.package(
         host2, "mutt", "2.2.6-1.el9", arch="x86_64", ptype="rpm", epoch=5

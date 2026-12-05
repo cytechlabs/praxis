@@ -9,6 +9,7 @@ between fixed, vendor-confirmed affected with no fix, and unknown.
 
 from __future__ import annotations
 
+import itertools
 import socket
 from datetime import datetime, timedelta
 from typing import Optional
@@ -79,7 +80,8 @@ def lab(db, seed_distro):
     db.flush()
 
     class Lab:
-        def host(self, name, distro, release, *, facts=True, inventoried=True):
+        @staticmethod
+        def host(name, distro, release, *, facts=True, inventoried=True):
             system = System(
                 hostname=f"{name}.example",
                 ip_address=unique_test_ip(),
@@ -107,7 +109,8 @@ def lab(db, seed_distro):
             db.flush()
             return system
 
-        def pkg(self, system, name, version, **kw):
+        @staticmethod
+        def pkg(system, name, version, **kw):
             row = Package(
                 system_id=system.id,
                 name=name,
@@ -1929,7 +1932,7 @@ def test_batches_of_one_run_keep_their_own_commit_times(db, pub, lab, monkeypatc
         (MUTT, "2026-02-01T00:00:00+00:00"),
     ]
     pub.publish_rh()
-    ticks = iter(range(100))
+    ticks = itertools.count()
     base = datetime(2026, 4, 1, 0, 0, 0)
     feed_sync.configure_source(
         db,
