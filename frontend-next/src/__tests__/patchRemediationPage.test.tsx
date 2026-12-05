@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { RemediationRule, RulePreview } from '@/services/patchRemediationService';
 
 const auth = vi.hoisted(() => ({ canWrite: true }));
@@ -18,6 +18,7 @@ vi.mock('@/components/MainLayout', () => ({
 }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ canWrite: auth.canWrite }) }));
 
+import { toast } from 'sonner';
 import PatchRemediationPage from '@/pages/patch-remediation';
 
 const fetchMock = vi.fn();
@@ -153,6 +154,7 @@ function route(handlers: Record<string, () => Response>) {
 
 beforeEach(() => {
   fetchMock.mockReset();
+  vi.mocked(toast.error).mockClear();
   auth.canWrite = true;
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -382,5 +384,159 @@ describe('Patch remediation page', () => {
       scope_id: 4,
       criteria: { kev_only: true },
     });
+  });
+});
+
+describe('Patch remediation draft preview', () => {
+  const draftOf = (hostname: string): RulePreview => ({
+    ...preview,
+    rule_id: undefined,
+    confirmation: null,
+    confirmation_expires_at: null,
+    matches: [{ ...preview.matches[0], hostname }],
+  });
+
+  // Draft previews stay pending until the test settles them, in any order.
+  function serve() {
+    const drafts: Array<(res: Response) => void> = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const target = String(url);
+      if (target === '/api/backend/groups') {
+        return json(200, [
+          { id: 4, name: 'Web tier', created_at: '', updated_at: '' },
+          { id: 6, name: 'Db tier', created_at: '', updated_at: '' },
+        ]);
+      }
+      if (target === '/api/backend/smart-groups') return json(200, { smart_groups: [] });
+      if (target.endsWith('/rules/draft-preview')) {
+        return new Promise<Response>((resolve) => drafts.push(resolve));
+      }
+      if (target.endsWith('/rules/5/preview')) return json(200, preview);
+      if (target.endsWith('/rules') && init?.method === 'POST') return json(201, rule());
+      if (target.endsWith('/rules')) return json(200, { items: [rule()], total: 1 });
+      return json(200, { items: [], total: 0 });
+    });
+    return drafts;
+  }
+
+  async function openForm() {
+    render(<PatchRemediationPage />);
+    const form = await screen.findByRole('form', { name: 'New rule' });
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Draft' } });
+    return form;
+  }
+
+  const requestDraft = () => fireEvent.click(screen.getByRole('button', { name: 'Preview draft' }));
+  const settle = (resolve: (res: Response) => void, res: Response) =>
+    act(async () => {
+      resolve(res);
+      await new Promise((done) => setTimeout(done, 0));
+    });
+  const change = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  async function chooseGroup() {
+    change('Scope', 'group');
+    await screen.findByRole('option', { name: 'Web tier' });
+    change('Group', '4');
+  }
+
+  const edits: Array<[string, () => void, (() => Promise<void>)?]> = [
+    ['action', () => change('Action', 'dispatch')],
+    ['scope', () => change('Scope', 'group')],
+    ['chosen group', () => change('Group', '6'), chooseGroup],
+    ['known exploited filter', () => fireEvent.click(screen.getByLabelText('Known exploited only'))],
+    ['minimum severity', () => change('Minimum severity', 'critical')],
+    ['CVE identifiers', () => change('CVE identifiers (optional)', 'CVE-2099-0001')],
+  ];
+
+  it.each(edits)('discards a completed preview when the %s changes', async (_, edit, arrange) => {
+    const drafts = serve();
+    const form = await openForm();
+    await arrange?.();
+    requestDraft();
+    await settle(drafts[0], json(200, draftOf('old-host')));
+    expect(within(form).getByTestId('rule-preview').textContent).toContain('old-host');
+    edit();
+    expect(within(form).queryByTestId('rule-preview')).toBeNull();
+  });
+
+  it.each(edits)('ignores a late response after the %s changes', async (_, edit, arrange) => {
+    const drafts = serve();
+    const form = await openForm();
+    await arrange?.();
+    requestDraft();
+    edit();
+    await settle(drafts[0], json(200, draftOf('old-host')));
+    expect(within(form).queryByTestId('rule-preview')).toBeNull();
+  });
+
+  it('keeps the newer preview when a superseded request resolves last', async () => {
+    const drafts = serve();
+    const form = await openForm();
+    requestDraft();
+    change('Minimum severity', 'critical');
+    requestDraft();
+    await settle(drafts[1], json(200, draftOf('new-host')));
+    await settle(drafts[0], json(200, draftOf('old-host')));
+    const shown = within(form).getByTestId('rule-preview').textContent;
+    expect(shown).toContain('new-host');
+    expect(shown).not.toContain('old-host');
+  });
+
+  it('does not show a superseded response while the newer request is pending', async () => {
+    const drafts = serve();
+    const form = await openForm();
+    requestDraft();
+    requestDraft();
+    await settle(drafts[0], json(200, draftOf('old-host')));
+    expect(within(form).queryByTestId('rule-preview')).toBeNull();
+    await settle(drafts[1], json(200, draftOf('new-host')));
+    expect(within(form).getByTestId('rule-preview').textContent).toContain('new-host');
+  });
+
+  it('reports a failed draft preview only while its definition is current', async () => {
+    const drafts = serve();
+    await openForm();
+    requestDraft();
+    change('Action', 'dispatch');
+    await settle(drafts[0], json(500, { detail: 'stale failure' }));
+    expect(toast.error).not.toHaveBeenCalled();
+    requestDraft();
+    await settle(drafts[1], json(500, { detail: 'current failure' }));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a response that arrives after the rule was created', async () => {
+    const drafts = serve();
+    const form = await openForm();
+    requestDraft();
+    fireEvent.click(screen.getByRole('button', { name: 'Create disabled rule' }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await settle(drafts[0], json(200, draftOf('old-host')));
+    expect(within(form).queryByTestId('rule-preview')).toBeNull();
+  });
+
+  it('keeps the preview when only the name changes', async () => {
+    const drafts = serve();
+    const form = await openForm();
+    requestDraft();
+    change('Name', 'Renamed');
+    await settle(drafts[0], json(200, draftOf('same-host')));
+    change('Name', 'Renamed again');
+    expect(within(form).getByTestId('rule-preview').textContent).toContain('same-host');
+  });
+
+  it('leaves a saved rule preview and its confirmation when the draft changes', async () => {
+    serve();
+    await openForm();
+    const row = screen.getByTestId('rule-row');
+    fireEvent.click(within(row).getByRole('button', { name: 'Preview' }));
+    await within(row).findByTestId('rule-preview');
+    change('Minimum severity', 'critical');
+    expect(within(row).getByTestId('rule-preview')).toBeTruthy();
+    expect((within(row).getByRole('button', { name: 'Enable' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
   });
 });

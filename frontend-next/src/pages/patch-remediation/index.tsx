@@ -135,6 +135,7 @@ const PatchRemediationPage: React.FC = () => {
   const [smartGroups, setSmartGroups] = useState<SmartGroupListItem[]>([]);
   const [busy, setBusy] = useState(false);
   const latest = useRef(0);
+  const latestDraft = useRef(0);
 
   const load = useCallback(async () => {
     const token = ++latest.current;
@@ -181,6 +182,30 @@ const PatchRemediationPage: React.FC = () => {
         ...(cves.length ? { cve_ids: cves } : {}),
       },
     };
+  };
+
+  // A draft preview describes one definition. Dropping it also supersedes any
+  // request still in flight, so a late response cannot restore it.
+  const discardDraft = () => {
+    latestDraft.current += 1;
+    setDraft(null);
+  };
+
+  // The name does not select or act on anything, so it leaves the preview alone.
+  const editDefinition = (change: Partial<Omit<typeof EMPTY_FORM, 'name'>>) => {
+    setForm((prev) => ({ ...prev, ...change }));
+    discardDraft();
+  };
+
+  const previewDraft = async () => {
+    discardDraft();
+    const token = latestDraft.current;
+    try {
+      const p = await previewDraftRule(input());
+      if (token === latestDraft.current) setDraft(p);
+    } catch (err) {
+      if (token === latestDraft.current) toast.error(errorText(err, 'Could not preview the rule'));
+    }
   };
 
   const run = async (action: () => Promise<unknown>, done?: string) => {
@@ -336,7 +361,7 @@ const PatchRemediationPage: React.FC = () => {
                   void run(async () => {
                     await createRule(input());
                     setForm(EMPTY_FORM);
-                    setDraft(null);
+                    discardDraft();
                   }, 'Rule created disabled; preview and enable it');
                 }}
               >
@@ -355,7 +380,7 @@ const PatchRemediationPage: React.FC = () => {
                   <select
                     className={nativeSelectClass}
                     value={form.mode}
-                    onChange={(e) => setForm({ ...form, mode: e.target.value as RuleMode })}
+                    onChange={(e) => editDefinition({ mode: e.target.value as RuleMode })}
                   >
                     {(Object.keys(RULE_MODE_LABELS) as RuleMode[]).map((m) => (
                       <option key={m} value={m}>
@@ -370,7 +395,7 @@ const PatchRemediationPage: React.FC = () => {
                     className={nativeSelectClass}
                     value={form.scopeKind}
                     onChange={(e) =>
-                      setForm({ ...form, scopeKind: e.target.value as RuleScopeKind, scopeId: '' })
+                      editDefinition({ scopeKind: e.target.value as RuleScopeKind, scopeId: '' })
                     }
                   >
                     {(['all', 'group', 'smart_group'] as RuleScopeKind[]).map((k) => (
@@ -386,7 +411,7 @@ const PatchRemediationPage: React.FC = () => {
                     <select
                       className={nativeSelectClass}
                       value={form.scopeId}
-                      onChange={(e) => setForm({ ...form, scopeId: e.target.value })}
+                      onChange={(e) => editDefinition({ scopeId: e.target.value })}
                       required
                     >
                       <option value="">Choose...</option>
@@ -402,7 +427,7 @@ const PatchRemediationPage: React.FC = () => {
                   <input
                     type="checkbox"
                     checked={form.kevOnly}
-                    onChange={(e) => setForm({ ...form, kevOnly: e.target.checked })}
+                    onChange={(e) => editDefinition({ kevOnly: e.target.checked })}
                   />
                   Known exploited only
                 </label>
@@ -412,7 +437,7 @@ const PatchRemediationPage: React.FC = () => {
                     className={nativeSelectClass}
                     value={form.minSeverity}
                     onChange={(e) =>
-                      setForm({ ...form, minSeverity: e.target.value as RuleSeverity | '' })
+                      editDefinition({ minSeverity: e.target.value as RuleSeverity | '' })
                     }
                   >
                     <option value="">Any</option>
@@ -428,7 +453,7 @@ const PatchRemediationPage: React.FC = () => {
                   <input
                     className={nativeSelectClass}
                     value={form.cveIds}
-                    onChange={(e) => setForm({ ...form, cveIds: e.target.value })}
+                    onChange={(e) => editDefinition({ cveIds: e.target.value })}
                     placeholder="CVE-2024-0001, CVE-2024-0002"
                   />
                 </label>
@@ -438,15 +463,7 @@ const PatchRemediationPage: React.FC = () => {
                     size="sm"
                     variant="secondary"
                     disabled={busy || !form.name.trim() || (form.scopeKind !== 'all' && !form.scopeId)}
-                    onClick={() =>
-                      void (async () => {
-                        try {
-                          setDraft(await previewDraftRule(input()));
-                        } catch (err) {
-                          toast.error(errorText(err, 'Could not preview the rule'));
-                        }
-                      })()
-                    }
+                    onClick={() => void previewDraft()}
                   >
                     Preview draft
                   </Button>
