@@ -44,7 +44,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, FrozenSet, Iterator, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 from xml.etree import ElementTree
 from xml.parsers import expat
@@ -260,10 +260,19 @@ def _verify(cfg: Dict[str, Any], folder: Path, arguments: List[str]) -> Dict[str
     signed. Anything but good signatures from pinned keys is refused, including
     expired and revoked ones."""
     armored, pinned = trust_anchor(cfg)
+    done = _run_gpg(armored, folder, arguments)
+    signer = _pinned_signature(done, pinned)
+    return {"signed_by": signer[-1].upper(), "signed_at": _signed_at(signer)}
+
+
+def _run_gpg(
+    armored: str, folder: Path, arguments: List[str]
+) -> "subprocess.CompletedProcess[bytes]":
+    """gpg in a throwaway home that holds only ``armored``."""
     try:
         with mirror_gpg.ephemeral_gnupg_home() as home:
             mirror_gpg.import_armored_public(home, armored)
-            done = subprocess.run(
+            return subprocess.run(
                 [
                     mirror_gpg.GPG_BIN,
                     "--homedir",
@@ -285,6 +294,13 @@ def _verify(cfg: Dict[str, Any], folder: Path, arguments: List[str]) -> Dict[str
             UNAUTHENTICATED,
             f"the vendor signature could not be checked: {type(exc).__name__}",
         ) from exc
+
+
+def _pinned_signature(
+    done: "subprocess.CompletedProcess[bytes]", pinned: FrozenSet[str]
+) -> List[str]:
+    """The status row of the first valid signature, if gpg succeeded, reported
+    nothing bad and every signature is a good one from a pinned key."""
     status = [
         line.split()[1:]
         for line in done.stdout.decode("ascii", "replace").splitlines()
@@ -304,13 +320,14 @@ def _verify(cfg: Dict[str, Any], folder: Path, arguments: List[str]) -> Dict[str
             UNAUTHENTICATED,
             "the repository metadata is not validly signed by the vendor's key",
         )
-    stamp = signers[0][3] if len(signers[0]) > 3 else ""
-    signed_at = (
-        datetime.utcfromtimestamp(int(stamp)).isoformat() + "Z"
-        if stamp.isdigit()
-        else None
-    )
-    return {"signed_by": signers[0][-1].upper(), "signed_at": signed_at}
+    return signers[0]
+
+
+def _signed_at(signer: List[str]) -> Optional[str]:
+    stamp = signer[3] if len(signer) > 3 else ""
+    if not stamp.isdigit():
+        return None
+    return datetime.utcfromtimestamp(int(stamp)).isoformat() + "Z"
 
 
 # -- APT -----------------------------------------------------------------------
@@ -348,6 +365,23 @@ def _opened(path: Path) -> BinaryIO:
     return gzip.open(path, "rb")
 
 
+def _sole_publication(
+    found: Set[Tuple[str, str, str]], identity: Identity
+) -> Tuple[str, str, str]:
+    """The one ``(location, digest, size)`` the repository gives ``identity``.
+    None, or differing ones, are refused."""
+    if not found:
+        raise ArtifactError(
+            MISSING, f"the vendor repository publishes no {identity.text()}"
+        )
+    if len(found) > 1:
+        raise ArtifactError(
+            AMBIGUOUS,
+            f"the vendor repository publishes different files as {identity.text()}",
+        )
+    return next(iter(found))
+
+
 def _apt_entry(text: str, identity: Identity) -> Tuple[str, str, int]:
     wanted = (identity.name, identity.version, identity.architecture)
     found = set()
@@ -365,16 +399,7 @@ def _apt_entry(text: str, identity: Identity) -> Tuple[str, str, int]:
                     have.get("Size") or "",
                 )
             )
-    if not found:
-        raise ArtifactError(
-            MISSING, f"the vendor repository publishes no {identity.text()}"
-        )
-    if len(found) > 1:
-        raise ArtifactError(
-            AMBIGUOUS,
-            f"the vendor repository publishes different files as {identity.text()}",
-        )
-    filename, digest, size = found.pop()
+    filename, digest, size = _sole_publication(found, identity)
     if not _SHA256.match(digest) or not size.isdigit():
         raise ArtifactError(INVALID, "the package index names no usable digest")
     return filename, digest, int(size)
@@ -497,28 +522,10 @@ def read_deb(
 ) -> Tuple[Dict[str, Tuple[str, str]], List[str], List[str]]:
     """``(files, directories, config)`` of a Debian package that is exactly
     ``identity``."""
-    files: Dict[str, Tuple[str, str]] = {}
-    directories: List[str] = []
-    config: List[str] = []
-    control: Dict[str, str] = {}
     try:
         with open(path, "rb") as handle:
             members = _ar_members(handle)
-            with _tar_of(handle, members, "control") as archive:
-                for entry in archive:
-                    short = entry.name.lstrip("./")
-                    if short not in ("control", "conffiles") or not entry.isreg():
-                        continue
-                    text = archive.extractfile(entry).read(_MAX_SIGNED)
-                    decoded = text.decode("utf-8", "replace")
-                    if short == "control":
-                        control = _fields(decoded)
-                    else:
-                        config = [
-                            line.split()[-1]
-                            for line in decoded.splitlines()
-                            if line.split() and line.split()[-1].startswith("/")
-                        ]
+            control, config = _deb_control(handle, members)
             if (
                 control.get("Package"),
                 control.get("Version"),
@@ -527,41 +534,7 @@ def read_deb(
                 raise ArtifactError(
                     INVALID, f"the artifact is not the package {identity.text()}"
                 )
-            total = 0
-            with _tar_of(handle, members, "data") as archive:
-                for count, entry in enumerate(archive):
-                    if count >= _MAX_ENTRIES:
-                        raise ArtifactError(INVALID, "the artifact has too many files")
-                    name = _installed_path(entry.name)
-                    if entry.isdir():
-                        directories.append(name)
-                        continue
-                    if name in files:
-                        raise ArtifactError(INVALID, "the artifact names a file twice")
-                    if entry.issym():
-                        files[name] = ("l", entry.linkname)
-                    elif entry.islnk():
-                        linked = files.get(_installed_path(entry.linkname))
-                        if linked is None:
-                            raise ArtifactError(
-                                INVALID, "the artifact links to an unknown file"
-                            )
-                        files[name] = linked
-                    elif entry.isreg():
-                        total += entry.size
-                        if total > _MAX_UNPACKED:
-                            raise ArtifactError(
-                                INVALID, "the artifact unpacks to more than allowed"
-                            )
-                        digest = hashlib.sha256()
-                        source = archive.extractfile(entry)
-                        for chunk in iter(lambda s=source: s.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                        files[name] = ("f", digest.hexdigest())
-                    else:
-                        raise ArtifactError(
-                            INVALID, "the artifact ships a special file"
-                        )
+            files, directories = _deb_data(handle, members)
     except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
         raise ArtifactError(
             INVALID, f"the artifact cannot be read: {exc}"[:200]
@@ -569,6 +542,81 @@ def read_deb(
     if not files:
         raise ArtifactError(INVALID, "the artifact ships no file")
     return files, directories, config
+
+
+def _deb_control(
+    handle: BinaryIO, members: Dict[str, Tuple[int, int]]
+) -> Tuple[Dict[str, str], List[str]]:
+    """The control fields and the declared configuration files."""
+    control: Dict[str, str] = {}
+    config: List[str] = []
+    with _tar_of(handle, members, "control") as archive:
+        for entry in archive:
+            short = entry.name.lstrip("./")
+            if short not in ("control", "conffiles") or not entry.isreg():
+                continue
+            text = archive.extractfile(entry).read(_MAX_SIGNED)
+            decoded = text.decode("utf-8", "replace")
+            if short == "control":
+                control = _fields(decoded)
+            else:
+                config = [
+                    line.split()[-1]
+                    for line in decoded.splitlines()
+                    if line.split() and line.split()[-1].startswith("/")
+                ]
+    return control, config
+
+
+def _deb_data(
+    handle: BinaryIO, members: Dict[str, Tuple[int, int]]
+) -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+    """``(files, directories)`` of the data archive, within the entry and
+    unpacked-size bounds."""
+    files: Dict[str, Tuple[str, str]] = {}
+    directories: List[str] = []
+    total = 0
+    with _tar_of(handle, members, "data") as archive:
+        for count, entry in enumerate(archive):
+            if count >= _MAX_ENTRIES:
+                raise ArtifactError(INVALID, "the artifact has too many files")
+            name = _installed_path(entry.name)
+            if entry.isdir():
+                directories.append(name)
+                continue
+            if name in files:
+                raise ArtifactError(INVALID, "the artifact names a file twice")
+            if entry.issym():
+                files[name] = ("l", entry.linkname)
+            elif entry.islnk():
+                files[name] = _hard_link(files, entry)
+            elif entry.isreg():
+                total += entry.size
+                if total > _MAX_UNPACKED:
+                    raise ArtifactError(
+                        INVALID, "the artifact unpacks to more than allowed"
+                    )
+                files[name] = ("f", _member_digest(archive, entry))
+            else:
+                raise ArtifactError(INVALID, "the artifact ships a special file")
+    return files, directories
+
+
+def _hard_link(
+    files: Dict[str, Tuple[str, str]], entry: tarfile.TarInfo
+) -> Tuple[str, str]:
+    linked = files.get(_installed_path(entry.linkname))
+    if linked is None:
+        raise ArtifactError(INVALID, "the artifact links to an unknown file")
+    return linked
+
+
+def _member_digest(archive: tarfile.TarFile, entry: tarfile.TarInfo) -> str:
+    digest = hashlib.sha256()
+    source = archive.extractfile(entry)
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 # -- RPM -----------------------------------------------------------------------
@@ -657,48 +705,47 @@ def _rpm_entry(path: Path, identity: Identity) -> Tuple[str, str, int]:
     version, _, release = identity.version.rpartition("-")
     wanted = (str(identity.epoch), version, release)
     found = set()
-    read = 0
     with _opened(path) as handle:
         for root, element in _xml_elements(handle, _MAX_INDEX_OPEN):
             if element.tag != f"{_RPM_NS}package":
                 continue
-            read += 1
-            have = element.find(f"{_RPM_NS}version")
-            if (
-                element.findtext(f"{_RPM_NS}name") == identity.name
-                and element.findtext(f"{_RPM_NS}arch") == identity.architecture
-                and have is not None
-                and (have.get("epoch") or "0", have.get("ver"), have.get("rel"))
-                == wanted
-            ):
-                checksum = element.find(f"{_RPM_NS}checksum")
-                location = element.find(f"{_RPM_NS}location")
-                size = element.find(f"{_RPM_NS}size")
-                if checksum is None or location is None or size is None:
-                    raise ArtifactError(INVALID, "a package entry is incomplete")
-                found.add(
-                    (
-                        location.get("href") or "",
-                        checksum.text if checksum.get("type") == "sha256" else "",
-                        size.get("package") or "",
-                    )
-                )
+            if _is_rpm_package(element, identity, wanted):
+                found.add(_rpm_publication(element))
             element.clear()
             # Emptying an element leaves it attached to the root.
             root.clear()
-    if not read or not found:
-        raise ArtifactError(
-            MISSING, f"the vendor repository publishes no {identity.text()}"
-        )
-    if len(found) > 1:
-        raise ArtifactError(
-            AMBIGUOUS,
-            f"the vendor repository publishes different files as {identity.text()}",
-        )
-    href, digest, size = found.pop()
+    href, digest, size = _sole_publication(found, identity)
     if not _SHA256.match(digest or "") or not size.isdigit():
         raise ArtifactError(INVALID, "the package list names no usable digest")
     return href, digest, int(size)
+
+
+def _is_rpm_package(
+    element: ElementTree.Element, identity: Identity, wanted: Tuple[str, str, str]
+) -> bool:
+    """Whether a package element is ``identity`` at ``(epoch, ver, rel)``."""
+    have = element.find(f"{_RPM_NS}version")
+    return (
+        element.findtext(f"{_RPM_NS}name") == identity.name
+        and element.findtext(f"{_RPM_NS}arch") == identity.architecture
+        and have is not None
+        and (have.get("epoch") or "0", have.get("ver"), have.get("rel")) == wanted
+    )
+
+
+def _rpm_publication(element: ElementTree.Element) -> Tuple[str, str, str]:
+    """``(location, sha256, size)`` as a package element states them. A digest
+    of another kind is left empty, which is refused later."""
+    checksum = element.find(f"{_RPM_NS}checksum")
+    location = element.find(f"{_RPM_NS}location")
+    size = element.find(f"{_RPM_NS}size")
+    if checksum is None or location is None or size is None:
+        raise ArtifactError(INVALID, "a package entry is incomplete")
+    return (
+        location.get("href") or "",
+        checksum.text if checksum.get("type") == "sha256" else "",
+        size.get("package") or "",
+    )
 
 
 def _from_rpm(cfg: Dict[str, Any], identity: Identity, folder: Path) -> Manifest:
@@ -782,66 +829,9 @@ def read_rpm(
     """``(files, directories, config, ghost)`` of an RPM that is exactly
     ``identity``, from the file digests of its header."""
     try:
-        with open(path, "rb") as handle:
-            if handle.read(96)[:4] != b"\xed\xab\xee\xdb":
-                raise ArtifactError(INVALID, "the artifact is not an RPM package")
-            _rpm_header(handle)  # the signature header
-            handle.seek((handle.tell() + 7) // 8 * 8)
-            header = _rpm_header(handle)
-
-        def one(tag: int) -> Any:
-            return (header.get(tag) or [None])[0]
-
-        if (
-            one(_TAG_NAME),
-            f"{one(_TAG_VERSION)}-{one(_TAG_RELEASE)}",
-            one(_TAG_EPOCH) or 0,
-            one(_TAG_ARCH),
-        ) != (identity.name, identity.version, identity.epoch, identity.architecture):
-            raise ArtifactError(
-                INVALID, f"the artifact is not the package {identity.text()}"
-            )
-        if one(_TAG_DIGESTALGO) != _RPM_SHA256:
-            raise ArtifactError(INVALID, "the artifact has no SHA-256 file digests")
-        columns = [
-            header[tag]
-            for tag in (
-                _TAG_BASENAMES,
-                _TAG_DIRINDEXES,
-                _TAG_FILEMODES,
-                _TAG_FILEFLAGS,
-                _TAG_FILEDIGESTS,
-                _TAG_FILELINKTOS,
-            )
-        ]
-        names = header[_TAG_DIRNAMES]
-        if len({len(c) for c in columns}) != 1:
-            raise ArtifactError(INVALID, "the RPM file list is not consistent")
-        files: Dict[str, Tuple[str, str]] = {}
-        directories: List[str] = []
-        config: List[str] = []
-        ghost: List[str] = []
-        for base, folder, mode, flags, digest, link in zip(*columns):
-            name = _installed_path(names[folder].lstrip("/") + base)
-            if flags & _RPM_GHOST:
-                ghost.append(name)
-                continue
-            kind = mode & 0o170000
-            if kind == 0o040000:
-                directories.append(name)
-                continue
-            if name in files:
-                raise ArtifactError(INVALID, "the artifact names a file twice")
-            if kind == 0o100000 and _SHA256.match(digest):
-                files[name] = ("f", digest)
-            elif kind == 0o120000 and link:
-                files[name] = ("l", link)
-            else:
-                raise ArtifactError(
-                    INVALID, "the artifact ships a file without a usable digest"
-                )
-            if flags & _RPM_CONFIG:
-                config.append(name)
+        header = _rpm_main_header(path)
+        _require_rpm_identity(header, identity)
+        files, directories, config, ghost = _rpm_file_list(header)
     except (OSError, KeyError, IndexError, struct.error, ValueError) as exc:
         raise ArtifactError(
             INVALID, f"the artifact cannot be read: {exc}"[:200]
@@ -849,6 +839,81 @@ def read_rpm(
     if not files:
         raise ArtifactError(INVALID, "the artifact ships no file")
     return files, directories, config, ghost
+
+
+def _rpm_main_header(path: Path) -> Dict[int, Any]:
+    with open(path, "rb") as handle:
+        if handle.read(96)[:4] != b"\xed\xab\xee\xdb":
+            raise ArtifactError(INVALID, "the artifact is not an RPM package")
+        _rpm_header(handle)  # the signature header
+        handle.seek((handle.tell() + 7) // 8 * 8)
+        return _rpm_header(handle)
+
+
+def _first_value(header: Dict[int, Any], tag: int) -> Any:
+    return (header.get(tag) or [None])[0]
+
+
+def _require_rpm_identity(header: Dict[int, Any], identity: Identity) -> None:
+    """Refuse a header that is not ``identity`` or lacks SHA-256 file digests."""
+    if (
+        _first_value(header, _TAG_NAME),
+        f"{_first_value(header, _TAG_VERSION)}-{_first_value(header, _TAG_RELEASE)}",
+        _first_value(header, _TAG_EPOCH) or 0,
+        _first_value(header, _TAG_ARCH),
+    ) != (identity.name, identity.version, identity.epoch, identity.architecture):
+        raise ArtifactError(
+            INVALID, f"the artifact is not the package {identity.text()}"
+        )
+    if _first_value(header, _TAG_DIGESTALGO) != _RPM_SHA256:
+        raise ArtifactError(INVALID, "the artifact has no SHA-256 file digests")
+
+
+def _rpm_file_list(
+    header: Dict[int, Any],
+) -> Tuple[Dict[str, Tuple[str, str]], List[str], List[str], List[str]]:
+    """``(files, directories, config, ghost)`` from the parallel file tags."""
+    columns = [
+        header[tag]
+        for tag in (
+            _TAG_BASENAMES,
+            _TAG_DIRINDEXES,
+            _TAG_FILEMODES,
+            _TAG_FILEFLAGS,
+            _TAG_FILEDIGESTS,
+            _TAG_FILELINKTOS,
+        )
+    ]
+    names = header[_TAG_DIRNAMES]
+    if len({len(c) for c in columns}) != 1:
+        raise ArtifactError(INVALID, "the RPM file list is not consistent")
+    files: Dict[str, Tuple[str, str]] = {}
+    directories: List[str] = []
+    config: List[str] = []
+    ghost: List[str] = []
+    for base, folder, mode, flags, digest, link in zip(*columns):
+        name = _installed_path(names[folder].lstrip("/") + base)
+        if flags & _RPM_GHOST:
+            ghost.append(name)
+            continue
+        kind = mode & 0o170000
+        if kind == 0o040000:
+            directories.append(name)
+            continue
+        if name in files:
+            raise ArtifactError(INVALID, "the artifact names a file twice")
+        files[name] = _rpm_file_record(kind, digest, link)
+        if flags & _RPM_CONFIG:
+            config.append(name)
+    return files, directories, config, ghost
+
+
+def _rpm_file_record(kind: int, digest: str, link: str) -> Tuple[str, str]:
+    if kind == 0o100000 and _SHA256.match(digest):
+        return ("f", digest)
+    if kind == 0o120000 and link:
+        return ("l", link)
+    raise ArtifactError(INVALID, "the artifact ships a file without a usable digest")
 
 
 # -- obtaining -----------------------------------------------------------------
@@ -957,30 +1022,46 @@ def _parse_listing(text: str) -> Optional[_Listing]:
     if not lines or lines[0] != "PRAXIS_ARTIFACT":
         return None
     out = _Listing({}, {}, {})
-    section = "tree"
+    section: Optional[str] = "tree"
     for line in lines[1:]:
-        if section == "tree" and line.startswith("PRAXIS_T\t"):
-            parts = line.split("\t")
-            if len(parts) != 4 or parts[2] in out.tree:
-                return None
-            out.tree[parts[2]] = (parts[1], parts[3])
-        elif section == "tree" and line == "PRAXIS_RC tree 0":
-            section = "sums"
-        elif section == "sums" and line == "PRAXIS_RC sums 0":
-            section = "outside"
-        elif section == "sums":
-            digest, gap, path = line[:64], line[64:66], line[66:]
-            if not _SHA256.match(digest) or gap != "  " or path in out.sums:
-                return None
-            out.sums[path] = digest
-        elif section == "outside" and line.startswith("PRAXIS_O\t"):
-            parts = line.split("\t")
-            if len(parts) != 4 or parts[2] in out.outside:
-                return None
-            out.outside[parts[2]] = (parts[1], parts[3])
-        else:
+        section = _read_listing_line(out, section, line)
+        if section is None:
             return None
     return out if section == "outside" else None
+
+
+def _read_listing_line(out: _Listing, section: str, line: str) -> Optional[str]:
+    """Record one line read in ``section`` and return the section that follows,
+    or None for a line that is not understood there."""
+    if section == "tree":
+        if line.startswith("PRAXIS_T\t"):
+            return section if _add_entry(out.tree, line) else None
+        return "sums" if line == "PRAXIS_RC tree 0" else None
+    if section == "sums":
+        if line == "PRAXIS_RC sums 0":
+            return "outside"
+        return section if _add_digest(out.sums, line) else None
+    if line.startswith("PRAXIS_O\t") and _add_entry(out.outside, line):
+        return section
+    return None
+
+
+def _add_entry(table: Dict[str, Tuple[str, str]], line: str) -> bool:
+    """Add a tab-separated ``marker, kind, path, detail`` line, once per path."""
+    parts = line.split("\t")
+    if len(parts) != 4 or parts[2] in table:
+        return False
+    table[parts[2]] = (parts[1], parts[3])
+    return True
+
+
+def _add_digest(sums: Dict[str, str], line: str) -> bool:
+    """Add a ``sha256sum`` output line, once per path."""
+    digest, gap, path = line[:64], line[64:66], line[66:]
+    if not _SHA256.match(digest) or gap != "  " or path in sums:
+        return False
+    sums[path] = digest
+    return True
 
 
 def _kind_problem(kind: str, value: str, found_kind: str, found: str) -> Optional[str]:

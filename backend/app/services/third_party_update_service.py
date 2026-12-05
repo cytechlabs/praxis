@@ -306,6 +306,150 @@ def offered_instances(upd: PackageUpdate) -> List[Tuple[str, Optional[str]]]:
     return [(upd.origin_repo, upd.origin_channel)] if upd.origin_repo else []
 
 
+def _package_blockers(
+    manager: Optional[str], pkg: Package, upd: PackageUpdate
+) -> List[Dict[str, str]]:
+    """Reasons that follow from the installed package and the offer itself: a
+    hold, the native ordering and how well the offering repositories are
+    known."""
+    blockers: List[Dict[str, str]] = []
+    if pkg.is_held:
+        blockers.append(_blocker(BLOCK_HELD, "the package is held"))
+    order = native_order_blocker(
+        manager,
+        pkg.installed_version,
+        pkg.epoch,
+        upd.available_version,
+        upd.available_epoch,
+    )
+    if order is not None:
+        blockers.append(order)
+    if upd.origin_sources_complete is False:
+        blockers.append(
+            _blocker(
+                BLOCK_INCOMPLETE_ORIGIN,
+                "the repositories that offer this version could not all be "
+                "established (too many sources, an unreadable source or a "
+                "lookup cut short), so it cannot be treated as an ordinary "
+                "update or approved; scan the host again",
+            )
+        )
+    if upd.origin_instances is not None and upd.origin_instances > 1:
+        blockers.append(
+            _blocker(
+                BLOCK_AMBIGUOUS_ORIGIN,
+                "this exact version is offered by more than one repository or "
+                "channel, so the source it would be installed from is ambiguous",
+            )
+        )
+    return blockers
+
+
+def _origin_trust_blockers(
+    trust: str,
+    entry: Optional[UpdateOriginTrust],
+    trust_reason: str,
+    installed_origin: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Reasons from the trust in the offered origin and, for a trusted one, from
+    whether it may replace the origin of the installed revision."""
+    if trust == origins.TRUST_UNKNOWN:
+        return [_blocker(BLOCK_UNKNOWN_ORIGIN, trust_reason)]
+    if trust != origins.TRUST_TRUSTED:
+        return [_blocker(BLOCK_UNTRUSTED, trust_reason)]
+    if installed_origin["state"] == "same" or (
+        entry is not None and entry.allow_installed_origin_change
+    ):
+        return []
+    if installed_origin["state"] == "unknown":
+        return [
+            _blocker(
+                BLOCK_INSTALLED_ORIGIN_UNKNOWN,
+                "the package manager did not record where the installed "
+                "revision came from; an administrator must review this "
+                "repository before it can replace it",
+            )
+        ]
+    return [
+        _blocker(
+            BLOCK_INSTALLED_ORIGIN_DIFFERS,
+            f"the installed revision came from {installed_origin['repository']}, "
+            "not this repository; an administrator must review the change",
+        )
+    ]
+
+
+def _metadata_blockers(meta_state: str, meta_detail: str) -> List[Dict[str, str]]:
+    """The reason a listing that is not fresh cannot vouch for its candidate."""
+    if meta_state == METADATA_STALE:
+        return [_blocker(BLOCK_STALE, meta_detail)]
+    if meta_state == METADATA_UNVERIFIED:
+        return [_blocker(BLOCK_UNVERIFIED, meta_detail)]
+    if meta_state == METADATA_MISSING:
+        return [_blocker(BLOCK_MISSING, meta_detail)]
+    return []
+
+
+def _add_application_blockers(
+    blockers: List[Dict[str, str]], application: Optional[Dict[str, Any]]
+) -> None:
+    """Append what the application mapping and its assessor say against the
+    candidate. An assessor reason already listed is not repeated."""
+    if application is None:
+        return
+    if application["capabilities"]["package_update"] == "unsupported":
+        blockers.append(
+            _blocker(
+                BLOCK_CAPABILITY,
+                "the application mapping does not support package updates",
+            )
+        )
+    elif not application["qualification"]["qualified"]:
+        blockers.append(
+            _blocker(BLOCK_NOT_QUALIFIED, application["qualification"]["reason"])
+        )
+    assessment = application["assessment"]
+    if assessment is not None:
+        for blocker in assessment["blockers"]:
+            if blocker not in blockers:
+                blockers.append(blocker)
+
+
+def _origin_view(
+    upd: PackageUpdate,
+    trust: str,
+    entry: Optional[UpdateOriginTrust],
+    trust_reason: str,
+) -> Dict[str, Any]:
+    """The offered origin of a candidate and the trust placed in it."""
+    return {
+        "repository": upd.origin_repo,
+        "channel": upd.origin_channel,
+        "priority": upd.origin_priority,
+        "sources": [
+            {"repo": repo, "channel": channel}
+            for repo, channel in offered_instances(upd)
+        ],
+        "sources_complete": upd.origin_sources_complete,
+        "trust": trust,
+        "trust_id": entry.id if entry is not None else None,
+        "trust_label": entry.label if entry is not None else None,
+        "trust_reason": trust_reason or None,
+        "accepts_installed_origin_change": bool(
+            entry is not None and entry.allow_installed_origin_change
+        ),
+    }
+
+
+def _fix_claim_view(application: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The assessor's fix claim; without one an update claims only that it is
+    available."""
+    assessment = application["assessment"] if application is not None else None
+    if assessment is not None and assessment["fix_claim"]:
+        return assessment["fix_claim"]
+    return {"claimed": False, "basis": "update_availability_only"}
+
+
 def assess_candidate(
     entries: Sequence[UpdateOriginTrust],
     pkg: Package,
@@ -349,102 +493,17 @@ def assess_candidate(
     )
     installed_origin = installed_origin_view(pkg, upd.origin_repo)
 
-    blockers: List[Dict[str, str]] = []
-    if pkg.is_held:
-        blockers.append({"code": BLOCK_HELD, "message": "the package is held"})
-    order = native_order_blocker(
-        manager,
-        pkg.installed_version,
-        pkg.epoch,
-        upd.available_version,
-        upd.available_epoch,
+    blockers = _package_blockers(manager, pkg, upd)
+    blockers.extend(
+        _origin_trust_blockers(trust, entry, trust_reason, installed_origin)
     )
-    if order is not None:
-        blockers.append(order)
-    if incomplete_origin:
-        blockers.append(
-            {
-                "code": BLOCK_INCOMPLETE_ORIGIN,
-                "message": (
-                    "the repositories that offer this version could not all be "
-                    "established (too many sources, an unreadable source or a "
-                    "lookup cut short), so it cannot be treated as an ordinary "
-                    "update or approved; scan the host again"
-                ),
-            }
-        )
-    if upd.origin_instances is not None and upd.origin_instances > 1:
-        blockers.append(
-            {
-                "code": BLOCK_AMBIGUOUS_ORIGIN,
-                "message": (
-                    "this exact version is offered by more than one repository or "
-                    "channel, so the source it would be installed from is ambiguous"
-                ),
-            }
-        )
-    if trust == origins.TRUST_UNKNOWN:
-        blockers.append({"code": BLOCK_UNKNOWN_ORIGIN, "message": trust_reason})
-    elif trust != origins.TRUST_TRUSTED:
-        blockers.append({"code": BLOCK_UNTRUSTED, "message": trust_reason})
-    elif installed_origin["state"] != "same" and not (
-        entry is not None and entry.allow_installed_origin_change
-    ):
-        if installed_origin["state"] == "unknown":
-            blockers.append(
-                {
-                    "code": BLOCK_INSTALLED_ORIGIN_UNKNOWN,
-                    "message": (
-                        "the package manager did not record where the installed "
-                        "revision came from; an administrator must review this "
-                        "repository before it can replace it"
-                    ),
-                }
-            )
-        else:
-            blockers.append(
-                {
-                    "code": BLOCK_INSTALLED_ORIGIN_DIFFERS,
-                    "message": (
-                        f"the installed revision came from {installed_origin['repository']}, "
-                        "not this repository; an administrator must review the change"
-                    ),
-                }
-            )
-    for repo, (instance_state, _entry, instance_reason) in instance_trust[1:]:
-        if instance_state != origins.TRUST_TRUSTED:
-            blockers.append(
-                {
-                    "code": BLOCK_UNTRUSTED,
-                    "message": f"also offered by {repo}: {instance_reason}",
-                }
-            )
-    if meta_state == METADATA_STALE:
-        blockers.append({"code": BLOCK_STALE, "message": meta_detail})
-    elif meta_state == METADATA_UNVERIFIED:
-        blockers.append({"code": BLOCK_UNVERIFIED, "message": meta_detail})
-    elif meta_state == METADATA_MISSING:
-        blockers.append({"code": BLOCK_MISSING, "message": meta_detail})
-    if application is not None:
-        if application["capabilities"]["package_update"] == "unsupported":
-            blockers.append(
-                {
-                    "code": BLOCK_CAPABILITY,
-                    "message": "the application mapping does not support package updates",
-                }
-            )
-        elif not application["qualification"]["qualified"]:
-            blockers.append(
-                {
-                    "code": BLOCK_NOT_QUALIFIED,
-                    "message": application["qualification"]["reason"],
-                }
-            )
-        assessment = application["assessment"]
-        if assessment is not None:
-            for blocker in assessment["blockers"]:
-                if blocker not in blockers:
-                    blockers.append(blocker)
+    blockers.extend(
+        _blocker(BLOCK_UNTRUSTED, f"also offered by {repo}: {instance_reason}")
+        for repo, (instance_state, _entry, instance_reason) in instance_trust[1:]
+        if instance_state != origins.TRUST_TRUSTED
+    )
+    blockers.extend(_metadata_blockers(meta_state, meta_detail))
+    _add_application_blockers(blockers, application)
 
     return {
         "system_id": pkg.system_id,
@@ -459,23 +518,7 @@ def assess_candidate(
         "offered_epoch": upd.available_epoch,
         "offered_architecture": upd.available_arch,
         "update_type": upd.update_type,
-        "origin": {
-            "repository": upd.origin_repo,
-            "channel": upd.origin_channel,
-            "priority": upd.origin_priority,
-            "sources": [
-                {"repo": repo, "channel": channel}
-                for repo, channel in offered_instances(upd)
-            ],
-            "sources_complete": upd.origin_sources_complete,
-            "trust": trust,
-            "trust_id": entry.id if entry is not None else None,
-            "trust_label": entry.label if entry is not None else None,
-            "trust_reason": trust_reason or None,
-            "accepts_installed_origin_change": bool(
-                entry is not None and entry.allow_installed_origin_change
-            ),
-        },
+        "origin": _origin_view(upd, trust, entry, trust_reason),
         "observed_at": _iso(upd.observed_at),
         "listing_state": upd.listing_state,
         "metadata": {"state": meta_state, "detail": meta_detail or None},
@@ -484,16 +527,7 @@ def assess_candidate(
         # the candidate ordering. It is shown, not treated as a block.
         "pinned": upd.origin_priority is not None and upd.origin_priority >= 1000,
         "application": application,
-        "fix_claim": (
-            application["assessment"]["fix_claim"]
-            if application is not None
-            and application["assessment"] is not None
-            and application["assessment"]["fix_claim"]
-            else {
-                "claimed": False,
-                "basis": "update_availability_only",
-            }
-        ),
+        "fix_claim": _fix_claim_view(application),
         "governed": governed,
         "path": POLICY_REPOSITORY if governed else POLICY_ORDINARY,
         # The repository path's reasons. An ordinary update keeps its established
@@ -553,30 +587,22 @@ def list_candidates(
     }
 
 
-def observed_origins(
-    db: Session, *, system_ids: Optional[Set[int]] = None
-) -> List[Dict[str, Any]]:
-    """Repositories the fleet's candidates come from, with their trust state and
-    whether an application mapping suggests them. Suggestion never trusts."""
-    if system_ids is not None and not system_ids:
-        return []
-    query = (
-        db.query(PackageUpdate, Package)
-        .join(Package, Package.id == PackageUpdate.package_id)
-        .filter(
-            Package.system_id == PackageUpdate.system_id,
-            PackageUpdate.origin_repo.isnot(None),
-        )
-    )
-    if system_ids is not None:
-        query = query.filter(PackageUpdate.system_id.in_(system_ids))
-    entries = origins.list_trusts(db)
+def _mapping_suggestions() -> Dict[Tuple[str, str], str]:
+    """The mapping that suggests each ``(manager, origin)``."""
     suggestions: Dict[Tuple[str, str], str] = {}
     for doc in mappings.list_mappings():
         for item in doc["trusted_origins"]:
             suggestions[(item["manager"], item["origin"])] = doc["id"]
+    return suggestions
+
+
+def _repository_groups(
+    rows: Iterable[Tuple[PackageUpdate, Package]],
+) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
+    """Hosts and package names per ``(manager, repository, suite)`` that offers
+    a candidate."""
     groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    for upd, pkg in query:
+    for upd, pkg in rows:
         manager = origins.package_manager_for_type(pkg.package_type)
         if manager is None:
             continue
@@ -596,18 +622,48 @@ def observed_origins(
             )
             group["systems"].add(upd.system_id)
             group["packages"].add(pkg.name)
+    return groups
+
+
+def _suggesting_mapping(
+    suggestions: Dict[Tuple[str, str], str], manager: str, repo: str
+) -> Optional[str]:
+    """The mapping whose suggested origin covers the repository; the last one
+    listed wins. An APT origin also covers the paths below it."""
+    suggested_by = None
+    for (s_manager, s_origin), mapping_id in suggestions.items():
+        if s_manager == manager and (
+            repo == s_origin
+            or (manager == origins.MANAGER_APT and repo.startswith(s_origin + "/"))
+        ):
+            suggested_by = mapping_id
+    return suggested_by
+
+
+def observed_origins(
+    db: Session, *, system_ids: Optional[Set[int]] = None
+) -> List[Dict[str, Any]]:
+    """Repositories the fleet's candidates come from, with their trust state and
+    whether an application mapping suggests them. Suggestion never trusts."""
+    if system_ids is not None and not system_ids:
+        return []
+    query = (
+        db.query(PackageUpdate, Package)
+        .join(Package, Package.id == PackageUpdate.package_id)
+        .filter(
+            Package.system_id == PackageUpdate.system_id,
+            PackageUpdate.origin_repo.isnot(None),
+        )
+    )
+    if system_ids is not None:
+        query = query.filter(PackageUpdate.system_id.in_(system_ids))
+    entries = origins.list_trusts(db)
+    suggestions = _mapping_suggestions()
     result = []
-    for (manager, repo, suite), group in sorted(groups.items()):
+    for (manager, repo, suite), group in sorted(_repository_groups(query).items()):
         trust, entry, reason = origins.evaluate_trust(
             entries, manager, repo, f"{suite}/" if suite else None
         )
-        suggested_by = None
-        for (s_manager, s_origin), mapping_id in suggestions.items():
-            if s_manager == manager and (
-                repo == s_origin
-                or (manager == origins.MANAGER_APT and repo.startswith(s_origin + "/"))
-            ):
-                suggested_by = mapping_id
         result.append(
             {
                 "package_manager": manager,
@@ -618,7 +674,7 @@ def observed_origins(
                 "trust": trust,
                 "trust_id": entry.id if entry is not None else None,
                 "trust_reason": reason or None,
-                "suggested_by_mapping": suggested_by,
+                "suggested_by_mapping": _suggesting_mapping(suggestions, manager, repo),
             }
         )
     return result
@@ -696,6 +752,125 @@ def current_governance(
     return mapped or any(v["governed"] for v in views), views
 
 
+def _selection_blockers(
+    upd: PackageUpdate,
+    version: str,
+    epoch: Optional[int],
+    architecture: Optional[str],
+) -> List[Dict[str, str]]:
+    """How the current offer departs from the explicitly named candidate."""
+    blockers: List[Dict[str, str]] = []
+    if upd.available_version != version or (
+        epoch is not None and upd.available_epoch not in (None, epoch)
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED,
+                f"the inventory now offers {upd.available_version}, not {version}",
+            )
+        )
+    if architecture and upd.available_arch not in (None, architecture):
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED,
+                "the offered architecture differs from the selected one",
+            )
+        )
+    return blockers
+
+
+def _installed_snapshot_blockers(
+    snapshot: Dict[str, Any], pkg: Package, view: Dict[str, Any]
+) -> List[Dict[str, str]]:
+    """How the installed revision and its origin moved since the snapshot."""
+    blockers: List[Dict[str, str]] = []
+    reviewed_installed = snapshot.get("installed_version")
+    if reviewed_installed and reviewed_installed != pkg.installed_version:
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_CHANGED,
+                "the installed revision changed since the candidate was selected",
+            )
+        )
+    if (
+        "installed_origin_repo" in snapshot
+        and snapshot["installed_origin_repo"] != view["installed_origin"]["repository"]
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_ORIGIN_CHANGED,
+                "the recorded origin of the installed revision changed since the candidate was selected",
+            )
+        )
+    return blockers
+
+
+def _offer_snapshot_blockers(
+    snapshot: Dict[str, Any], upd: PackageUpdate
+) -> List[Dict[str, str]]:
+    """How the offer, its repositories and its priority moved since the
+    snapshot."""
+    blockers: List[Dict[str, str]] = []
+    if snapshot.get("origin_repo") and upd.origin_repo != snapshot["origin_repo"]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "the candidate no longer comes from the repository that was selected",
+            )
+        )
+    if (
+        "origin_sources_complete" in snapshot
+        and snapshot["origin_sources_complete"] != upd.origin_sources_complete
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "how completely the offering repositories were established changed since approval",
+            )
+        )
+    if "origin_sources" in snapshot and {
+        (x.get("repo"), x.get("channel")) for x in snapshot["origin_sources"]
+    } != set(offered_instances(upd)):
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "the set of repositories offering the candidate changed since it was approved",
+            )
+        )
+    if snapshot.get("offered_version") and (
+        upd.available_version != snapshot["offered_version"]
+        or upd.available_epoch != snapshot.get("offered_epoch")
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED, "the offered revision differs from the approved one"
+            )
+        )
+    if (
+        snapshot.get("origin_priority") is not None
+        and upd.origin_priority != snapshot["origin_priority"]
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_PIN_CHANGED,
+                "the repository priority changed since the candidate was selected",
+            )
+        )
+    return blockers
+
+
+def _unique_blockers(blockers: Iterable[Dict[str, str]]) -> List[Dict[str, str]]:
+    """The first blocker of each ``(code, message)``, in order."""
+    seen: Set[Tuple[str, str]] = set()
+    unique = []
+    for blocker in blockers:
+        key = (blocker["code"], blocker["message"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(blocker)
+    return unique
+
+
 def validate_candidate(
     db: Session,
     *,
@@ -723,10 +898,10 @@ def validate_candidate(
             "valid": False,
             "candidate": None,
             "blockers": [
-                {
-                    "code": BLOCK_NOT_OFFERED,
-                    "message": "the host's inventory no longer offers an update for this package",
-                }
+                _blocker(
+                    BLOCK_NOT_OFFERED,
+                    "the host's inventory no longer offers an update for this package",
+                )
             ],
         }
     host = db.query(System).filter(System.id == system_id).first()
@@ -735,113 +910,41 @@ def validate_candidate(
     # An explicit request is a request for the repository path, so the strict
     # reasons apply whether or not anything names the candidate yet.
     blockers: List[Dict[str, str]] = list(view["strict_blockers"])
-    if upd.available_version != version or (
-        epoch is not None and upd.available_epoch not in (None, epoch)
-    ):
-        blockers.append(
-            {
-                "code": BLOCK_CHANGED,
-                "message": f"the inventory now offers {upd.available_version}, not {version}",
-            }
-        )
-    if architecture and upd.available_arch not in (None, architecture):
-        blockers.append(
-            {
-                "code": BLOCK_CHANGED,
-                "message": "the offered architecture differs from the selected one",
-            }
-        )
+    blockers.extend(_selection_blockers(upd, version, epoch, architecture))
     if snapshot:
-        reviewed_installed = snapshot.get("installed_version")
-        if reviewed_installed and reviewed_installed != pkg.installed_version:
-            blockers.append(
-                {
-                    "code": BLOCK_INSTALLED_CHANGED,
-                    "message": "the installed revision changed since the candidate was selected",
-                }
-            )
-        if (
-            "installed_origin_repo" in snapshot
-            and snapshot["installed_origin_repo"]
-            != view["installed_origin"]["repository"]
-        ):
-            blockers.append(
-                {
-                    "code": BLOCK_INSTALLED_ORIGIN_CHANGED,
-                    "message": "the recorded origin of the installed revision changed since the candidate was selected",
-                }
-            )
-        if snapshot.get("origin_repo") and upd.origin_repo != snapshot["origin_repo"]:
-            blockers.append(
-                {
-                    "code": BLOCK_ORIGIN_CHANGED,
-                    "message": "the candidate no longer comes from the repository that was selected",
-                }
-            )
-        if (
-            "origin_sources_complete" in snapshot
-            and snapshot["origin_sources_complete"] != upd.origin_sources_complete
-        ):
-            blockers.append(
-                {
-                    "code": BLOCK_ORIGIN_CHANGED,
-                    "message": "how completely the offering repositories were established changed since approval",
-                }
-            )
-        if "origin_sources" in snapshot and {
-            (x.get("repo"), x.get("channel")) for x in snapshot["origin_sources"]
-        } != set(offered_instances(upd)):
-            blockers.append(
-                {
-                    "code": BLOCK_ORIGIN_CHANGED,
-                    "message": "the set of repositories offering the candidate changed since it was approved",
-                }
-            )
-        if snapshot.get("offered_version") and (
-            upd.available_version != snapshot["offered_version"]
-            or upd.available_epoch != snapshot.get("offered_epoch")
-        ):
-            blockers.append(
-                {
-                    "code": BLOCK_CHANGED,
-                    "message": "the offered revision differs from the approved one",
-                }
-            )
-        if (
-            snapshot.get("origin_priority") is not None
-            and upd.origin_priority != snapshot["origin_priority"]
-        ):
-            blockers.append(
-                {
-                    "code": BLOCK_PIN_CHANGED,
-                    "message": "the repository priority changed since the candidate was selected",
-                }
-            )
-    app = view["application"]
-    if snapshot and app is not None and app.get("assessment"):
-        doc = mappings.get_mapping(app["mapping_id"])
-        assessor = _assessor(doc) if doc else None
-        if assessor is not None and "topology" in app["assessment"]:
-            blockers.extend(
-                assessor.changed_since(snapshot.get("assessment"), app["assessment"])
-            )
-    seen: Set[Tuple[str, str]] = set()
-    unique = []
-    for blocker in blockers:
-        key = (blocker["code"], blocker["message"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(blocker)
+        blockers.extend(_installed_snapshot_blockers(snapshot, pkg, view))
+        blockers.extend(_offer_snapshot_blockers(snapshot, upd))
+        blockers.extend(_assessment_change_blockers(snapshot, view["application"]))
+    unique = _unique_blockers(blockers)
     return {"valid": not unique, "candidate": view, "blockers": unique}
 
 
-def _assessment_snapshot(app: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """What the product assessor's verdict rested on, recorded at approval."""
+def _topology_assessor(app: Optional[Dict[str, Any]]) -> Any:
+    """The assessor behind a verdict that rests on an installation topology, or
+    None when there is no such verdict."""
     if not app or not app.get("assessment"):
         return None
     doc = mappings.get_mapping(app["mapping_id"])
     assessor = _assessor(doc) if doc else None
     if assessor is None or "topology" not in app["assessment"]:
+        return None
+    return assessor
+
+
+def _assessment_change_blockers(
+    snapshot: Dict[str, Any], app: Optional[Dict[str, Any]]
+) -> List[Dict[str, str]]:
+    """How the product assessor's verdict moved since the snapshot."""
+    assessor = _topology_assessor(app)
+    if assessor is None:
+        return []
+    return list(assessor.changed_since(snapshot.get("assessment"), app["assessment"]))
+
+
+def _assessment_snapshot(app: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """What the product assessor's verdict rested on, recorded at approval."""
+    assessor = _topology_assessor(app)
+    if assessor is None:
         return None
     return assessor.snapshot(app["assessment"])
 
@@ -1131,6 +1234,186 @@ def _held_by_listing(listing: str, name: str, arch: Optional[str]) -> bool:
     return False
 
 
+def _output(outputs: Sequence[str], index: int) -> str:
+    """What the command at ``index`` printed, empty when there is no answer."""
+    return outputs[index] if len(outputs) > index else ""
+
+
+def _installed_rpm_rows(stdout: str, name: str, arch: Optional[str]) -> List[List[str]]:
+    """The ``rpm -q`` rows for exactly this package identity."""
+    return [r for r in _rows(stdout, 4) if r[0] == name and r[1] == arch]
+
+
+def _installed_rpm_epoch(raw_epoch: str) -> Optional[int]:
+    """The epoch ``rpm -q`` printed. An installed package without an Epoch tag
+    has epoch 0 in RPM semantics; anything else must be a number, and None means
+    it could not be read."""
+    if raw_epoch == "(none)":
+        return 0
+    return int(raw_epoch) if raw_epoch.isdigit() else None
+
+
+def _not_one_installed(name: str, arch: Optional[str]) -> Dict[str, str]:
+    return _blocker(
+        BLOCK_INSTALLED_CHANGED,
+        f"the host does not report exactly one installed {name}.{arch}",
+    )
+
+
+def _live_apt_entry_blockers(
+    entry: Any, name: str, version: str, snapshot: Dict[str, Any]
+) -> List[Dict[str, str]]:
+    """What APT's current policy for the package says against the approval."""
+    blockers: List[Dict[str, str]] = []
+    reviewed = snapshot.get("installed_version")
+    if not reviewed or entry.installed != reviewed:
+        blockers.append(
+            _blocker(
+                BLOCK_INSTALLED_CHANGED,
+                f"the host has {entry.installed or 'nothing'} installed, not the approved {reviewed}",
+            )
+        )
+    if entry.candidate != version:
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED,
+                f"APT's Candidate is {entry.candidate or 'none'}, not the approved {version}",
+            )
+        )
+    row = entry.versions.get(version)
+    if row is None:
+        blockers.append(
+            _blocker(BLOCK_NOT_OFFERED, f"no repository offers {name} {version}")
+        )
+    elif (
+        snapshot.get("origin_priority") is not None
+        and row.priority != snapshot["origin_priority"]
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_PIN_CHANGED,
+                f"the priority of this version is {row.priority}, not the approved {snapshot['origin_priority']}",
+            )
+        )
+    return blockers
+
+
+def _evaluate_live_apt(
+    name: str, version: str, snapshot: Dict[str, Any], outputs: Sequence[str]
+) -> List[Dict[str, str]]:
+    """Blockers from ``apt-mark showhold`` and ``apt-cache policy``."""
+    arch = _probe_arch(snapshot)
+    blockers: List[Dict[str, str]] = []
+    if _held_by_listing(_output(outputs, 0), name, arch):
+        blockers.append(
+            _blocker(BLOCK_HELD, f"{name} is held on the host (apt-mark hold)")
+        )
+    policy = origins.parse_apt_policy(_output(outputs, 1))
+    entry = origins.apt_policy_entry(policy, name, arch)
+    if entry is None:
+        blockers.append(
+            _blocker(BLOCK_NOT_OFFERED, f"the host reports no package {name}:{arch}")
+        )
+        return blockers
+    blockers.extend(_live_apt_entry_blockers(entry, name, version, snapshot))
+    return blockers
+
+
+def _live_rpm_installed_blockers(
+    name: str, arch: Optional[str], snapshot: Dict[str, Any], stdout: str
+) -> List[Dict[str, str]]:
+    """Whether the host still has exactly the approved installed revision."""
+    installed_rows = _installed_rpm_rows(stdout, name, arch)
+    if len(installed_rows) != 1:
+        return [_not_one_installed(name, arch)]
+    raw_epoch, evr = installed_rows[0][2], installed_rows[0][3]
+    live_epoch = _installed_rpm_epoch(raw_epoch)
+    if evr != snapshot.get("installed_version") or live_epoch != snapshot.get(
+        "installed_epoch"
+    ):
+        return [
+            _blocker(
+                BLOCK_INSTALLED_CHANGED,
+                "the installed revision or epoch changed since approval",
+            )
+        ]
+    return []
+
+
+def _live_rpm_offer_blockers(
+    name: str, arch: Optional[str], epoch: Optional[int], version: str, stdout: str
+) -> List[Dict[str, str]]:
+    """Whether the upgrade listing still offers the approved revision and
+    nothing newer. A revision that cannot be ordered blocks."""
+    blockers: List[Dict[str, str]] = []
+    offered = False
+    newer: List[str] = []
+    for row in _rows(stdout, 4):
+        if row[0] != name or row[1] != arch:
+            continue
+        raw_epoch, _, evr = row[2].partition(":")
+        if not raw_epoch.isdigit():
+            continue
+        if evr == version and int(raw_epoch) == epoch:
+            offered = True
+            continue
+        try:
+            if (
+                native.compare_versions(
+                    native.SCHEME_RPM, f"{raw_epoch}:{evr}", f"{epoch}:{version}"
+                )
+                > 0
+            ):
+                newer.append(f"{raw_epoch}:{evr}")
+        except native.PackageVersionError:
+            blockers.append(
+                _blocker(
+                    BLOCK_VERSION_UNREADABLE,
+                    f"the host offers a revision of {name} that cannot be ordered",
+                )
+            )
+    if not offered:
+        blockers.append(
+            _blocker(
+                BLOCK_NOT_OFFERED,
+                f"the host no longer offers {name}-{epoch}:{version}.{arch}",
+            )
+        )
+    if newer:
+        blockers.append(
+            _blocker(
+                BLOCK_CHANGED,
+                f"the repositories now also offer {name} {max(newer)}, newer than "
+                f"the approved {epoch}:{version}",
+            )
+        )
+    return blockers
+
+
+def _evaluate_live_rpm(
+    name: str, version: str, snapshot: Dict[str, Any], outputs: Sequence[str]
+) -> List[Dict[str, str]]:
+    """Blockers from the installed identity, the version locks, the upgrade
+    listing and the dry run of the exact spec."""
+    arch = _probe_arch(snapshot)
+    epoch = snapshot.get("offered_epoch")
+    blockers = _live_rpm_installed_blockers(name, arch, snapshot, _output(outputs, 0))
+    if _held_by_listing(_output(outputs, 1), name, arch):
+        blockers.append(
+            _blocker(BLOCK_HELD, f"{name} is locked on the host (dnf versionlock)")
+        )
+    blockers.extend(
+        _live_rpm_offer_blockers(name, arch, epoch, version, _output(outputs, 2))
+    )
+    # The package manager's own resolution of the exact spec, which is what
+    # would be sent. A candidate that the listings show can still resolve
+    # differently, so the list is not taken as the answer.
+    blockers.extend(
+        _resolution_blockers(_output(outputs, 3), name, arch, epoch, version)
+    )
+    return blockers
+
+
 def evaluate_live(
     *,
     manager: str,
@@ -1144,139 +1427,10 @@ def evaluate_live(
     install exactly the approved candidate. The origin is not judged here: an
     ordinary package is installed from whatever the host's own configuration
     offers, and the exact identity is what must not move."""
-    arch = _probe_arch(snapshot)
-    blockers: List[Dict[str, str]] = []
     if manager == origins.MANAGER_APT:
-        holds = outputs[0] if outputs else ""
-        stdout = outputs[1] if len(outputs) > 1 else ""
-        if _held_by_listing(holds, name, arch):
-            blockers.append(
-                _blocker(BLOCK_HELD, f"{name} is held on the host (apt-mark hold)")
-            )
-        entry = origins.apt_policy_entry(origins.parse_apt_policy(stdout), name, arch)
-        if entry is None:
-            blockers.append(
-                _blocker(
-                    BLOCK_NOT_OFFERED, f"the host reports no package {name}:{arch}"
-                )
-            )
-            return blockers
-        reviewed = snapshot.get("installed_version")
-        if not reviewed or entry.installed != reviewed:
-            blockers.append(
-                _blocker(
-                    BLOCK_INSTALLED_CHANGED,
-                    f"the host has {entry.installed or 'nothing'} installed, not the approved {reviewed}",
-                )
-            )
-        if entry.candidate != version:
-            blockers.append(
-                _blocker(
-                    BLOCK_CHANGED,
-                    f"APT's Candidate is {entry.candidate or 'none'}, not the approved {version}",
-                )
-            )
-        row = entry.versions.get(version)
-        if row is None:
-            blockers.append(
-                _blocker(BLOCK_NOT_OFFERED, f"no repository offers {name} {version}")
-            )
-        elif (
-            snapshot.get("origin_priority") is not None
-            and row.priority != snapshot["origin_priority"]
-        ):
-            blockers.append(
-                _blocker(
-                    BLOCK_PIN_CHANGED,
-                    f"the priority of this version is {row.priority}, not the approved {snapshot['origin_priority']}",
-                )
-            )
-        return blockers
+        return _evaluate_live_apt(name, version, snapshot, outputs)
     if manager == origins.MANAGER_RPM:
-        epoch = snapshot.get("offered_epoch")
-        installed_rows = [
-            r
-            for r in _rows(outputs[0] if outputs else "", 4)
-            if r[0] == name and r[1] == arch
-        ]
-        if len(installed_rows) != 1:
-            blockers.append(
-                _blocker(
-                    BLOCK_INSTALLED_CHANGED,
-                    f"the host does not report exactly one installed {name}.{arch}",
-                )
-            )
-        else:
-            raw_epoch, evr = installed_rows[0][2], installed_rows[0][3]
-            live_epoch = (
-                0
-                if raw_epoch == "(none)"
-                else (int(raw_epoch) if raw_epoch.isdigit() else None)
-            )
-            if evr != snapshot.get("installed_version") or live_epoch != snapshot.get(
-                "installed_epoch"
-            ):
-                blockers.append(
-                    _blocker(
-                        BLOCK_INSTALLED_CHANGED,
-                        "the installed revision or epoch changed since approval",
-                    )
-                )
-        locks = outputs[1] if len(outputs) > 1 else ""
-        if _held_by_listing(locks, name, arch):
-            blockers.append(
-                _blocker(BLOCK_HELD, f"{name} is locked on the host (dnf versionlock)")
-            )
-        offered = False
-        newer: List[str] = []
-        for row in _rows(outputs[2] if len(outputs) > 2 else "", 4):
-            if row[0] != name or row[1] != arch:
-                continue
-            raw_epoch, _, evr = row[2].partition(":")
-            if not raw_epoch.isdigit():
-                continue
-            if evr == version and int(raw_epoch) == epoch:
-                offered = True
-                continue
-            try:
-                if (
-                    native.compare_versions(
-                        native.SCHEME_RPM, f"{raw_epoch}:{evr}", f"{epoch}:{version}"
-                    )
-                    > 0
-                ):
-                    newer.append(f"{raw_epoch}:{evr}")
-            except native.PackageVersionError:
-                blockers.append(
-                    _blocker(
-                        BLOCK_VERSION_UNREADABLE,
-                        f"the host offers a revision of {name} that cannot be ordered",
-                    )
-                )
-        if not offered:
-            blockers.append(
-                _blocker(
-                    BLOCK_NOT_OFFERED,
-                    f"the host no longer offers {name}-{epoch}:{version}.{arch}",
-                )
-            )
-        if newer:
-            blockers.append(
-                _blocker(
-                    BLOCK_CHANGED,
-                    f"the repositories now also offer {name} {max(newer)}, newer than "
-                    f"the approved {epoch}:{version}",
-                )
-            )
-        # The package manager's own resolution of the exact spec, which is what
-        # would be sent. A candidate that the listings show can still resolve
-        # differently, so the list is not taken as the answer.
-        blockers.extend(
-            _resolution_blockers(
-                outputs[3] if len(outputs) > 3 else "", name, arch, epoch, version
-            )
-        )
-        return blockers
+        return _evaluate_live_rpm(name, version, snapshot, outputs)
     return [
         _blocker(
             BLOCK_PROBE_FAILED, "no repository check exists for this package manager"
@@ -1309,6 +1463,75 @@ def install_spec(
 
 def _blocker(code: str, message: str) -> Dict[str, str]:
     return {"code": code, "message": message}
+
+
+def _apt_source_blockers(
+    entries: Sequence[UpdateOriginTrust],
+    name: str,
+    version: str,
+    sources: Sequence[Any],
+) -> List[Dict[str, str]]:
+    """Blockers from the set of sources that offer the version."""
+    blockers: List[Dict[str, str]] = []
+    # Priorities say which instance APT prefers today, not which one a later
+    # pin or a new source will prefer, and Praxis cannot bind the install to
+    # one instance. A version offered by more than one source or channel is
+    # therefore ambiguous whatever their priorities are.
+    instances = {(s.repo, s.channel) for s in sources}
+    if len(instances) > 1:
+        blockers.append(
+            _blocker(
+                BLOCK_AMBIGUOUS_ORIGIN,
+                "this exact version is offered by more than one repository or channel, "
+                "so the source it would be installed from is ambiguous",
+            )
+        )
+    for source in sources:
+        trust, _entry, reason = origins.evaluate_trust(
+            entries, origins.MANAGER_APT, source.repo, source.channel
+        )
+        if trust != origins.TRUST_TRUSTED:
+            blockers.append(
+                _blocker(
+                    BLOCK_UNTRUSTED,
+                    f"{name} {version} is offered by {source.repo}: {reason}",
+                )
+            )
+    return blockers
+
+
+def _apt_reviewed_origin_blockers(
+    snapshot: Dict[str, Any], row: Any
+) -> List[Dict[str, str]]:
+    """How the source APT lists first and the priority of the version differ
+    from what was reviewed."""
+    blockers: List[Dict[str, str]] = []
+    primary = row.sources[0]
+    if snapshot.get("origin_repo") and primary.repo != snapshot["origin_repo"]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "APT would install the candidate from a different repository than the one selected",
+            )
+        )
+    if snapshot.get("origin_channel") and primary.channel != snapshot["origin_channel"]:
+        blockers.append(
+            _blocker(
+                BLOCK_ORIGIN_CHANGED,
+                "APT would install the candidate from a different channel than the one selected",
+            )
+        )
+    if (
+        snapshot.get("origin_priority") is not None
+        and row.priority != snapshot["origin_priority"]
+    ):
+        blockers.append(
+            _blocker(
+                BLOCK_PIN_CHANGED,
+                f"the priority of this version is {row.priority}, not the reviewed {snapshot['origin_priority']}",
+            )
+        )
+    return blockers
 
 
 def _evaluate_apt(
@@ -1354,55 +1577,8 @@ def _evaluate_apt(
             _blocker(BLOCK_NOT_OFFERED, f"no repository offers {name} {version}")
         )
         return blockers
-    # Priorities say which instance APT prefers today, not which one a later
-    # pin or a new source will prefer, and Praxis cannot bind the install to
-    # one instance. A version offered by more than one source or channel is
-    # therefore ambiguous whatever their priorities are.
-    instances = {(s.repo, s.channel) for s in row.sources}
-    if len(instances) > 1:
-        blockers.append(
-            _blocker(
-                BLOCK_AMBIGUOUS_ORIGIN,
-                "this exact version is offered by more than one repository or channel, "
-                "so the source it would be installed from is ambiguous",
-            )
-        )
-    for source in row.sources:
-        trust, _entry, reason = origins.evaluate_trust(
-            entries, origins.MANAGER_APT, source.repo, source.channel
-        )
-        if trust != origins.TRUST_TRUSTED:
-            blockers.append(
-                _blocker(
-                    BLOCK_UNTRUSTED,
-                    f"{name} {version} is offered by {source.repo}: {reason}",
-                )
-            )
-    primary = row.sources[0]
-    if snapshot.get("origin_repo") and primary.repo != snapshot["origin_repo"]:
-        blockers.append(
-            _blocker(
-                BLOCK_ORIGIN_CHANGED,
-                "APT would install the candidate from a different repository than the one selected",
-            )
-        )
-    if snapshot.get("origin_channel") and primary.channel != snapshot["origin_channel"]:
-        blockers.append(
-            _blocker(
-                BLOCK_ORIGIN_CHANGED,
-                "APT would install the candidate from a different channel than the one selected",
-            )
-        )
-    if (
-        snapshot.get("origin_priority") is not None
-        and row.priority != snapshot["origin_priority"]
-    ):
-        blockers.append(
-            _blocker(
-                BLOCK_PIN_CHANGED,
-                f"the priority of this version is {row.priority}, not the reviewed {snapshot['origin_priority']}",
-            )
-        )
+    blockers.extend(_apt_source_blockers(entries, name, version, row.sources))
+    blockers.extend(_apt_reviewed_origin_blockers(snapshot, row))
     return blockers
 
 
@@ -1415,77 +1591,67 @@ def _rows(stdout: str, width: int) -> List[List[str]]:
     return rows
 
 
-def _evaluate_rpm(
-    entries: Sequence[UpdateOriginTrust],
-    name: str,
-    version: str,
-    snapshot: Dict[str, Any],
-    outputs: Sequence[str],
+def _selected_rpm_installed_blockers(
+    name: str, arch: str, snapshot: Dict[str, Any], stdout: str
 ) -> List[Dict[str, str]]:
-    arch = _probe_arch(snapshot)
-    epoch = snapshot.get("offered_epoch")
-    if not arch or epoch is None:
+    """Whether the host still has exactly the reviewed installed revision. An
+    epoch that cannot be read never matches."""
+    installed_rows = _installed_rpm_rows(stdout, name, arch)
+    if len(installed_rows) != 1:
+        return [_not_one_installed(name, arch)]
+    _n, _a, raw_epoch, evr = installed_rows[0][:4]
+    live_epoch = _installed_rpm_epoch(raw_epoch)
+    if (
+        evr != snapshot.get("installed_version")
+        or live_epoch is None
+        or live_epoch != snapshot.get("installed_epoch")
+    ):
         return [
             _blocker(
-                BLOCK_IDENTITY,
-                "the epoch or architecture of the candidate is not recorded; scan the host again",
+                BLOCK_INSTALLED_CHANGED,
+                "the installed revision or epoch changed since the candidate was selected",
             )
         ]
-    blockers: List[Dict[str, str]] = []
-    installed_rows = [
-        r
-        for r in _rows(outputs[0] if outputs else "", 4)
-        if r[0] == name and r[1] == arch
-    ]
-    reviewed = snapshot.get("installed_version")
-    reviewed_epoch = snapshot.get("installed_epoch")
-    if len(installed_rows) != 1:
-        blockers.append(
-            _blocker(
-                BLOCK_INSTALLED_CHANGED,
-                f"the host does not report exactly one installed {name}.{arch}",
-            )
-        )
-    else:
-        _n, _a, raw_epoch, evr = installed_rows[0][:4]
-        # An installed package without an Epoch tag has epoch 0 in RPM semantics;
-        # anything else must be a number.
-        live_epoch = (
-            0
-            if raw_epoch == "(none)"
-            else (int(raw_epoch) if raw_epoch.isdigit() else None)
-        )
-        if evr != reviewed or live_epoch is None or live_epoch != reviewed_epoch:
-            blockers.append(
-                _blocker(
-                    BLOCK_INSTALLED_CHANGED,
-                    "the installed revision or epoch changed since the candidate was selected",
-                )
-            )
-    # DNF's own record of where the installed revision came from, bound to the
-    # exact identity it names. An answer for another identity, a missing
-    # answer and an empty one are all an unknown origin, which must still be
-    # the origin that was reviewed.
+    return []
+
+
+def _rpm_installed_origin_blockers(
+    name: str, arch: str, snapshot: Dict[str, Any], stdout: str
+) -> List[Dict[str, str]]:
+    """Whether DNF's own record of where the installed revision came from, bound
+    to the exact identity it names, is still the reviewed origin. An answer for
+    another identity, a missing answer and an empty one are all an unknown
+    origin, which must still be the origin that was reviewed."""
     live_origin: Optional[str] = None
     origin_rows = []
-    for line in (outputs[1] if len(outputs) > 1 else "").splitlines():
+    for line in stdout.splitlines():
         parts = line.rstrip("\r").split("\t")
         if len(parts) >= 3 and parts[0] == name and parts[1] == arch:
             origin_rows.append(parts)
     if len(origin_rows) == 1:
         row = origin_rows[0]
-        expected = f"{reviewed_epoch}:{reviewed}"
+        expected = (
+            f"{snapshot.get('installed_epoch')}:{snapshot.get('installed_version')}"
+        )
         if row[2] == expected and len(row) > 3:
             live_origin = origins.normalize_rpm_repo_id(row[3])
     if len(origin_rows) > 1 or live_origin != snapshot.get("installed_origin_repo"):
-        blockers.append(
+        return [
             _blocker(
                 BLOCK_INSTALLED_ORIGIN_CHANGED,
                 "the recorded origin of the installed revision is not the one that was reviewed",
             )
-        )
-    offered = []
-    for row in _rows(outputs[2] if len(outputs) > 2 else "", 4):
+        ]
+    return []
+
+
+def _rpm_offering_repositories(
+    name: str, arch: str, epoch: int, version: str, stdout: str
+) -> List[str]:
+    """The repositories whose upgrade listing offers exactly this revision,
+    sorted and without repeats."""
+    offered = set()
+    for row in _rows(stdout, 4):
         if row[0] != name or row[1] != arch:
             continue
         raw_epoch, _, evr = row[2].partition(":")
@@ -1493,16 +1659,20 @@ def _evaluate_rpm(
             continue
         repo = origins.normalize_rpm_repo_id(row[3])
         if repo is not None:
-            offered.append(repo)
-    if not offered:
-        blockers.append(
-            _blocker(
-                BLOCK_NOT_OFFERED,
-                f"the host no longer offers {name}-{epoch}:{version}.{arch} from any repository",
-            )
-        )
-        return blockers
-    repos = sorted(set(offered))
+            offered.add(repo)
+    return sorted(offered)
+
+
+def _rpm_repository_blockers(
+    entries: Sequence[UpdateOriginTrust],
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    repos: List[str],
+) -> List[Dict[str, str]]:
+    """Blockers from which repositories offer the revision: it must be one, each
+    must be trusted, and it must be the selected one."""
+    blockers: List[Dict[str, str]] = []
     if len(repos) > 1:
         blockers.append(
             _blocker(
@@ -1529,6 +1699,41 @@ def _evaluate_rpm(
                 "the host offers the candidate from a different repository than the one selected",
             )
         )
+    return blockers
+
+
+def _evaluate_rpm(
+    entries: Sequence[UpdateOriginTrust],
+    name: str,
+    version: str,
+    snapshot: Dict[str, Any],
+    outputs: Sequence[str],
+) -> List[Dict[str, str]]:
+    arch = _probe_arch(snapshot)
+    epoch = snapshot.get("offered_epoch")
+    if not arch or epoch is None:
+        return [
+            _blocker(
+                BLOCK_IDENTITY,
+                "the epoch or architecture of the candidate is not recorded; scan the host again",
+            )
+        ]
+    blockers = _selected_rpm_installed_blockers(
+        name, arch, snapshot, _output(outputs, 0)
+    )
+    blockers.extend(
+        _rpm_installed_origin_blockers(name, arch, snapshot, _output(outputs, 1))
+    )
+    repos = _rpm_offering_repositories(name, arch, epoch, version, _output(outputs, 2))
+    if not repos:
+        blockers.append(
+            _blocker(
+                BLOCK_NOT_OFFERED,
+                f"the host no longer offers {name}-{epoch}:{version}.{arch} from any repository",
+            )
+        )
+        return blockers
+    blockers.extend(_rpm_repository_blockers(entries, name, version, snapshot, repos))
     return blockers
 
 
@@ -1609,6 +1814,119 @@ def _read_inventory(
     return list(rows.values())
 
 
+def _packages_by_manager(inventory: _Inventory) -> Dict[str, List[Package]]:
+    by_manager: Dict[str, List[Package]] = {}
+    for pkg, _offer in inventory:
+        manager = origins.package_manager_for_type(pkg.package_type)
+        if manager is not None:
+            by_manager.setdefault(manager, []).append(pkg)
+    return by_manager
+
+
+def _server_assessment(
+    db: Session,
+    system: System,
+    doc: Dict[str, Any],
+    *,
+    manager: str,
+    matches: Sequence[Package],
+    offers: Dict[int, Optional[PackageUpdate]],
+) -> Tuple[Any, Any]:
+    """``(assessment, verification)`` of a detected installation from the one
+    installed row that carries its package name."""
+    assessor = _assessor(doc)
+    # A detected installation names a package, not a row. With several rows of
+    # that name (one per architecture) nothing says which one it is, so no row's
+    # evidence is used.
+    if assessor is None or len(matches) != 1:
+        return None, None
+    pkg = matches[0]
+    upd = offers[pkg.id]
+    qualification = (
+        mappings.qualify_update(
+            doc,
+            manager,
+            pkg.installed_version,
+            upd.available_version,
+            installed_epoch=pkg.epoch,
+            candidate_epoch=upd.available_epoch,
+        )
+        if upd is not None
+        else None
+    )
+    assessment = assessor.assess(
+        db,
+        doc,
+        manager=manager,
+        pkg=pkg,
+        upd=upd,
+        system=system,
+        qualification=qualification,
+    )
+    verification = assessor.verification_status(
+        db,
+        system.id,
+        pkg.installed_version,
+        pkg.last_audited,
+        installed_epoch=pkg.epoch,
+        architecture=pkg.architecture,
+    )
+    return assessment, verification
+
+
+def _installations(
+    db: Session,
+    system: System,
+    doc: Dict[str, Any],
+    *,
+    manager: str,
+    rows: Sequence[Package],
+    offers: Dict[int, Optional[PackageUpdate]],
+) -> List[Dict[str, Any]]:
+    """Installations of the product among one package manager's rows."""
+    installed = [(p.name, p.installed_version) for p in rows]
+    items = mappings.detect_installations(doc, manager, installed)
+    for item in items:
+        item["capabilities"] = {
+            cap: doc["capabilities"][cap]["status"] for cap in mappings.CAPABILITIES
+        }
+        if doc.get("assessor"):
+            item["role"] = "server"
+            item["assessment"], item["verification"] = _server_assessment(
+                db,
+                system,
+                doc,
+                manager=manager,
+                matches=[p for p in rows if p.name == item["package"]],
+                offers=offers,
+            )
+    return items
+
+
+def _excluded_components(
+    doc: Dict[str, Any], manager: str, rows: Sequence[Package]
+) -> List[Dict[str, Any]]:
+    """Packages the mapping lists as not the product itself."""
+    excluded: List[Dict[str, Any]] = []
+    for pkg in rows:
+        component = mappings.find_component_for_package(manager, pkg.name)
+        if component is None or component[0]["id"] != doc["id"]:
+            continue
+        excluded.append(
+            {
+                "mapping_id": doc["id"],
+                "product": doc["product"],
+                "role": "excluded_component",
+                "package": pkg.name,
+                "component_role": component[1]["role"],
+                "installed_version": pkg.installed_version,
+                "excluded_reason": component[1]["reason"],
+                "installation_type": "package",
+            }
+        )
+    return excluded
+
+
 def describe_applications(
     db: Session, system: System, *, inventory: Optional[_Inventory] = None
 ) -> List[Dict[str, Any]]:
@@ -1619,79 +1937,16 @@ def describe_applications(
     if inventory is None:
         inventory = _read_inventory(db, system.id)
     offers = {pkg.id: upd for pkg, upd in inventory}
-    by_manager: Dict[str, List[Package]] = {}
-    for pkg, _offer in inventory:
-        manager = origins.package_manager_for_type(pkg.package_type)
-        if manager is not None:
-            by_manager.setdefault(manager, []).append(pkg)
+    by_manager = _packages_by_manager(inventory)
     found: List[Dict[str, Any]] = []
     for doc in mappings.list_mappings():
-        assessor = _assessor(doc)
         for manager, rows in by_manager.items():
-            installed = [(p.name, p.installed_version) for p in rows]
-            for item in mappings.detect_installations(doc, manager, installed):
-                item["capabilities"] = {
-                    cap: doc["capabilities"][cap]["status"]
-                    for cap in mappings.CAPABILITIES
-                }
-                if doc.get("assessor"):
-                    matches = [p for p in rows if p.name == item["package"]]
-                    item["role"] = "server"
-                    # A detected installation names a package, not a row. With
-                    # several rows of that name (one per architecture) nothing
-                    # says which one it is, so no row's evidence is used.
-                    if assessor is None or len(matches) != 1:
-                        item["assessment"] = None
-                        item["verification"] = None
-                    else:
-                        pkg = matches[0]
-                        upd = offers[pkg.id]
-                        qualification = (
-                            mappings.qualify_update(
-                                doc,
-                                manager,
-                                pkg.installed_version,
-                                upd.available_version,
-                                installed_epoch=pkg.epoch,
-                                candidate_epoch=upd.available_epoch,
-                            )
-                            if upd is not None
-                            else None
-                        )
-                        item["assessment"] = assessor.assess(
-                            db,
-                            doc,
-                            manager=manager,
-                            pkg=pkg,
-                            upd=upd,
-                            system=system,
-                            qualification=qualification,
-                        )
-                        item["verification"] = assessor.verification_status(
-                            db,
-                            system.id,
-                            pkg.installed_version,
-                            pkg.last_audited,
-                            installed_epoch=pkg.epoch,
-                            architecture=pkg.architecture,
-                        )
-                found.append(item)
-            for pkg in rows:
-                component = mappings.find_component_for_package(manager, pkg.name)
-                if component is None or component[0]["id"] != doc["id"]:
-                    continue
-                found.append(
-                    {
-                        "mapping_id": doc["id"],
-                        "product": doc["product"],
-                        "role": "excluded_component",
-                        "package": pkg.name,
-                        "component_role": component[1]["role"],
-                        "installed_version": pkg.installed_version,
-                        "excluded_reason": component[1]["reason"],
-                        "installation_type": "package",
-                    }
+            found.extend(
+                _installations(
+                    db, system, doc, manager=manager, rows=rows, offers=offers
                 )
+            )
+            found.extend(_excluded_components(doc, manager, rows))
     return found
 
 
@@ -1802,6 +2057,19 @@ def _offer_blockers(
     return incomplete + _evaluate_rpm(entries, name, version, snapshot, outputs)
 
 
+def _qualification_state(
+    checks: Sequence[Dict[str, str]], answers: Sequence[Optional[str]]
+) -> str:
+    """Failed when any requirement failed; passed only when every requirement
+    passed and every command ran."""
+    statuses = {c["status"] for c in checks}
+    if "fail" in statuses:
+        return "failed"
+    if statuses == {"pass"} and None not in answers:
+        return "passed"
+    return "unknown"
+
+
 def _host_results(
     entries: Sequence[UpdateOriginTrust],
     assessor: Any,
@@ -1846,12 +2114,7 @@ def _host_results(
         name=name,
         offered_version=version,
     )
-    statuses = {c["status"] for c in checks}
-    if "fail" in statuses:
-        return "failed", checks
-    if statuses == {"pass"} and None not in answers:
-        return "passed", checks
-    return "unknown", checks
+    return _qualification_state(checks, answers), checks
 
 
 def _artifact_check(
@@ -1996,6 +2259,52 @@ def qualify_for_dispatch(  # pylint: disable=too-many-arguments,too-many-locals
     return blockers
 
 
+def _assessment_after_check(
+    db: Session,
+    system: System,
+    doc: Dict[str, Any],
+    assessor: Any,
+    binding: Any,
+) -> Any:
+    """The assessment of the checked installation, given only while the
+    inventory, read afresh, still holds exactly what ``binding`` describes, and
+    drawn from that same read."""
+    inventory = _read_inventory(db, system.id, refresh=True)
+    current = _only_server_package((row for row, _offer in inventory), doc["id"])
+    offer = {row.id: upd for row, upd in inventory}[current.id]
+    if offer is None:
+        raise VerificationError(
+            "no_offer", "no update is offered for the installed server package"
+        )
+    current_manager = origins.package_manager_for_type(current.package_type)
+    if binding != assessor.host_check_binding(
+        current,
+        offer,
+        manager=current_manager,
+        edition_id=mappings.find_mapping_for_package(current_manager, current.name)[1][
+            "id"
+        ],
+    ):
+        raise VerificationError(
+            "changed",
+            "the installed package or its offer changed while the host was being "
+            "checked; scan the host again",
+        )
+    item = next(
+        (
+            i
+            for i in describe_applications(db, system, inventory=inventory)
+            if i["mapping_id"] == doc["id"] and i.get("package") == current.name
+        ),
+        None,
+    )
+    if item is None:
+        raise RuntimeError(
+            "the checked server package is not among the host's applications"
+        )
+    return item.get("assessment")
+
+
 def check_application_host(  # pylint: disable=too-many-locals
     db: Session,
     system: System,
@@ -2066,36 +2375,10 @@ def check_application_host(  # pylint: disable=too-many-locals
         started_at=started,
         artifact=evidence,
     )
-    # The record is committed and stands. The answer is given only while the
-    # inventory, read afresh, still holds exactly what was checked, and is drawn
-    # from that same read.
-    inventory = _read_inventory(db, system.id, refresh=True)
-    current = _only_server_package((row for row, _offer in inventory), doc["id"])
-    offer = next(upd for row, upd in inventory if row.id == current.id)
-    if offer is None:
-        raise VerificationError(
-            "no_offer", "no update is offered for the installed server package"
-        )
-    current_manager = origins.package_manager_for_type(current.package_type)
-    if binding != assessor.host_check_binding(
-        current,
-        offer,
-        manager=current_manager,
-        edition_id=mappings.find_mapping_for_package(current_manager, current.name)[1][
-            "id"
-        ],
-    ):
-        raise VerificationError(
-            "changed",
-            "the installed package or its offer changed while the host was being "
-            "checked; scan the host again",
-        )
-    item = next(
-        i
-        for i in describe_applications(db, system, inventory=inventory)
-        if i["mapping_id"] == doc["id"] and i.get("package") == current.name
-    )
-    return {"state": state, "checks": checks, "assessment": item.get("assessment")}
+    # The record is committed and stands, whether or not the assessment below
+    # can still be given.
+    assessment = _assessment_after_check(db, system, doc, assessor, binding)
+    return {"state": state, "checks": checks, "assessment": assessment}
 
 
 def verify_application(
@@ -2189,33 +2472,32 @@ def verify_application(
     }
 
 
-def fleet_applications(
-    db: Session, mapping_id: str, *, system_ids: Optional[Set[int]] = None
-) -> Dict[str, Any]:
-    """Per-host view of one application across the caller's fleet scope: hosts
-    with a server installation (installed, offered and fixed versions), hosts
-    carrying only excluded components, and what the inventory cannot see. A host
-    with no mapped package is not listed; whether it runs the product as a
-    container, chart or source build is unknown, and ``coverage`` says so."""
-    doc = mappings.get_mapping(mapping_id)
-    if doc is None:
-        return {}
+def _application_hosts(
+    db: Session, doc: Dict[str, Any], system_ids: Optional[Set[int]]
+) -> List[System]:
+    """Hosts in scope that carry any package the mapping names."""
     if system_ids is not None and not system_ids:
-        hosts: List[System] = []
-    else:
-        names = {pkg["name"] for ed in doc["editions"] for pkg in ed["packages"]} | {
-            c["name"] for c in doc.get("non_server_components", [])
-        }
-        query = (
-            db.query(System)
-            .join(Package, Package.system_id == System.id)
-            .filter(Package.name.in_(names))
-            .distinct()
-            .order_by(System.hostname)
-        )
-        if system_ids is not None:
-            query = query.filter(System.id.in_(system_ids))
-        hosts = query.all()
+        return []
+    names = {pkg["name"] for ed in doc["editions"] for pkg in ed["packages"]} | {
+        c["name"] for c in doc.get("non_server_components", [])
+    }
+    query = (
+        db.query(System)
+        .join(Package, Package.system_id == System.id)
+        .filter(Package.name.in_(names))
+        .distinct()
+        .order_by(System.hostname)
+    )
+    if system_ids is not None:
+        query = query.filter(System.id.in_(system_ids))
+    return query.all()
+
+
+def _split_application_hosts(
+    db: Session, hosts: Sequence[System], mapping_id: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """``(servers, excluded)``: hosts with a server installation, and hosts that
+    carry only excluded components."""
     servers: List[Dict[str, Any]] = []
     excluded: List[Dict[str, Any]] = []
     for host in hosts:
@@ -2232,6 +2514,22 @@ def fleet_applications(
             excluded.append(
                 {"system_id": host.id, "hostname": host.hostname, "items": row_excluded}
             )
+    return servers, excluded
+
+
+def fleet_applications(
+    db: Session, mapping_id: str, *, system_ids: Optional[Set[int]] = None
+) -> Dict[str, Any]:
+    """Per-host view of one application across the caller's fleet scope: hosts
+    with a server installation (installed, offered and fixed versions), hosts
+    carrying only excluded components, and what the inventory cannot see. A host
+    with no mapped package is not listed; whether it runs the product as a
+    container, chart or source build is unknown, and ``coverage`` says so."""
+    doc = mappings.get_mapping(mapping_id)
+    if doc is None:
+        return {}
+    hosts = _application_hosts(db, doc, system_ids)
+    servers, excluded = _split_application_hosts(db, hosts, mapping_id)
     assessor = _assessor(doc)
     return {
         "mapping_id": doc["id"],

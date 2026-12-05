@@ -302,6 +302,30 @@ def _check_fix_sources(doc: Dict[str, Any], errors: List[str]) -> None:
             errors.append(f"{label}.kind: must be one of {list(FIX_SOURCE_KINDS)}")
 
 
+def _check_required_stops(stops: List[Dict[str, Any]], errors: List[str]) -> None:
+    """Each stop is a release series, in ascending order."""
+    last: Optional[Tuple[int, ...]] = None
+    for i, stop in enumerate(stops):
+        label = f"upgrade_constraints.required_stops[{i}]"
+        _unknown(label, stop, {"series", "patch", "conditional"}, errors)
+        if "patch" in stop and (
+            not isinstance(stop["patch"], int)
+            or isinstance(stop["patch"], bool)
+            or stop["patch"] < 0
+        ):
+            errors.append(f"{label}.patch: must be a non-negative integer")
+        series = stop.get("series")
+        if not isinstance(series, str) or not _SERIES_RE.match(series):
+            errors.append(f"{label}.series: must look like 17.5")
+            continue
+        parsed = parse_numeric(series)
+        if last is not None and parsed <= last:
+            errors.append(f"{label}.series: stops must be in ascending order")
+        last = parsed
+        if "conditional" in stop and not isinstance(stop["conditional"], bool):
+            errors.append(f"{label}.conditional: must be true or false")
+
+
 def _check_constraints(doc: Dict[str, Any], errors: List[str]) -> None:
     cons = doc.get("upgrade_constraints")
     if not isinstance(cons, dict):
@@ -328,26 +352,7 @@ def _check_constraints(doc: Dict[str, Any], errors: List[str]) -> None:
     stops = _list_of_dicts(
         "upgrade_constraints.required_stops", cons.get("required_stops"), errors
     )
-    last: Optional[Tuple[int, ...]] = None
-    for i, stop in enumerate(stops):
-        label = f"upgrade_constraints.required_stops[{i}]"
-        _unknown(label, stop, {"series", "patch", "conditional"}, errors)
-        if "patch" in stop and (
-            not isinstance(stop["patch"], int)
-            or isinstance(stop["patch"], bool)
-            or stop["patch"] < 0
-        ):
-            errors.append(f"{label}.patch: must be a non-negative integer")
-        series = stop.get("series")
-        if not isinstance(series, str) or not _SERIES_RE.match(series):
-            errors.append(f"{label}.series: must look like 17.5")
-            continue
-        parsed = parse_numeric(series)
-        if last is not None and parsed <= last:
-            errors.append(f"{label}.series: stops must be in ascending order")
-        last = parsed
-        if "conditional" in stop and not isinstance(stop["conditional"], bool):
-            errors.append(f"{label}.conditional: must be true or false")
+    _check_required_stops(stops, errors)
     if "reference" in cons:
         _https("upgrade_constraints.reference", cons["reference"], errors)
 
@@ -386,32 +391,25 @@ def _check_evidence(doc: Dict[str, Any], errors: List[str]) -> None:
         _text(f"{label}.description", item.get("description"), errors, 500)
 
 
-def _check_capabilities(doc: Dict[str, Any], errors: List[str]) -> None:
-    caps = doc.get("capabilities")
-    if not isinstance(caps, dict):
-        errors.append("capabilities: must be an object")
+def _check_capability_entry(label: str, entry: Any, errors: List[str]) -> None:
+    """One declared capability: a known status, with a reason unless supported."""
+    if not isinstance(entry, dict):
+        errors.append(f"{label}: must be declared")
         return
-    for key in caps:
-        if key not in CAPABILITIES:
-            errors.append(f"capabilities: unknown capability {key!r}")
-    for cap in CAPABILITIES:
-        entry = caps.get(cap)
-        label = f"capabilities.{cap}"
-        if not isinstance(entry, dict):
-            errors.append(f"{label}: must be declared")
-            continue
-        _unknown(label, entry, {"status", "reason"}, errors)
-        status = entry.get("status")
-        if status not in CAPABILITY_STATUSES:
-            errors.append(f"{label}.status: must be one of {list(CAPABILITY_STATUSES)}")
-            continue
-        if status != "supported":
-            _text(f"{label}.reason", entry.get("reason"), errors, 500)
-    statuses = {
-        cap: (caps.get(cap) or {}).get("status")
-        for cap in CAPABILITIES
-        if isinstance(caps.get(cap), dict)
-    }
+    _unknown(label, entry, {"status", "reason"}, errors)
+    status = entry.get("status")
+    if status not in CAPABILITY_STATUSES:
+        errors.append(f"{label}.status: must be one of {list(CAPABILITY_STATUSES)}")
+        return
+    if status != "supported":
+        _text(f"{label}.reason", entry.get("reason"), errors, 500)
+
+
+def _check_upgrade_capabilities(
+    doc: Dict[str, Any], statuses: Dict[str, Any], errors: List[str]
+) -> None:
+    """What detection, guided upgrades and package updates require of the rest
+    of the mapping."""
     if statuses.get("detection") == "unsupported" and any(
         s != "unsupported" for c, s in statuses.items() if c != "detection"
     ):
@@ -433,12 +431,36 @@ def _check_capabilities(doc: Dict[str, Any], errors: List[str]) -> None:
         errors.append(
             "capabilities.package_update: needs at least one suggested trusted origin"
         )
+
+
+def _check_verification_capability(
+    doc: Dict[str, Any], statuses: Dict[str, Any], errors: List[str]
+) -> None:
     evidence = doc.get("running_version_evidence")
     if statuses.get("verification") == "supported" and not any(
         isinstance(e, dict) and e.get("collected") is True
         for e in (evidence if isinstance(evidence, list) else [])
     ):
         errors.append("capabilities.verification: supported needs collected evidence")
+
+
+def _check_capabilities(doc: Dict[str, Any], errors: List[str]) -> None:
+    caps = doc.get("capabilities")
+    if not isinstance(caps, dict):
+        errors.append("capabilities: must be an object")
+        return
+    for key in caps:
+        if key not in CAPABILITIES:
+            errors.append(f"capabilities: unknown capability {key!r}")
+    for cap in CAPABILITIES:
+        _check_capability_entry(f"capabilities.{cap}", caps.get(cap), errors)
+    statuses = {
+        cap: (caps.get(cap) or {}).get("status")
+        for cap in CAPABILITIES
+        if isinstance(caps.get(cap), dict)
+    }
+    _check_upgrade_capabilities(doc, statuses, errors)
+    _check_verification_capability(doc, statuses, errors)
 
 
 def validate_mapping(doc: Any) -> List[str]:
@@ -652,6 +674,135 @@ def _native_evr(manager: str, version: str, epoch: Optional[int]) -> Optional[st
     return version
 
 
+def _refusal(
+    code: str, reason: str, required_stop: Optional[str] = None
+) -> Dict[str, Any]:
+    """The fields a refused qualification sets."""
+    refusal: Dict[str, Any] = {"code": code, "reason": reason}
+    if required_stop is not None:
+        refusal["required_stop"] = required_stop
+    return refusal
+
+
+def _native_gate(
+    scheme: str,
+    manager: str,
+    installed_version: str,
+    candidate_version: str,
+    *,
+    installed_epoch: Optional[int],
+    candidate_epoch: Optional[int],
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """``(refusal, epoch_changed)`` under the package manager's own ordering of
+    the installed and offered revisions."""
+    left = _native_evr(manager, installed_version, installed_epoch)
+    right = _native_evr(manager, candidate_version, candidate_epoch)
+    if left is None or right is None:
+        return (
+            _refusal(
+                "epoch_unknown",
+                "the epoch of the installed or offered package is not recorded; scan the host again",
+            ),
+            False,
+        )
+    try:
+        native_order = native.compare_versions(scheme, right, left)
+        if scheme == native.SCHEME_DEB:
+            epoch_changed = (
+                native.parse_deb_version(left).epoch
+                != native.parse_deb_version(right).epoch
+            )
+        else:
+            epoch_changed = installed_epoch != candidate_epoch
+    except native.InvalidPackageVersion:
+        return (
+            _refusal(
+                "version_unreadable",
+                "the installed or offered package version is not valid for the package manager",
+            ),
+            False,
+        )
+    if native_order < 0:
+        refusal = _refusal(
+            "downgrade", "the offered revision is older than the installed one"
+        )
+    elif native_order == 0:
+        refusal = _refusal("same_version", "the offered revision is the installed one")
+    else:
+        refusal = None
+    return refusal, epoch_changed
+
+
+def _upstream_gate(
+    doc: Dict[str, Any], installed: str, candidate: str, *, epoch_changed: bool
+) -> Optional[Dict[str, Any]]:
+    """The refusal under the mapping's reading of the two upstream versions, or
+    None when the candidate passes."""
+    if not in_supported_range(doc, installed) or not in_supported_range(doc, candidate):
+        return _refusal(
+            "outside_supported_range",
+            "the installed or offered version is outside the range this mapping covers",
+        )
+    ins, cand = _padded(parse_numeric(installed)), _padded(parse_numeric(candidate))
+    if cand < ins:
+        return _refusal(
+            "downgrade",
+            "the offered upstream version is older than the installed one",
+        )
+    if epoch_changed:
+        return _refusal(
+            "epoch_change",
+            "the offered revision changes the package epoch, which is not applied as a package update",
+        )
+    # A packaging revision of the same upstream release, or a patch update that
+    # stays inside its series.
+    if cand == ins or ins[:2] == cand[:2]:
+        return None
+    return _series_gate(doc["upgrade_constraints"], ins, cand)
+
+
+def _series_gate(
+    cons: Dict[str, Any], ins: Tuple[int, ...], cand: Tuple[int, ...]
+) -> Optional[Dict[str, Any]]:
+    """The refusal for leaving the installed release series, or None when the
+    mapping allows it as a package update."""
+    ins_series, cand_series = ins[:2], cand[:2]
+    stops = [(parse_numeric(stop["series"]), stop) for stop in cons["required_stops"]]
+    for series, stop in stops:
+        if (
+            series == ins_series
+            and stop.get("patch") is not None
+            and ins[2] < stop["patch"]
+        ):
+            return _refusal(
+                "stop_patch_required",
+                f"the installed release is below the required upgrade stop "
+                f"{_stop_label(stop)}; upgrade to it first",
+                _stop_label(stop),
+            )
+    for series, stop in stops:
+        if ins_series < series < cand_series:
+            return _refusal(
+                "skips_required_stop",
+                f"the offered version skips the required upgrade stop "
+                f"{_stop_label(stop)}; upgrade to it first",
+                _stop_label(stop),
+            )
+    if cons["cross_series"] == "guided_only":
+        return _refusal(
+            "cross_series_guided",
+            "moving to another release series is a guided upgrade: its "
+            "migrations must finish before any further step and Praxis cannot "
+            "observe them",
+        )
+    if cand[0] > ins[0] and cons["major_upgrade"] == "guided_only":
+        return _refusal(
+            "major_upgrade",
+            "a major version upgrade is a guided upgrade and is not applied as a package update",
+        )
+    return None
+
+
 def qualify_update(
     doc: Dict[str, Any],
     manager: str,
@@ -690,116 +841,23 @@ def qualify_update(
     scheme = _SCHEME_FOR_MANAGER.get(manager)
     if scheme is None or installed is None or candidate is None:
         result.update(
-            code="version_unreadable",
-            reason="the mapping cannot read the upstream version of the installed or offered package",
-        )
-        return result
-    left = _native_evr(manager, installed_version, installed_epoch)
-    right = _native_evr(manager, candidate_version, candidate_epoch)
-    if left is None or right is None:
-        result.update(
-            code="epoch_unknown",
-            reason="the epoch of the installed or offered package is not recorded; scan the host again",
-        )
-        return result
-    try:
-        native_order = native.compare_versions(scheme, right, left)
-        if scheme == native.SCHEME_DEB:
-            epoch_changed = (
-                native.parse_deb_version(left).epoch
-                != native.parse_deb_version(right).epoch
+            _refusal(
+                "version_unreadable",
+                "the mapping cannot read the upstream version of the installed or offered package",
             )
-        else:
-            epoch_changed = installed_epoch != candidate_epoch
-    except native.InvalidPackageVersion:
-        result.update(
-            code="version_unreadable",
-            reason="the installed or offered package version is not valid for the package manager",
         )
         return result
-    if native_order < 0:
-        result.update(
-            code="downgrade",
-            reason="the offered revision is older than the installed one",
-        )
-        return result
-    if native_order == 0:
-        result.update(
-            code="same_version", reason="the offered revision is the installed one"
-        )
-        return result
-    if not in_supported_range(doc, installed) or not in_supported_range(doc, candidate):
-        result.update(
-            code="outside_supported_range",
-            reason="the installed or offered version is outside the range this mapping covers",
-        )
-        return result
-    ins, cand = _padded(parse_numeric(installed)), _padded(parse_numeric(candidate))
-    if cand < ins:
-        result.update(
-            code="downgrade",
-            reason="the offered upstream version is older than the installed one",
-        )
-        return result
-    if epoch_changed:
-        result.update(
-            code="epoch_change",
-            reason="the offered revision changes the package epoch, which is not applied as a package update",
-        )
-        return result
-    if cand == ins:
-        # A packaging revision of the same upstream release.
-        result.update(qualified=True)
-        return result
-    ins_series, cand_series = ins[:2], cand[:2]
-    if ins_series == cand_series:
-        result.update(qualified=True)
-        return result
-    cons = doc["upgrade_constraints"]
-    stops = [(parse_numeric(stop["series"]), stop) for stop in cons["required_stops"]]
-    for series, stop in stops:
-        if (
-            series == ins_series
-            and stop.get("patch") is not None
-            and ins[2] < stop["patch"]
-        ):
-            result.update(
-                code="stop_patch_required",
-                reason=(
-                    f"the installed release is below the required upgrade stop "
-                    f"{_stop_label(stop)}; upgrade to it first"
-                ),
-                required_stop=_stop_label(stop),
-            )
-            return result
-    for series, stop in stops:
-        if ins_series < series < cand_series:
-            result.update(
-                code="skips_required_stop",
-                reason=(
-                    f"the offered version skips the required upgrade stop "
-                    f"{_stop_label(stop)}; upgrade to it first"
-                ),
-                required_stop=_stop_label(stop),
-            )
-            return result
-    if cons["cross_series"] == "guided_only":
-        result.update(
-            code="cross_series_guided",
-            reason=(
-                "moving to another release series is a guided upgrade: its "
-                "migrations must finish before any further step and Praxis cannot "
-                "observe them"
-            ),
-        )
-        return result
-    if cand[0] > ins[0] and cons["major_upgrade"] == "guided_only":
-        result.update(
-            code="major_upgrade",
-            reason="a major version upgrade is a guided upgrade and is not applied as a package update",
-        )
-        return result
-    result.update(qualified=True)
+    refusal, epoch_changed = _native_gate(
+        scheme,
+        manager,
+        installed_version,
+        candidate_version,
+        installed_epoch=installed_epoch,
+        candidate_epoch=candidate_epoch,
+    )
+    if refusal is None:
+        refusal = _upstream_gate(doc, installed, candidate, epoch_changed=epoch_changed)
+    result.update(refusal if refusal is not None else {"qualified": True})
     return result
 
 

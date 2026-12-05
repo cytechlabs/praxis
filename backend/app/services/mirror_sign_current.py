@@ -26,9 +26,10 @@ from __future__ import annotations
 import contextlib
 import logging
 from datetime import datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 
-from . import mirror_alerts, mirror_gpg
+from ..db.models import MirrorRepo, MirrorSyncRun
+from . import mirror_alerts, mirror_gpg, mirror_lock, mirror_sweep
 from .mirror_failures import MirrorFailure, log_unexpected_error
 from .mirror_manifest import build_manifest, manifest_sha256
 from .mirror_paths import last_error_path, live_dir
@@ -40,6 +41,7 @@ from .mirror_signing.manifest import (
     stage_signed_manifest,
 )
 from .mirror_signing_key_service import MirrorSigningKeyService
+from .mirror_sync.service import _finalize_failed
 from .mirror_trace import tree_has_exposing_trace
 
 logger = logging.getLogger(__name__)
@@ -87,17 +89,13 @@ def perform_sign_current_for_mirror(
     a future slice wires alerts, they should dispatch on a fresh
     session per the PRA-157 #2b-a transaction-decoupling rule.
     """
-    from .mirror_sync.service import _finalize_failed  # avoid circular at import
-
     now = datetime.utcnow()
     slug = mirror.slug
     live = live_dir(slug)
 
     # Look up the in-progress sign_only run row the caller inserted
-    # — by convention it's the most recent running sign_only row for
+    # - by convention it's the most recent running sign_only row for
     # this mirror.
-    from ..db.models import MirrorSyncRun
-
     run = (
         db.query(MirrorSyncRun)
         .filter(
@@ -114,6 +112,12 @@ def perform_sign_current_for_mirror(
             error_text="sign_only run row not found — caller must insert before invoking",
         )
 
+    def refuse(
+        failure: MirrorFailure, err: str, detail: Optional[str] = None
+    ) -> SignCurrentResult:
+        _finalize_failed(db, mirror, run, now, failure, detail=detail)
+        return SignCurrentResult(ok=False, run_id=run.id, error_text=err)
+
     # An interrupted publication is settled before live/ is judged. A sync's
     # success that is published only now may still be owed its recovery alert.
     try:
@@ -121,19 +125,16 @@ def perform_sign_current_for_mirror(
             owed.append(mirror_alerts.build_sync_completed_event(mirror))
     except OSError as exc:
         err = f"earlier publication unsettled: {exc}"
-        _finalize_failed(db, mirror, run, now, MirrorFailure.PUBLISH, detail=err)
-        return SignCurrentResult(ok=False, run_id=run.id, error_text=err)
+        return refuse(MirrorFailure.PUBLISH, err, err)
 
     if not live.exists() or not any(live.iterdir()):
-        _finalize_failed(db, mirror, run, now, MirrorFailure.NOTHING_TO_SIGN)
-        return SignCurrentResult(ok=False, run_id=run.id, error_text="live/ empty")
+        return refuse(MirrorFailure.NOTHING_TO_SIGN, "live/ empty")
 
     # Signing publishes the tree afresh, so the trace policy applies. Nothing
     # in the served tree is touched.
     if tree_has_exposing_trace(live):
         refused = MirrorFailure.PUBLISHED_TRACE
-        _finalize_failed(db, mirror, run, now, refused)
-        return SignCurrentResult(ok=False, run_id=run.id, error_text=refused.value)
+        return refuse(refused, refused.value)
 
     key_service = MirrorSigningKeyService(db)
     key = key_service.ensure_active(mirror)
@@ -144,61 +145,23 @@ def perform_sign_current_for_mirror(
             f"signing key {key.gpg_fingerprint} has no private_armored "
             f"in vault at {key.vault_path}"
         )
-        _finalize_failed(db, mirror, run, now, MirrorFailure.SIGNING, detail=err)
-        return SignCurrentResult(ok=False, run_id=run.id, error_text=err)
+        return refuse(MirrorFailure.SIGNING, err, err)
     private_armored = secret["private_armored"]
 
     def failed(failure: MirrorFailure, err: str) -> SignCurrentResult:
         cleanup_staged(slug, run.id)
-        _finalize_failed(db, mirror, run, now, failure, detail=err)
-        return SignCurrentResult(ok=False, run_id=run.id, error_text=err)
+        return refuse(failure, err, err)
 
     try:
         with (
             Publication(live) as publication,
             mirror_gpg.ephemeral_gnupg_home() as home,
         ):
-            try:
-                mirror_gpg.import_and_verify(home, private_armored, key.gpg_fingerprint)
-            except mirror_gpg.MirrorGPGError as exc:
-                return failed(MirrorFailure.SIGNING, f"key import: {exc}")
-
-            publication.clone()
-            sig_engine = signing_engine_for(mirror)
-            native_result = sig_engine.sign_native(
-                publication.staging, key.gpg_fingerprint, home
+            signed = _sign_next_generation(
+                mirror, run.id, key.gpg_fingerprint, private_armored, home, publication
             )
-            if not native_result.ok:
-                return failed(
-                    MirrorFailure.SIGNING,
-                    native_result.error_text or "native signing failed",
-                )
-
-            try:
-                manifest = build_manifest(
-                    slug=slug,
-                    run_id=run.id,
-                    package_family=mirror.package_family,
-                    root=publication.staging,
-                )
-            except OSError as exc:
-                return failed(MirrorFailure.SIGNING, f"manifest build: {exc}")
-
-            sha = manifest_sha256(manifest)
-
-            # Stage manifest + signature as a pair, then promote them. Direct
-            # snapshots/ writes risked leaving an unsigned manifest behind if
-            # the signature write failed.
-            try:
-                stage_signed_manifest(
-                    slug=slug,
-                    run_id=run.id,
-                    manifest=manifest,
-                    key_fingerprint=key.gpg_fingerprint,
-                    gnupg_home=home,
-                )
-            except (mirror_gpg.MirrorGPGError, OSError) as exc:
-                return failed(MirrorFailure.SIGNING, f"manifest sign/stage: {exc}")
+            if signed.error is not None:
+                return failed(MirrorFailure.SIGNING, signed.error)
 
             manifest_path, sig_path = promote_staged_manifest(slug, run.id)
             publication.switch(run.id, withdraw=(manifest_path, sig_path))
@@ -207,9 +170,9 @@ def perform_sign_current_for_mirror(
             # (that's reserved for full syncs). It only updates the run row.
             run.status = "ok"
             run.finished_at = now
-            run.byte_count = manifest.get("byte_count", 0)
-            run.package_count = manifest.get("package_count", 0)
-            run.manifest_sha256 = sha
+            run.byte_count = signed.manifest.get("byte_count", 0)
+            run.package_count = signed.manifest.get("package_count", 0)
+            run.manifest_sha256 = signed.sha256
             run.manifest_path = str(manifest_path)
             run.manifest_signature_path = str(sig_path)
             run.signed_with_key_id = key.id
@@ -232,6 +195,68 @@ def perform_sign_current_for_mirror(
     return SignCurrentResult(ok=True, run_id=run.id)
 
 
+class _SignedGeneration(NamedTuple):
+    """A signed and staged manifest, or why signing was refused."""
+
+    manifest: Optional[dict] = None
+    sha256: Optional[str] = None
+    error: Optional[str] = None
+
+
+def _sign_next_generation(
+    mirror,  # noqa: ANN001
+    run_id: int,
+    key_fingerprint: str,
+    private_armored: str,
+    home,  # noqa: ANN001
+    publication: Publication,
+) -> _SignedGeneration:
+    """Clone live/ into the next generation, sign it and stage its signed
+    manifest. Refusals are returned, so the caller records them while the
+    publication and keyring are still open.
+    """
+    try:
+        mirror_gpg.import_and_verify(home, private_armored, key_fingerprint)
+    except mirror_gpg.MirrorGPGError as exc:
+        return _SignedGeneration(error=f"key import: {exc}")
+
+    publication.clone()
+    sig_engine = signing_engine_for(mirror)
+    native_result = sig_engine.sign_native(publication.staging, key_fingerprint, home)
+    if not native_result.ok:
+        return _SignedGeneration(
+            error=native_result.error_text or "native signing failed"
+        )
+
+    try:
+        manifest = build_manifest(
+            slug=mirror.slug,
+            run_id=run_id,
+            package_family=mirror.package_family,
+            root=publication.staging,
+        )
+    except OSError as exc:
+        return _SignedGeneration(error=f"manifest build: {exc}")
+
+    sha = manifest_sha256(manifest)
+
+    # Stage manifest + signature as a pair, then promote them. Direct
+    # snapshots/ writes risked leaving an unsigned manifest behind if
+    # the signature write failed.
+    try:
+        stage_signed_manifest(
+            slug=mirror.slug,
+            run_id=run_id,
+            manifest=manifest,
+            key_fingerprint=key_fingerprint,
+            gnupg_home=home,
+        )
+    except (mirror_gpg.MirrorGPGError, OSError) as exc:
+        return _SignedGeneration(error=f"manifest sign/stage: {exc}")
+
+    return _SignedGeneration(manifest=manifest, sha256=sha)
+
+
 def claim_and_sign_current(mirror_id: int, slug: str) -> str:
     """Per-mirror lock + run-row insert + sign-current dispatch (PRA-158 #2c).
 
@@ -244,12 +269,10 @@ def claim_and_sign_current(mirror_id: int, slug: str) -> str:
         cannot be told yet, or the published tree could not be brought into line
         with it. A later claim settles it.
     """
-    from ..db.models import MirrorRepo, MirrorSyncRun
+    # Resolved at call time so a replaced session factory is honoured.
     from ..db.session import SessionLocal
-    from .mirror_lock import claim_mirror_for_sync
-    from .mirror_sweep import deliver_alerts, recover_orphaned_runs, settle_crashed_run
 
-    with claim_mirror_for_sync(mirror_id) as acquired:
+    with mirror_lock.claim_mirror_for_sync(mirror_id) as acquired:
         if not acquired:
             return "locked"
 
@@ -263,7 +286,9 @@ def claim_and_sign_current(mirror_id: int, slug: str) -> str:
             )
             if mirror is None:
                 return "vanished"
-            if not recover_orphaned_runs(insert_db, mirror_id, datetime.utcnow()):
+            if not mirror_sweep.recover_orphaned_runs(
+                insert_db, mirror_id, datetime.utcnow()
+            ):
                 insert_db.commit()
                 logger.warning(
                     "sign-current: %s not claimed, the outcome of an earlier run "
@@ -303,7 +328,7 @@ def claim_and_sign_current(mirror_id: int, slug: str) -> str:
                 with contextlib.suppress(Exception):
                     sign_db.rollback()
                 log_unexpected_error(logger, "sign-current", slug, upstream, exc)
-                settled = settle_crashed_run(mirror_id, run_id, slug)
+                settled = mirror_sweep.settle_crashed_run(mirror_id, run_id, slug)
                 if settled.recovery_due:
                     # A sync's success that this settlement published, and that
                     # no later one will report again.
@@ -312,5 +337,5 @@ def claim_and_sign_current(mirror_id: int, slug: str) -> str:
         finally:
             sign_db.close()
 
-        deliver_alerts(mirror_id, slug, owed, datetime.utcnow())
+        mirror_sweep.deliver_alerts(mirror_id, slug, owed, datetime.utcnow())
         return outcome

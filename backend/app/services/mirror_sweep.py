@@ -46,6 +46,7 @@ from .mirror_failures import MirrorFailure, log_unexpected_error
 from .mirror_lock import claim_mirror_for_sync, global_claim_gate
 from .mirror_paths import live_dir, max_concurrent_syncs
 from .mirror_publication import recover
+from .mirror_sync import service as sync_service
 
 logger = logging.getLogger(__name__)
 
@@ -369,6 +370,106 @@ def _with_owed(owed: list, events: list) -> list:
     return [due] + [e for e in events if e.event_type != due.event_type]
 
 
+def _claim_slot(
+    mirror_id: int, slug: str, now: datetime, cap: int
+) -> Optional[ClaimResult]:
+    """Persist the claim under the global gate. ``None`` if that failed."""
+    with global_claim_gate():
+        short_db = SessionLocal()
+        try:
+            claim = _persist_claim_for_mirror(short_db, mirror_id, now, cap)
+            short_db.commit()
+        except Exception as exc:  # pylint: disable=broad-except
+            short_db.rollback()
+            # A database error can quote the whole row, so only its type
+            # is logged.
+            logger.error(
+                "mirror claim persistence failed for %s: %s",
+                slug,
+                type(exc).__name__,
+            )
+            claim = None
+        finally:
+            short_db.close()
+    return claim
+
+
+def _refused_claim_outcome(claim: Optional[ClaimResult], slug: str) -> str:
+    """The entry point's result for a claim that did not take a slot."""
+    if claim is None:
+        return "vanished"
+    if claim.outcome == "cap_reached":
+        return "capped"
+    if claim.outcome == "ineligible":
+        return "ineligible"
+    if claim.outcome == "unsettled":
+        logger.warning(
+            "mirror sync: %s not claimed, the outcome of an earlier run "
+            "is still open",
+            slug,
+        )
+        return "unsettled"
+    return "vanished"
+
+
+def _sync_claimed_run(
+    mirror_id: int, slug: str, claim: ClaimResult, now: datetime
+) -> str:
+    """Sync the claimed run and deliver its alerts. The caller holds the
+    per-mirror lock.
+    """
+    run_id = claim.run_id
+    prior_status = claim.prior_status
+
+    # Sync orchestration on its own session. Alert events are collected here
+    # and dispatched on a fresh session below, so alerting is never coupled to
+    # the sync transaction.
+    events: list = []
+    owed: list = []  # a recovery that fell due while settling
+    outcome = "failed"
+
+    sync_db = SessionLocal()
+    try:
+        mirror = sync_db.query(MirrorRepo).filter(MirrorRepo.id == mirror_id).first()
+        run = sync_db.query(MirrorSyncRun).filter(MirrorSyncRun.id == run_id).first()
+        if mirror is None or run is None:
+            logger.warning(
+                "mirror sync: mirror=%s run=%s vanished before sync started",
+                mirror_id,
+                run_id,
+            )
+            return "vanished"
+
+        # Captured now: the row cannot be relied on after a rollback.
+        upstream = mirror.upstream_url
+        completed = mirror_alerts.build_sync_completed_event(mirror)
+        recovery = [completed] if prior_status == "failed" else []
+        finished = None  # what the orchestrator returned, if it did
+        try:
+            finished = sync_service.perform_sync_for_mirror(
+                sync_db, mirror, run, prior_status=prior_status, owed=owed
+            )
+            sync_db.commit()
+            ok, events = finished
+            outcome = "ok" if ok else "failed"
+        except Exception as exc:  # pylint: disable=broad-except
+            # The connection may be gone; the session is discarded anyway.
+            with contextlib.suppress(Exception):
+                sync_db.rollback()
+            log_unexpected_error(logger, "mirror sync", slug, upstream, exc)
+            settled = settle_crashed_run(mirror_id, run_id, slug)
+            if settled.recovery_due:
+                owed.append(completed)
+            outcome = settled.outcome
+            events = _after_crash(settled, finished, recovery)
+    finally:
+        sync_db.close()
+
+    deliver_alerts(mirror_id, slug, _with_owed(owed, events), now)
+
+    return outcome
+
+
 def claim_and_sync_one_mirror(
     mirror_id: int,
     slug: str,
@@ -396,8 +497,6 @@ def claim_and_sync_one_mirror(
     exceptions, and the alert dispatch is best-effort on a separate
     session.
     """
-    from .mirror_sync.service import perform_sync_for_mirror
-
     now = now or datetime.utcnow()
     cap = max_concurrent_syncs()
 
@@ -405,90 +504,8 @@ def claim_and_sync_one_mirror(
         if not mirror_acquired:
             return "locked"
 
-        claim: Optional[ClaimResult] = None
-        with global_claim_gate():
-            short_db = SessionLocal()
-            try:
-                claim = _persist_claim_for_mirror(short_db, mirror_id, now, cap)
-                short_db.commit()
-            except Exception as exc:  # pylint: disable=broad-except
-                short_db.rollback()
-                # A database error can quote the whole row, so only its type
-                # is logged.
-                logger.error(
-                    "mirror claim persistence failed for %s: %s",
-                    slug,
-                    type(exc).__name__,
-                )
-                claim = None
-            finally:
-                short_db.close()
-
+        claim = _claim_slot(mirror_id, slug, now, cap)
         if claim is None or claim.outcome != "slot_taken":
-            if claim is not None and claim.outcome == "cap_reached":
-                return "capped"
-            if claim is not None and claim.outcome == "ineligible":
-                return "ineligible"
-            if claim is not None and claim.outcome == "unsettled":
-                logger.warning(
-                    "mirror sync: %s not claimed, the outcome of an earlier run "
-                    "is still open",
-                    slug,
-                )
-                return "unsettled"
-            return "vanished"
+            return _refused_claim_outcome(claim, slug)
 
-        run_id = claim.run_id
-        prior_status = claim.prior_status
-
-        # Sync orchestration on its own session. Alert events are
-        # collected here and dispatched on a fresh session below
-        # (PRA-157 #2b-a: alert/sync transaction decoupling).
-        events: list = []
-        owed: list = []  # a recovery that fell due while settling
-        outcome = "failed"
-
-        sync_db = SessionLocal()
-        try:
-            mirror = (
-                sync_db.query(MirrorRepo).filter(MirrorRepo.id == mirror_id).first()
-            )
-            run = (
-                sync_db.query(MirrorSyncRun).filter(MirrorSyncRun.id == run_id).first()
-            )
-            if mirror is None or run is None:
-                logger.warning(
-                    "mirror sync: mirror=%s run=%s vanished before sync started",
-                    mirror_id,
-                    run_id,
-                )
-                return "vanished"
-
-            # Captured now: the row cannot be relied on after a rollback.
-            upstream = mirror.upstream_url
-            completed = mirror_alerts.build_sync_completed_event(mirror)
-            recovery = [completed] if prior_status == "failed" else []
-            finished = None  # what the orchestrator returned, if it did
-            try:
-                finished = perform_sync_for_mirror(
-                    sync_db, mirror, run, prior_status=prior_status, owed=owed
-                )
-                sync_db.commit()
-                ok, events = finished
-                outcome = "ok" if ok else "failed"
-            except Exception as exc:  # pylint: disable=broad-except
-                # The connection may be gone; the session is discarded anyway.
-                with contextlib.suppress(Exception):
-                    sync_db.rollback()
-                log_unexpected_error(logger, "mirror sync", slug, upstream, exc)
-                settled = settle_crashed_run(mirror_id, run_id, slug)
-                if settled.recovery_due:
-                    owed.append(completed)
-                outcome = settled.outcome
-                events = _after_crash(settled, finished, recovery)
-        finally:
-            sync_db.close()
-
-        deliver_alerts(mirror_id, slug, _with_owed(owed, events), now)
-
-        return outcome
+        return _sync_claimed_run(mirror_id, slug, claim, now)

@@ -164,6 +164,80 @@ class PolicyEntry:
     versions: Dict[str, PolicyVersion]
 
 
+def _policy_stanzas(output: str) -> List[Tuple[str, List[str]]]:
+    """``(header, lines)`` for each package block. Text before the first header
+    belongs to no package and is dropped."""
+    stanzas: List[Tuple[str, List[str]]] = []
+    for line in output.splitlines():
+        header = _POLICY_HEADER_RE.match(line)
+        if header and not line.startswith(" "):
+            stanzas.append((header.group(1), []))
+        elif stanzas:
+            stanzas[-1][1].append(line)
+    return stanzas
+
+
+def _read_policy_field(entry: PolicyEntry, line: str) -> None:
+    """Record an ``Installed:`` or ``Candidate:`` line; ignore any other."""
+    field = _POLICY_FIELD_RE.match(line)
+    if not field:
+        return
+    value = None if field.group(2) == "(none)" else field.group(2)
+    if field.group(1) == "Installed":
+        entry.installed = value
+    else:
+        entry.candidate = value
+
+
+def _read_policy_source(version: PolicyVersion, line: str) -> None:
+    """Add the repository a version table line names. A line that cannot be read
+    in full marks the version's source list as incomplete."""
+    src = _POLICY_SOURCE_RE.match(line)
+    if not src:
+        # Neither a version nor a source we understand: the table is not fully
+        # read.
+        version.complete = False
+        return
+    repo = normalize_apt_origin(src.group(2))
+    if repo is None:
+        # The installed record names a local file, not a repository; any other
+        # source that cannot be read is a source we do not know.
+        if src.group(2) != _DPKG_STATUS:
+            version.complete = False
+        return
+    channel = src.group(3)
+    if channel and len(channel) > MAX_CHANNEL_LENGTH:
+        channel = channel[:MAX_CHANNEL_LENGTH]
+        version.complete = False
+    version.sources.append(PolicySource(int(src.group(1)), repo, channel))
+
+
+def _read_version_table(entry: PolicyEntry, lines: Iterable[str]) -> None:
+    version: Optional[PolicyVersion] = None
+    for line in lines:
+        if line.strip() == "Version table:":
+            continue
+        ver = _POLICY_VERSION_RE.match(line)
+        if ver:
+            version = PolicyVersion(ver.group(1), int(ver.group(2)), [])
+            entry.versions[version.version] = version
+        elif version is not None and line.strip():
+            _read_policy_source(version, line)
+
+
+def _parse_policy_stanza(lines: List[str]) -> PolicyEntry:
+    entry = PolicyEntry(None, None, {})
+    remaining = iter(lines)
+    for line in remaining:
+        if line.strip() == "Version table:":
+            break
+        _read_policy_field(entry, line)
+    _read_version_table(entry, remaining)
+    for version in entry.versions.values():
+        version.sources.sort(key=lambda s: -s.priority)
+    return entry
+
+
 def parse_apt_policy(output: str) -> Dict[str, PolicyEntry]:
     """``{header: PolicyEntry}`` keyed by the header APT printed.
 
@@ -172,60 +246,10 @@ def parse_apt_policy(output: str) -> Dict[str, PolicyEntry]:
     status line carries no repository and is ignored. Sources are ordered by
     descending priority.
     """
-    result: Dict[str, PolicyEntry] = {}
-    entry: Optional[PolicyEntry] = None
-    version: Optional[PolicyVersion] = None
-    in_table = False
-    for line in (output or "").splitlines():
-        header = _POLICY_HEADER_RE.match(line)
-        if header and not line.startswith(" "):
-            entry = PolicyEntry(None, None, {})
-            result[header.group(1)] = entry
-            version = None
-            in_table = False
-            continue
-        if entry is None:
-            continue
-        field = _POLICY_FIELD_RE.match(line)
-        if field and not in_table:
-            value = None if field.group(2) == "(none)" else field.group(2)
-            if field.group(1) == "Installed":
-                entry.installed = value
-            else:
-                entry.candidate = value
-            continue
-        if line.strip() == "Version table:":
-            in_table = True
-            continue
-        if not in_table:
-            continue
-        ver = _POLICY_VERSION_RE.match(line)
-        if ver:
-            version = PolicyVersion(ver.group(1), int(ver.group(2)), [])
-            entry.versions[version.version] = version
-            continue
-        src = _POLICY_SOURCE_RE.match(line)
-        if src and version is not None:
-            repo = normalize_apt_origin(src.group(2))
-            if repo is None:
-                # The installed record names a local file, not a repository; any
-                # other source that cannot be read is a source we do not know.
-                if src.group(2) != _DPKG_STATUS:
-                    version.complete = False
-                continue
-            channel = src.group(3)
-            if channel and len(channel) > MAX_CHANNEL_LENGTH:
-                channel = channel[:MAX_CHANNEL_LENGTH]
-                version.complete = False
-            version.sources.append(PolicySource(int(src.group(1)), repo, channel))
-        elif version is not None and line.strip():
-            # A line in the version table that is neither a version nor a source
-            # we understand: the table is not fully read.
-            version.complete = False
-    for item in result.values():
-        for ver in item.versions.values():
-            ver.sources.sort(key=lambda s: -s.priority)
-    return result
+    return {
+        header: _parse_policy_stanza(lines)
+        for header, lines in _policy_stanzas(output or "")
+    }
 
 
 def apt_policy_entry(
@@ -353,6 +377,18 @@ def _emit(
     )
 
 
+def _clean_label(value: Optional[str]) -> str:
+    label = (value or "").strip()
+    if not label or len(label) > 120:
+        raise OriginTrustError("label is required and at most 120 characters")
+    return label
+
+
+def _check_notes(notes: Optional[str]) -> None:
+    if notes is not None and len(notes) > 500:
+        raise OriginTrustError("notes are at most 500 characters")
+
+
 def create_trust(
     db: Session,
     *,
@@ -366,11 +402,8 @@ def create_trust(
     actor: Optional[Dict[str, Any]] = None,
 ) -> UpdateOriginTrust:
     actor = actor or {}
-    label = (label or "").strip()
-    if not label or len(label) > 120:
-        raise OriginTrustError("label is required and at most 120 characters")
-    if notes is not None and len(notes) > 500:
-        raise OriginTrustError("notes are at most 500 characters")
+    label = _clean_label(label)
+    _check_notes(notes)
     canonical = validate_origin(package_manager, origin)
     cleaned = _clean_channels(channels)
     if cleaned and package_manager != MANAGER_APT:
@@ -403,6 +436,51 @@ def create_trust(
     return row
 
 
+def _change_label(
+    row: UpdateOriginTrust, value: Optional[str], changed: Dict[str, Any]
+) -> None:
+    label = _clean_label(value)
+    if label != row.label:
+        changed["label"] = [row.label, label]
+        row.label = label
+
+
+def _change_notes(
+    row: UpdateOriginTrust, notes: Optional[str], changed: Dict[str, Any]
+) -> None:
+    """Notes are recorded in the audit trail as changed, never by value."""
+    _check_notes(notes)
+    if notes != row.notes:
+        changed["notes"] = True
+        row.notes = notes
+
+
+def _change_channels(
+    row: UpdateOriginTrust,
+    channels: Optional[Sequence[str]],
+    changed: Dict[str, Any],
+) -> None:
+    cleaned = _clean_channels(channels)
+    if cleaned and row.package_manager != MANAGER_APT:
+        raise OriginTrustError("channels apply to APT origins only")
+    if (cleaned or []) != list(row.channels or []):
+        changed["channels"] = [list(row.channels or []), cleaned or []]
+        row.channels = cleaned
+
+
+def _change_flag(
+    row: UpdateOriginTrust, name: str, value: Any, changed: Dict[str, Any]
+) -> None:
+    """Set a boolean column; None leaves it as it is."""
+    if value is None:
+        return
+    flag = bool(value)
+    current = bool(getattr(row, name))
+    if flag != current:
+        changed[name] = [current, flag]
+        setattr(row, name, flag)
+
+
 def update_trust(
     db: Session,
     trust_id: int,
@@ -418,42 +496,13 @@ def update_trust(
         raise OriginTrustError("trusted origin not found", code="not_found")
     changed: Dict[str, Any] = {}
     if "label" in changes:
-        label = (changes["label"] or "").strip()
-        if not label or len(label) > 120:
-            raise OriginTrustError("label is required and at most 120 characters")
-        if label != row.label:
-            changed["label"] = [row.label, label]
-            row.label = label
+        _change_label(row, changes["label"], changed)
     if "notes" in changes:
-        notes = changes["notes"]
-        if notes is not None and len(notes) > 500:
-            raise OriginTrustError("notes are at most 500 characters")
-        if notes != row.notes:
-            changed["notes"] = True
-            row.notes = notes
+        _change_notes(row, changes["notes"], changed)
     if "channels" in changes:
-        cleaned = _clean_channels(changes["channels"])
-        if cleaned and row.package_manager != MANAGER_APT:
-            raise OriginTrustError("channels apply to APT origins only")
-        if (cleaned or []) != list(row.channels or []):
-            changed["channels"] = [list(row.channels or []), cleaned or []]
-            row.channels = cleaned
-    if "enabled" in changes and changes["enabled"] is not None:
-        enabled = bool(changes["enabled"])
-        if enabled != bool(row.enabled):
-            changed["enabled"] = [bool(row.enabled), enabled]
-            row.enabled = enabled
-    if (
-        "allow_installed_origin_change" in changes
-        and changes["allow_installed_origin_change"] is not None
-    ):
-        allow = bool(changes["allow_installed_origin_change"])
-        if allow != bool(row.allow_installed_origin_change):
-            changed["allow_installed_origin_change"] = [
-                bool(row.allow_installed_origin_change),
-                allow,
-            ]
-            row.allow_installed_origin_change = allow
+        _change_channels(row, changes["channels"], changed)
+    for name in ("enabled", "allow_installed_origin_change"):
+        _change_flag(row, name, changes.get(name), changed)
     if not changed:
         return row
     row.updated_by = actor.get("user_id")
@@ -479,6 +528,36 @@ def _origin_covers(entry_origin: str, origin: str) -> bool:
     return origin == entry_origin or origin.startswith(entry_origin + "/")
 
 
+def _entry_covers(
+    entry: UpdateOriginTrust, package_manager: str, origin_repo: str
+) -> bool:
+    """Whether ``entry`` is for this manager and names this repository, whatever
+    its enabled state or channel list."""
+    if entry.package_manager != package_manager:
+        return False
+    if package_manager == MANAGER_APT:
+        return _origin_covers(entry.origin, origin_repo)
+    return entry.origin == origin_repo
+
+
+def _untrusted_verdict(
+    suite: str,
+    channel_miss: Optional[UpdateOriginTrust],
+    disabled_match: Optional[UpdateOriginTrust],
+) -> Tuple[str, Optional[UpdateOriginTrust], str]:
+    """Why a known origin that no entry trusts is refused. An enabled entry that
+    misses on channel is reported ahead of a disabled one."""
+    if channel_miss is not None:
+        return (
+            TRUST_UNTRUSTED,
+            channel_miss,
+            f"channel {suite or '(none)'!r} is not trusted for this repository",
+        )
+    if disabled_match is not None:
+        return TRUST_UNTRUSTED, disabled_match, "the trusted origin is disabled"
+    return TRUST_UNTRUSTED, None, "the repository is not a trusted origin"
+
+
 def evaluate_trust(
     entries: Iterable[UpdateOriginTrust],
     package_manager: Optional[str],
@@ -499,27 +578,12 @@ def evaluate_trust(
     disabled_match: Optional[UpdateOriginTrust] = None
     channel_miss: Optional[UpdateOriginTrust] = None
     for entry in entries:
-        if entry.package_manager != package_manager:
-            continue
-        if package_manager == MANAGER_APT:
-            covered = _origin_covers(entry.origin, origin_repo)
-        else:
-            covered = entry.origin == origin_repo
-        if not covered:
+        if not _entry_covers(entry, package_manager, origin_repo):
             continue
         if not entry.enabled:
             disabled_match = disabled_match or entry
-            continue
-        if entry.channels and suite not in entry.channels:
+        elif entry.channels and suite not in entry.channels:
             channel_miss = channel_miss or entry
-            continue
-        return TRUST_TRUSTED, entry, ""
-    if channel_miss is not None:
-        return (
-            TRUST_UNTRUSTED,
-            channel_miss,
-            f"channel {suite or '(none)'!r} is not trusted for this repository",
-        )
-    if disabled_match is not None:
-        return TRUST_UNTRUSTED, disabled_match, "the trusted origin is disabled"
-    return TRUST_UNTRUSTED, None, "the repository is not a trusted origin"
+        else:
+            return TRUST_TRUSTED, entry, ""
+    return _untrusted_verdict(suite, channel_miss, disabled_match)

@@ -128,64 +128,61 @@ def _refuse_declaration(*_args: Any) -> None:
     raise NoticeError("the document declares a DTD or an entity, which is refused")
 
 
+_ENTRY_FIELDS = ("id", "title", "published", "updated", "content")
+
+
+class _AtomEntries:
+    """Parser handlers that collect the ``<entry>`` elements of an Atom feed."""
+
+    def __init__(self) -> None:
+        self.entries: List[Dict[str, Any]] = []
+        self.text: List[str] = []
+        self._stack: List[str] = []
+        self._current: Dict[str, Any] = {}
+
+    def start(self, name: str, attrs: Dict[str, str]) -> None:
+        local = name.rsplit("}", 1)[-1] if "}" in name else name
+        self._stack.append(local)
+        self.text.clear()
+        if local == "entry" and len(self._stack) == 2:
+            self._current = {"links": []}
+        elif local == "link" and self._current and len(self._stack) == 3:
+            self._current["links"].append(dict(attrs))
+
+    def end(self, name: str) -> None:
+        local = name.rsplit("}", 1)[-1] if "}" in name else name
+        depth = len(self._stack)
+        if self._current and depth == 3 and local in _ENTRY_FIELDS:
+            self._current[local] = "".join(self.text)
+        if local == "entry" and depth == 2 and self._current:
+            self.entries.append(self._current)
+            if len(self.entries) > MAX_ENTRIES:
+                raise NoticeError("the feed has more entries than the bound")
+            self._current = {}
+        self._stack.pop()
+        self.text.clear()
+
+
 def _atom_entries(data: bytes) -> List[Dict[str, Any]]:
     """The ``<entry>`` elements of an Atom feed with the fields read from each.
     Declarations are refused, so no entity can be expanded."""
     if len(data) > MAX_FEED_BYTES:
         raise NoticeError("the feed is larger than the bound")
-    entries: List[Dict[str, Any]] = []
-    stack: List[str] = []
-    current: Dict[str, Any] = {}
-    text: List[str] = []
-
-    def start(name: str, attrs: Dict[str, str]) -> None:
-        nonlocal current
-        local = name.rsplit("}", 1)[-1] if "}" in name else name
-        stack.append(local)
-        text.clear()
-        if local == "entry" and len(stack) == 2:
-            current = {"links": []}
-        elif local == "link" and current and len(stack) == 3:
-            current["links"].append(dict(attrs))
-
-    def end(name: str) -> None:
-        nonlocal current
-        local = name.rsplit("}", 1)[-1] if "}" in name else name
-        if (
-            current
-            and len(stack) == 3
-            and local
-            in (
-                "id",
-                "title",
-                "published",
-                "updated",
-                "content",
-            )
-        ):
-            current[local] = "".join(text)
-        if local == "entry" and len(stack) == 2 and current:
-            entries.append(current)
-            if len(entries) > MAX_ENTRIES:
-                raise NoticeError("the feed has more entries than the bound")
-            current = {}
-        stack.pop()
-        text.clear()
-
+    collector = _AtomEntries()
     parser = expat.ParserCreate()
     parser.buffer_text = True
     parser.StartDoctypeDeclHandler = _refuse_declaration
     parser.EntityDeclHandler = _refuse_declaration
     parser.ExternalEntityRefHandler = _refuse_declaration
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
-    parser.StartElementHandler = start
-    parser.EndElementHandler = end
-    parser.CharacterDataHandler = text.append
+    parser.StartElementHandler = collector.start
+    parser.EndElementHandler = collector.end
+    parser.CharacterDataHandler = collector.text.append
     try:
         parser.Parse(data, True)
     except expat.ExpatError as exc:
         raise NoticeError(f"the document is not well formed XML ({exc})") from exc
-    return entries
+    return collector.entries
 
 
 # -- the rendered release post --------------------------------------------------
@@ -392,19 +389,20 @@ def _official_link(links: Iterable[Dict[str, str]]) -> Optional[str]:
     return None
 
 
-def _payload(entry: Dict[str, Any], now: Optional[datetime] = None) -> NoticePayload:
+def _entry_identity(entry: Dict[str, Any]) -> Tuple[str, str]:
+    """The entry's identifier and its link to the vendor's own pages."""
     notice_id = (entry.get("id") or "").strip()
     if not notice_id or len(notice_id) > 512:
         raise NoticeError("the entry has no usable identifier")
     url = _official_link(entry.get("links") or [])
     if url is None:
         raise NoticeError("the entry does not link to the vendor's own release pages")
-    title = " ".join((entry.get("title") or "").split())[:512]
+    return notice_id, url
+
+
+def _named_versions(title: str, flat: str) -> List[str]:
+    """The releases the entry's title and release sentence name."""
     titled = list(dict.fromkeys(_TITLE_VERSION.findall(title)))
-    body = _Blocks()
-    body.feed(entry.get("content") or "")
-    body.close()
-    flat = " ".join(text for _tag, text in body.blocks)
     sentence = _RELEASED_VERSIONS.search(flat)
     stated = (
         list(dict.fromkeys(_TITLE_VERSION.findall(sentence.group("versions"))))
@@ -419,11 +417,23 @@ def _payload(entry: Dict[str, Any], now: Optional[datetime] = None) -> NoticePay
         versions = titled or stated
     if not versions:
         raise NoticeError("the entry names no released version")
+    return versions
+
+
+def _security_fixes(content: str) -> List[Dict[str, Any]]:
     fixes: List[Dict[str, Any]] = []
-    for heading, paragraphs in _sections(entry.get("content") or ""):
+    for heading, paragraphs in _sections(content):
         fixes.extend(_fix(heading, paragraphs))
     if len(fixes) > MAX_FIXES:
         raise NoticeError("the entry has more security fixes than the bound")
+    return fixes
+
+
+def _entry_dates(
+    entry: Dict[str, Any], now: Optional[datetime]
+) -> Tuple[datetime, datetime, str]:
+    """``(published, effective, revision text)``. Missing, invalid and future
+    dates are refused."""
     published = _timestamp(entry.get("published"))
     if published is None:
         raise NoticeError("the entry has no valid publication date")
@@ -435,6 +445,19 @@ def _payload(entry: Dict[str, Any], now: Optional[datetime] = None) -> NoticePay
     effective = max(published, revised) if revised else published
     if effective > horizon:
         raise NoticeError("the entry is dated in the future")
+    return published, effective, revision_text
+
+
+def _payload(entry: Dict[str, Any], now: Optional[datetime] = None) -> NoticePayload:
+    notice_id, url = _entry_identity(entry)
+    title = " ".join((entry.get("title") or "").split())[:512]
+    body = _Blocks()
+    body.feed(entry.get("content") or "")
+    body.close()
+    flat = " ".join(text for _tag, text in body.blocks)
+    versions = _named_versions(title, flat)
+    fixes = _security_fixes(entry.get("content") or "")
+    published, effective, revision_text = _entry_dates(entry, now)
     editions = _released_editions(flat)
     body_digest = json.dumps(
         {

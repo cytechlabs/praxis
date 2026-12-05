@@ -29,7 +29,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Set, Tuple
 
 from ..db.models import MirrorRepo, MirrorSyncRun
 
@@ -98,6 +98,35 @@ def remove_dropped_files(slug: str, dropped: Iterable[DroppedRun]) -> Tuple[int,
     return unlinked, sig_unlinked
 
 
+def _ids_to_keep(
+    ok_runs: List[MirrorSyncRun],
+    keep_count: int,
+    keep_within_days: int,
+    now: datetime,
+) -> Set[int]:
+    """Ids of the runs retention keeps. ``ok_runs`` is non-empty and ordered
+    newest first.
+    """
+    # Always keep the most recent ok row regardless of policy. Without
+    # this floor, a mirror with retention_keep_count=0 +
+    # retention_keep_within_days=0 (legal per the schema check) would
+    # drop the row we just finalized, breaking the signing and export
+    # contracts that need a current manifest.
+    keep_ids = {ok_runs[0].id}
+
+    # Keep most recent N (where N = keep_count).
+    keep_ids.update(run.id for run in ok_runs[:keep_count])
+
+    # Keep anything within the time window.
+    if keep_within_days:
+        cutoff = now - timedelta(days=keep_within_days)
+        for run in ok_runs:
+            anchor = run.finished_at or run.started_at
+            if anchor is not None and anchor >= cutoff:
+                keep_ids.add(run.id)
+    return keep_ids
+
+
 def apply_retention_for_mirror(
     db,
     mirror: MirrorRepo,
@@ -152,27 +181,7 @@ def apply_retention_for_mirror(
     if not ok_runs:
         return RetentionResult(dropped_run_ids=[], manifest_files_unlinked=0)
 
-    cutoff = now - timedelta(days=keep_within_days) if keep_within_days else None
-
-    keep_ids = set()
-
-    # Always keep the most recent ok row regardless of policy. Without
-    # this floor, a mirror with retention_keep_count=0 +
-    # retention_keep_within_days=0 (legal per the schema check) would
-    # drop the row we just finalized, breaking PRA-158 / PRA-160
-    # contracts that need a current manifest.
-    keep_ids.add(ok_runs[0].id)
-
-    # Keep most recent N (where N = keep_count).
-    for run in ok_runs[:keep_count]:
-        keep_ids.add(run.id)
-
-    # Keep anything within the time window.
-    if cutoff is not None:
-        for run in ok_runs:
-            anchor = run.finished_at or run.started_at
-            if anchor is not None and anchor >= cutoff:
-                keep_ids.add(run.id)
+    keep_ids = _ids_to_keep(ok_runs, keep_count, keep_within_days, now)
 
     drops = [run for run in ok_runs if run.id not in keep_ids]
     if not drops:
