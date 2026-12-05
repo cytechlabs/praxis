@@ -67,7 +67,7 @@ describe('findings client', () => {
   });
 
   it('encodes the CVE in the bookmarkable path and passes the drill-down', async () => {
-    fetchMock.mockImplementation(async () => json(200, { cve_id: 'CVE-2023-4911' }));
+    fetchMock.mockImplementation(() => Promise.resolve(json(200, { cve_id: 'CVE-2023-4911' })));
     await lookupCve('CVE-2023-4911', { verdict: 'fixed' });
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/backend/patch/findings/cve/CVE-2023-4911?verdict=fixed',
@@ -91,14 +91,14 @@ describe('findings client', () => {
   });
 
   it('reads CVE status changes from the scoped route and surfaces a failure', async () => {
-    fetchMock.mockImplementation(async () =>
-      json(200, { items: [], total: 0, window_days: 30 }),
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(json(200, { items: [], total: 0, window_days: 30 })),
     );
     await getCveChanges({ limit: 8 });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/backend/patch/findings/changes?limit=8');
     await getCveChanges();
     expect(fetchMock.mock.calls[1][0]).toBe('/api/backend/patch/findings/changes');
-    fetchMock.mockImplementation(async () => json(500, { detail: 'broken' }));
+    fetchMock.mockResolvedValue(json(500, { detail: 'broken' }));
     await expect(getCveChanges()).rejects.toThrow(/broken/);
   });
 
@@ -109,7 +109,7 @@ describe('findings client', () => {
   });
 
   it('posts the recheck and the review to the host routes', async () => {
-    fetchMock.mockImplementation(async () => json(200, {}));
+    fetchMock.mockImplementation(() => Promise.resolve(json(200, {})));
     await recheckHostInventory(7);
     await reviewPotentialMatch(7, {
       finding_key: 'CVE-2099-0100',

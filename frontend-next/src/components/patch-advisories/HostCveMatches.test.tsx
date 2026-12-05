@@ -105,14 +105,15 @@ describe('HostCveMatches', () => {
   });
 
   it('names the distribution verdict that supersedes the upstream result', async () => {
-    const base = match();
+    const base = match().evidence;
+    if (!base) throw new Error('the fixture match has no evidence');
     fetchMock.mockResolvedValue(
       json(200, [
         match({
           state: 'superseded',
           reason: 'a distribution verdict for this installed build takes precedence',
           evidence: {
-            ...base.evidence!,
+            ...base,
             distribution: {
               authoritative: true,
               upstream_state: 'in_range',

@@ -286,29 +286,179 @@ const RowDetails: React.FC<{ row: RebootRow }> = ({ row }) => {
   );
 };
 
-interface Props {
-  executionId: number;
+interface RowControlProps {
+  row: RebootRow;
   /** Only decides what is offered; the backend decides who may act. */
   canWrite: boolean;
-  /** Changes whenever the surrounding view was read again. */
-  revision?: unknown;
-  onChanged?: () => Promise<unknown> | void;
-  reportError: (label: string, e: unknown) => void;
+  busy: boolean;
+  onChoose: (pending: Pending) => void;
 }
 
-const RebootQueuePanel: React.FC<Props> = ({
-  executionId,
-  canWrite,
-  revision,
-  onChanged,
-  reportError,
-}) => {
+const RowControls: React.FC<RowControlProps> = ({ row, canWrite, busy, onChoose }) => {
+  if (!canWrite || row.available_actions.length === 0) {
+    return <span className="text-content-muted">-</span>;
+  }
+  return (
+    <div className="flex flex-wrap gap-1">
+      {row.available_actions.map((action) => (
+        <Button
+          key={action}
+          size="sm"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => onChoose({ control: action, row })}
+        >
+          {CONTROLS[action].label}
+        </Button>
+      ))}
+    </div>
+  );
+};
+
+const ScheduledTime: React.FC<{ row: RebootRow }> = ({ row }) => {
   const formatTimestamp = useFormatTimestamp();
+  const shown = row.scheduled_for_at && !['not_required', 'skipped'].includes(row.state);
+  return <>{shown ? formatTimestamp(row.scheduled_for_at) : '-'}</>;
+};
+
+const ResultCell: React.FC<{ row: RebootRow }> = ({ row }) => (
+  <td className="px-2 py-1 max-w-xs space-y-1">
+    <div>{rebootResultText(row)}</div>
+    {row.acknowledgement && (
+      <div className="text-content-muted">
+        Acknowledged by {row.acknowledgement.actor_username ?? 'an operator'}:{' '}
+        {row.acknowledgement.reason}
+      </div>
+    )}
+    <RowDetails row={row} />
+  </td>
+);
+
+const RowView: React.FC<RowControlProps> = ({ row, canWrite, busy, onChoose }) => (
+  <tr className="border-t border-praxis-border align-top">
+    <td className="px-2 py-1 font-mono">{row.wave_index}</td>
+    <td className="px-2 py-1">
+      {row.system_hostname_snapshot ?? `system ${row.system_id_snapshot ?? 'removed'}`}
+    </td>
+    <td className="px-2 py-1">
+      <StatusBadge status={row.state} />
+    </td>
+    <td className="px-2 py-1">
+      <div>{humanizeStatus(row.decision_code)}</div>
+      <div className="text-content-muted">{rebootEvidenceText(row)}</div>
+    </td>
+    <td className="px-2 py-1">
+      <ScheduledTime row={row} />
+    </td>
+    <td className="px-2 py-1 whitespace-nowrap">
+      <div>{row.attempt_count} sent</div>
+      <div className="text-content-muted">{row.verification_attempt_count} checks</div>
+    </td>
+    <ResultCell row={row} />
+    <td className="px-2 py-1">
+      <RowControls row={row} canWrite={canWrite} busy={busy} onChoose={onChoose} />
+    </td>
+  </tr>
+);
+
+const ROW_HEADINGS = [
+  'Wave',
+  'Host',
+  'State',
+  'Decision and evidence',
+  'Scheduled',
+  'Attempts',
+  'Result',
+  'Controls',
+];
+
+const HeadingCell: React.FC<{ heading: string }> = ({ heading }) => (
+  <th className="px-2 py-1 text-left font-medium">
+    {heading}
+  </th>
+);
+
+const RowsHead: React.FC = () => (
+  <thead className="bg-praxis-surface text-praxis-text-muted">
+    <tr>
+      {ROW_HEADINGS.map((heading) => (
+        <HeadingCell key={heading} heading={heading} />
+      ))}
+    </tr>
+  </thead>
+);
+
+const RowsTable: React.FC<Omit<RowControlProps, 'row'> & { rows: RebootRow[] }> = ({
+  rows,
+  canWrite,
+  busy,
+  onChoose,
+}) => (
+  <div className="overflow-auto rounded-md border border-praxis-border">
+    <table className="min-w-full">
+      <RowsHead />
+      <tbody>
+        {rows.map((row) => (
+          <RowView key={row.id} row={row} canWrite={canWrite} busy={busy} onChoose={onChoose} />
+        ))}
+      </tbody>
+    </table>
+  </div>
+);
+
+const BatchButton: React.FC<{
+  control: BatchChange;
+  variant: 'secondary' | 'outline';
+  busy: boolean;
+  onChoose: (pending: Pending) => void;
+}> = ({ control, variant, busy, onChoose }) => (
+  <Button size="sm" variant={variant} disabled={busy} onClick={() => onChoose({ control })}>
+    {CONTROLS[control].label}
+  </Button>
+);
+
+const BatchToolbar: React.FC<{
+  hasRows: boolean;
+  batchState: string;
+  busy: boolean;
+  onReconcile: () => unknown;
+  onChoose: (pending: Pending) => void;
+}> = ({ hasRows, batchState, busy, onReconcile, onChoose }) => (
+  <div className="flex flex-wrap gap-1.5">
+    <Button size="sm" variant="secondary" disabled={busy} onClick={onReconcile}>
+      {hasRows ? 'Reconcile queue' : 'Initialize queue'}
+    </Button>
+    {hasRows && batchState === 'active' && (
+      <BatchButton control="pause" variant="secondary" busy={busy} onChoose={onChoose} />
+    )}
+    {batchState === 'paused' && (
+      <BatchButton control="resume" variant="secondary" busy={busy} onChoose={onChoose} />
+    )}
+    {hasRows && batchState !== 'canceled' && (
+      <BatchButton control="cancel" variant="outline" busy={busy} onChoose={onChoose} />
+    )}
+  </div>
+);
+
+const BatchNotice: React.FC<{ batch: RebootQueueRead['batch'] | undefined }> = ({ batch }) => {
+  const formatTimestamp = useFormatTimestamp();
+  if (!batch || batch.state === 'active') return null;
+  return (
+    <div role="status" className="rounded-md border border-warning/40 bg-warning/10 p-2 text-content">
+      {batch.source === 'threshold'
+        ? 'Reboots paused automatically: the failure threshold was exceeded.'
+        : `Reboots ${batch.state} by ${batch.actor_username ?? 'an operator'}.`}
+      {batch.reason ? ` ${batch.reason}` : ''}
+      {batch.changed_at ? ` (${formatTimestamp(batch.changed_at)})` : ''}
+    </div>
+  );
+};
+
+/** The queue and worker health, read again while any reboot is still moving. */
+function useRebootQueue(executionId: number, revision: unknown) {
   const [queue, setQueue] = useState<RebootQueueRead | null>(null);
   const [health, setHealth] = useState<RebootWorkerHealth | null>(null);
   const [failed, setFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<Pending | null>(null);
   const generation = useRef(0);
 
   const load = useCallback(async () => {
@@ -337,6 +487,21 @@ const RebootQueuePanel: React.FC<Props> = ({
     const timer = setInterval(load, REFRESH_MS);
     return () => clearInterval(timer);
   }, [moving, load]);
+
+  return { queue, rows, health, failed, load };
+}
+
+interface ControlOptions {
+  executionId: number;
+  load: () => Promise<void>;
+  onChanged?: () => unknown;
+  reportError: (label: string, e: unknown) => void;
+}
+
+/** The operator's chosen control and the requests it sends. */
+function useRebootControls({ executionId, load, onChanged, reportError }: ControlOptions) {
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<Pending | null>(null);
 
   const perform = async (label: string, work: () => Promise<void>) => {
     setBusy(true);
@@ -377,39 +542,73 @@ const RebootQueuePanel: React.FC<Props> = ({
     });
   };
 
+  return { busy, pending, setPending, reconcile, submit };
+}
+
+interface Props {
+  executionId: number;
+  /** Only decides what is offered; the backend decides who may act. */
+  canWrite: boolean;
+  /** Changes whenever the surrounding view was read again. */
+  revision?: unknown;
+  onChanged?: () => unknown;
+  reportError: (label: string, e: unknown) => void;
+}
+
+const QueueHeader: React.FC<{
+  queue: RebootQueueRead | null;
+  hasRows: boolean;
+  /** Only decides what is offered; the backend decides who may act. */
+  canWrite: boolean;
+  busy: boolean;
+  onReconcile: () => unknown;
+  onChoose: (pending: Pending) => void;
+}> = ({ queue, hasRows, canWrite, busy, onReconcile, onChoose }) => {
   const batch = queue?.batch;
-  const batchState = batch?.state ?? 'active';
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <h3 className="text-sm font-semibold text-content">Reboots</h3>
+        {batch && batch.state !== 'active' && <StatusBadge status={batch.state} />}
+      </div>
+      {canWrite && queue && (
+        <BatchToolbar
+          hasRows={hasRows}
+          batchState={queue.batch?.state ?? 'active'}
+          busy={busy}
+          onReconcile={onReconcile}
+          onChoose={onChoose}
+        />
+      )}
+    </div>
+  );
+};
+
+const RebootQueuePanel: React.FC<Props> = ({
+  executionId,
+  canWrite,
+  revision,
+  onChanged,
+  reportError,
+}) => {
+  const { queue, rows, health, failed, load } = useRebootQueue(executionId, revision);
+  const { busy, pending, setPending, reconcile, submit } = useRebootControls({
+    executionId,
+    load,
+    onChanged,
+    reportError,
+  });
 
   return (
     <section aria-label="Reboots" className="space-y-2 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <h3 className="text-sm font-semibold text-content">Reboots</h3>
-          {batch && batch.state !== 'active' && <StatusBadge status={batch.state} />}
-        </div>
-        {canWrite && queue && (
-          <div className="flex flex-wrap gap-1.5">
-            <Button size="sm" variant="secondary" disabled={busy} onClick={reconcile}>
-              {rows.length ? 'Reconcile queue' : 'Initialize queue'}
-            </Button>
-            {rows.length > 0 && batchState === 'active' && (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => setPending({ control: 'pause' })}>
-                {CONTROLS.pause.label}
-              </Button>
-            )}
-            {batchState === 'paused' && (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => setPending({ control: 'resume' })}>
-                {CONTROLS.resume.label}
-              </Button>
-            )}
-            {rows.length > 0 && batchState !== 'canceled' && (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => setPending({ control: 'cancel' })}>
-                {CONTROLS.cancel.label}
-              </Button>
-            )}
-          </div>
-        )}
-      </div>
+      <QueueHeader
+        queue={queue}
+        hasRows={rows.length > 0}
+        canWrite={canWrite}
+        busy={busy}
+        onReconcile={reconcile}
+        onChoose={setPending}
+      />
 
       <WorkerHealth health={health} />
       <RebootReconciliationWarning reconciliation={queue?.summary?.reconciliation} />
@@ -419,91 +618,14 @@ const RebootQueuePanel: React.FC<Props> = ({
         </p>
       )}
 
-      {batch && batch.state !== 'active' && (
-        <div role="status" className="rounded-md border border-warning/40 bg-warning/10 p-2 text-content">
-          {batch.source === 'threshold'
-            ? 'Reboots paused automatically: the failure threshold was exceeded.'
-            : `Reboots ${batch.state} by ${batch.actor_username ?? 'an operator'}.`}
-          {batch.reason ? ` ${batch.reason}` : ''}
-          {batch.changed_at ? ` (${formatTimestamp(batch.changed_at)})` : ''}
-        </div>
-      )}
+      <BatchNotice batch={queue?.batch} />
 
       {queue && rows.length === 0 && (
         <p className="text-content-muted">No reboot is queued for this execution.</p>
       )}
 
       {rows.length > 0 && (
-        <div className="overflow-auto rounded-md border border-praxis-border">
-          <table className="min-w-full">
-            <thead className="bg-praxis-surface text-praxis-text-muted">
-              <tr>
-                {['Wave', 'Host', 'State', 'Decision and evidence', 'Scheduled', 'Attempts', 'Result', 'Controls'].map(
-                  (heading) => (
-                    <th key={heading} className="px-2 py-1 text-left font-medium">
-                      {heading}
-                    </th>
-                  ),
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.id} className="border-t border-praxis-border align-top">
-                  <td className="px-2 py-1 font-mono">{row.wave_index}</td>
-                  <td className="px-2 py-1">
-                    {row.system_hostname_snapshot ?? `system ${row.system_id_snapshot ?? 'removed'}`}
-                  </td>
-                  <td className="px-2 py-1">
-                    <StatusBadge status={row.state} />
-                  </td>
-                  <td className="px-2 py-1">
-                    <div>{humanizeStatus(row.decision_code)}</div>
-                    <div className="text-content-muted">{rebootEvidenceText(row)}</div>
-                  </td>
-                  <td className="px-2 py-1">
-                    {row.scheduled_for_at && !['not_required', 'skipped'].includes(row.state)
-                      ? formatTimestamp(row.scheduled_for_at)
-                      : '-'}
-                  </td>
-                  <td className="px-2 py-1 whitespace-nowrap">
-                    <div>{row.attempt_count} sent</div>
-                    <div className="text-content-muted">{row.verification_attempt_count} checks</div>
-                  </td>
-                  <td className="px-2 py-1 max-w-xs space-y-1">
-                    <div>{rebootResultText(row)}</div>
-                    {row.acknowledgement && (
-                      <div className="text-content-muted">
-                        Acknowledged by {row.acknowledgement.actor_username ?? 'an operator'}:{' '}
-                        {row.acknowledgement.reason}
-                      </div>
-                    )}
-                    <RowDetails row={row} />
-                  </td>
-                  <td className="px-2 py-1">
-                    {canWrite && row.available_actions.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {row.available_actions.map((action) => (
-                          <Button
-                            key={action}
-                            size="sm"
-                            variant="secondary"
-                            disabled={busy}
-                            onClick={() => setPending({ control: action, row })}
-                          >
-                            {CONTROLS[action].label}
-                          </Button>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-content-muted">-</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <RowsTable rows={rows} canWrite={canWrite} busy={busy} onChoose={setPending} />
       )}
 
       {!canWrite && (

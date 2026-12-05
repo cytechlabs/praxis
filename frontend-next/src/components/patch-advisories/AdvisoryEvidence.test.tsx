@@ -4,6 +4,38 @@ import { cleanup, render, screen, within } from '@testing-library/react';
 import AdvisoryEvidence from './AdvisoryEvidence';
 import type { HostAdvisoryEvidence } from '@/services/patchAdvisoryService';
 
+const VENDOR: NonNullable<HostAdvisoryEvidence['vendor']> = {
+  source_kind: 'debian_security',
+  source_advisory_id: 'DSA-5000-1',
+  source_revision: 'r7',
+  observed_at: '2026-11-02T03:00:00Z',
+  origin: 'feed',
+  distro_id: 'debian',
+  release: '12',
+  release_exact: true,
+  state: 'fixed',
+  package_kind: 'binary',
+  package_name: 'openssl',
+  arch: null,
+  fixed_version: '3.0.11-1',
+  backport: null,
+  publisher: 'Debian Security Team',
+  urgency: 'high',
+};
+
+const INSTALLED: NonNullable<HostAdvisoryEvidence['installed']> = {
+  name: 'openssl',
+  version: '3.0.9-1',
+  epoch: null,
+  architecture: 'amd64',
+  source_name: null,
+  source_version: null,
+  compared_revision: '3.0.9-1',
+  distro_id: 'debian',
+  release: '12',
+  observed_at: '2026-11-01T02:00:00Z',
+};
+
 function evidence(over: Partial<HostAdvisoryEvidence> = {}): HostAdvisoryEvidence {
   return {
     host: {
@@ -11,24 +43,7 @@ function evidence(over: Partial<HostAdvisoryEvidence> = {}): HostAdvisoryEvidenc
       release: '12',
       facts_collected_at: '2026-11-01T00:00:00Z',
     },
-    vendor: {
-      source_kind: 'debian_security',
-      source_advisory_id: 'DSA-5000-1',
-      source_revision: 'r7',
-      observed_at: '2026-11-02T03:00:00Z',
-      origin: 'feed',
-      distro_id: 'debian',
-      release: '12',
-      release_exact: true,
-      state: 'fixed',
-      package_kind: 'binary',
-      package_name: 'openssl',
-      arch: null,
-      fixed_version: '3.0.11-1',
-      backport: null,
-      publisher: 'Debian Security Team',
-      urgency: 'high',
-    },
+    vendor: { ...VENDOR },
     repository: {
       state: 'candidate',
       reason: null,
@@ -36,18 +51,7 @@ function evidence(over: Partial<HostAdvisoryEvidence> = {}): HostAdvisoryEvidenc
       candidate_version: '3.0.11-1',
       update_type: 'security',
     },
-    installed: {
-      name: 'openssl',
-      version: '3.0.9-1',
-      epoch: null,
-      architecture: 'amd64',
-      source_name: null,
-      source_version: null,
-      compared_revision: '3.0.9-1',
-      distro_id: 'debian',
-      release: '12',
-      observed_at: '2026-11-01T02:00:00Z',
-    },
+    installed: { ...INSTALLED },
     eligibility: 'eligible',
     ...over,
   };
@@ -75,12 +79,12 @@ describe('AdvisoryEvidence', () => {
     render(<AdvisoryEvidence evidence={evidence()} advisoryRevision="r7" />);
     const observed = (section: ReturnType<typeof vendor>) =>
       section.getByText('Observed').parentElement?.textContent ?? '';
-    const v = observed(vendor());
-    const r = observed(repo());
-    const i = observed(installed());
-    expect(v).toMatch(/Observed/);
+    const vendorSeen = observed(vendor());
+    const repositorySeen = observed(repo());
+    const installedSeen = observed(installed());
+    expect(vendorSeen).toMatch(/Observed/);
     // three different observations, never one time standing in for another
-    expect(new Set([v, r, i]).size).toBe(3);
+    expect(new Set([vendorSeen, repositorySeen, installedSeen]).size).toBe(3);
     expect(vendor().getByText(/revision r7/)).toBeTruthy();
   });
 
@@ -88,7 +92,7 @@ describe('AdvisoryEvidence', () => {
     render(
       <AdvisoryEvidence
         evidence={evidence({
-          vendor: { ...evidence().vendor!, observed_at: null },
+          vendor: { ...VENDOR, observed_at: null },
         })}
       />,
     );
@@ -97,13 +101,12 @@ describe('AdvisoryEvidence', () => {
   });
 
   it('shows a superseded finding as pending, keeping revision, fix and time of one statement', () => {
-    const base = evidence();
     render(
       <AdvisoryEvidence
         advisoryRevision="r7"
         evidence={evidence({
           eligibility: 'pending_reassessment',
-          vendor: { ...base.vendor!, superseded: true, fixed_version: '2' },
+          vendor: { ...VENDOR, superseded: true, fixed_version: '2' },
           pending: {
             reason:
               'the publisher corrected this advisory and the host has not been reassessed against it yet',
@@ -141,7 +144,7 @@ describe('AdvisoryEvidence', () => {
         evidence={evidence({
           eligibility: 'awaiting_vendor_fix',
           vendor: {
-            ...evidence().vendor!,
+            ...VENDOR,
             state: 'affected',
             fixed_version: null,
           },
@@ -199,7 +202,7 @@ describe('AdvisoryEvidence', () => {
     render(
       <AdvisoryEvidence
         evidence={evidence({
-          vendor: { ...base.vendor!, backport: 'vendor_backport' },
+          vendor: { ...VENDOR, backport: 'vendor_backport' },
         })}
       />,
     );
@@ -214,7 +217,7 @@ describe('AdvisoryEvidence', () => {
 
     render(
       <AdvisoryEvidence
-        evidence={evidence({ installed: { ...base.installed!, epoch: 0 } })}
+        evidence={evidence({ installed: { ...INSTALLED, epoch: 0 } })}
       />,
     );
     expect(installed().getByText('Epoch')).toBeTruthy();
@@ -222,18 +225,17 @@ describe('AdvisoryEvidence', () => {
   });
 
   it('names the source package for source targets and the release stream match', () => {
-    const base = evidence();
     render(
       <AdvisoryEvidence
         evidence={evidence({
           vendor: {
-            ...base.vendor!,
+            ...VENDOR,
             package_kind: 'source',
             package_name: 'openssl-src',
             release_exact: false,
           },
           installed: {
-            ...base.installed!,
+            ...INSTALLED,
             source_name: 'openssl-src',
             source_version: '3.0.9',
           },

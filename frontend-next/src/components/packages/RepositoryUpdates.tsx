@@ -9,6 +9,7 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import Pagination from '@/components/Pagination';
+import TableColumns from '@/components/patch/TableColumns';
 import {
   Badge,
   Button,
@@ -179,20 +180,24 @@ const CandidateRow: React.FC<{ c: UpdateCandidate }> = ({ c }) => (
   </tr>
 );
 
+const CANDIDATE_COLUMNS = [
+  'Package',
+  'Installed and its origin',
+  'Offered',
+  'Offered from',
+  'Observed',
+  'Holds and pins',
+  'Selection',
+];
+
 export const CandidatesTable: React.FC<{ items: UpdateCandidate[] }> = ({ items }) => (
   <div className="overflow-x-auto">
     <table className="w-full text-left">
-      <thead className="text-xs text-content-subtle">
-        <tr>
-          <th className="px-3 py-2 font-medium">Package</th>
-          <th className="px-3 py-2 font-medium">Installed and its origin</th>
-          <th className="px-3 py-2 font-medium">Offered</th>
-          <th className="px-3 py-2 font-medium">Offered from</th>
-          <th className="px-3 py-2 font-medium">Observed</th>
-          <th className="px-3 py-2 font-medium">Holds and pins</th>
-          <th className="px-3 py-2 font-medium">Selection</th>
-        </tr>
-      </thead>
+      <TableColumns
+        columns={CANDIDATE_COLUMNS}
+        className="text-xs text-content-subtle"
+        cellClassName="px-3 py-2 font-medium"
+      />
       <tbody>
         {items.map((c) => (
           <CandidateRow key={`${c.system_id}:${c.name}:${c.architecture ?? ''}`} c={c} />

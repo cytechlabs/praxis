@@ -122,145 +122,189 @@ interface HostRecordProps {
   onReconcile: (host: UpdateOperationHost) => void;
 }
 
-const HostRecord: React.FC<HostRecordProps> = ({
-  host,
-  busy,
-  isAdmin,
-  onResolve,
-  onSendReboots,
-  onVerifyReboots,
-  onReconcile,
-}) => {
+type ActionProps = HostRecordProps & {
+  action: NonNullable<UpdateOperationHost['pending_action']>;
+};
+
+/** Sends or reconciles the reboot, where the pending action calls for it. */
+const RebootActions: React.FC<ActionProps> = ({ action, host, busy, onSendReboots, onReconcile }) => (
+  <>
+    {SENDABLE.includes(action.code) && host.reboot?.state === 'scheduled' && host.execution_id && (
+      <Button
+        className="mt-2"
+        variant="danger"
+        size="sm"
+        disabled={busy}
+        onClick={() => onSendReboots(host)}
+      >
+        Send due reboots
+      </Button>
+    )}
+    {RECONCILABLE.includes(action.code) && host.execution_id && (
+      <Button
+        className="mt-2"
+        variant="secondary"
+        size="sm"
+        disabled={busy}
+        onClick={() => onReconcile(host)}
+      >
+        Reconcile reboot queue
+      </Button>
+    )}
+  </>
+);
+
+const Unconfirmed: React.FC<ActionProps> = ({ host, busy, isAdmin, onResolve }) =>
+  isAdmin ? (
+    <ResolveHost host={host} busy={busy} onResolve={onResolve} />
+  ) : (
+    <p className="mt-2 text-content-muted">
+      An administrator can resolve it after checking the host.
+    </p>
+  );
+
+const RebootFollowUp: React.FC<ActionProps> = ({ action, host, busy, onVerifyReboots }) => (
+  <>
+    {host.reboot && host.plan_id && (
+      <Link
+        href={`/patch-update-plans/${host.plan_id}`}
+        className="mt-2 block text-link hover:text-link-hover"
+      >
+        Open reboot controls
+      </Link>
+    )}
+    {action.code === 'verify_reboot' && host.execution_id && (
+      <Button
+        className="mt-2"
+        variant="secondary"
+        size="sm"
+        disabled={busy}
+        onClick={() => onVerifyReboots(host)}
+      >
+        Verify reboots
+      </Button>
+    )}
+  </>
+);
+
+const PendingActionNotice: React.FC<ActionProps> = (props) => {
+  const { action } = props;
+  return (
+    <div role="status" className="border border-warning/40 bg-warning/10 rounded p-3 text-sm">
+      <div className="font-medium text-content">Pending action</div>
+      <div className="text-content-muted">{action.message}</div>
+      <RebootActions {...props} />
+      {action.code === 'send_unconfirmed' && <Unconfirmed {...props} />}
+      <RebootFollowUp {...props} />
+    </div>
+  );
+};
+
+const VerificationFact: React.FC<{ verification: UpdateOperationHost['verification'] }> = ({
+  verification,
+}) => (
+  <>
+    <dt className="text-content-subtle">Verification</dt>
+    <dd className="flex flex-wrap items-center gap-2">
+      {updateStatusBadge(verification.status)}
+      {verification.message && (
+        <span className="text-content-muted">{verification.message}</span>
+      )}
+    </dd>
+  </>
+);
+
+const RebootDecision: React.FC<{ reboot: UpdateOperationHost['reboot'] }> = ({ reboot }) => {
   const formatTimestamp = useFormatTimestamp();
+  if (!reboot) return <>No decision yet</>;
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      {updateStatusBadge(reboot.state)}
+      {updateStatusBadge(reboot.decision_code)}
+      {reboot.scheduled_for_at && (
+        <span className="text-content-muted">
+          scheduled {formatTimestamp(reboot.scheduled_for_at)}
+        </span>
+      )}
+    </span>
+  );
+};
+
+function evidenceText(evidence: UpdateOperationHost['reboot_evidence']): string {
+  if (!evidence) return 'Not collected';
+  if (evidence.outcome !== 'success') return `Unknown (${evidence.outcome.replace(/_/g, ' ')})`;
+  return evidence.value
+    ? 'The host reports that it needs a reboot'
+    : 'The host reports that no reboot is needed';
+}
+
+const HostOutcome: React.FC<{ host: UpdateOperationHost }> = ({ host }) => (
+  <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-sm">
+    <VerificationFact verification={host.verification} />
+    <dt className="text-content-subtle">Reboot decision</dt>
+    <dd className="text-content">
+      <RebootDecision reboot={host.reboot} />
+    </dd>
+    <dt className="text-content-subtle">Reboot evidence</dt>
+    <dd className="text-content">
+      {evidenceText(host.reboot_evidence)}
+    </dd>
+    {host.approval && (
+      <>
+        <dt className="text-content-subtle">Approval request</dt>
+        <dd>{updateStatusBadge(host.approval.status)}</dd>
+      </>
+    )}
+  </dl>
+);
+
+const HostGovernance: React.FC<{ host: UpdateOperationHost }> = ({ host }) => {
+  const formatTimestamp = useFormatTimestamp();
+  return (
+    <details>
+      <summary className="cursor-pointer text-sm text-content-muted">Governance</summary>
+      <div className="mt-2">
+        <GovernanceFacts
+          policy={host.policy}
+          approvalRequired={host.approval_required}
+          maintenanceWindow={host.maintenance_window}
+          rebootWindow={host.reboot_window}
+          reboot={host.reboot_behavior}
+          formatTimestamp={formatTimestamp}
+        />
+      </div>
+    </details>
+  );
+};
+
+const HostHeading: React.FC<{ host: UpdateOperationHost }> = ({ host }) => (
+  <div className="flex flex-wrap items-center gap-2">
+    <h2 className="text-lg font-semibold text-content">{host.hostname}</h2>
+    {updateStatusBadge(host.status)}
+    {host.plan_id && (
+      <Link
+        href={`/patch-update-plans/${host.plan_id}`}
+        className="text-sm text-link hover:text-link-hover"
+      >
+        Plan {host.plan_id}
+      </Link>
+    )}
+  </div>
+);
+
+const HostRecord: React.FC<HostRecordProps> = (props) => {
+  const { host } = props;
   const action = host.pending_action;
-  const evidence = host.reboot_evidence;
   return (
     <Card>
       <CardBody>
         <section aria-label={host.hostname} className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-lg font-semibold text-content">{host.hostname}</h2>
-            {updateStatusBadge(host.status)}
-            {host.plan_id && (
-              <Link
-                href={`/patch-update-plans/${host.plan_id}`}
-                className="text-sm text-link hover:text-link-hover"
-              >
-                Plan {host.plan_id}
-              </Link>
-            )}
-          </div>
+          <HostHeading host={host} />
           {host.message && <p className="text-sm text-content">{host.message}</p>}
-          {action && (
-            <div role="status" className="border border-warning/40 bg-warning/10 rounded p-3 text-sm">
-              <div className="font-medium text-content">Pending action</div>
-              <div className="text-content-muted">{action.message}</div>
-              {SENDABLE.includes(action.code) && host.reboot?.state === 'scheduled' && host.execution_id && (
-                <Button
-                  className="mt-2"
-                  variant="danger"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => onSendReboots(host)}
-                >
-                  Send due reboots
-                </Button>
-              )}
-              {RECONCILABLE.includes(action.code) && host.execution_id && (
-                <Button
-                  className="mt-2"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => onReconcile(host)}
-                >
-                  Reconcile reboot queue
-                </Button>
-              )}
-              {action.code === 'send_unconfirmed' &&
-                (isAdmin ? (
-                  <ResolveHost host={host} busy={busy} onResolve={onResolve} />
-                ) : (
-                  <p className="mt-2 text-content-muted">
-                    An administrator can resolve it after checking the host.
-                  </p>
-                ))}
-              {host.reboot && host.plan_id && (
-                <Link
-                  href={`/patch-update-plans/${host.plan_id}`}
-                  className="mt-2 block text-link hover:text-link-hover"
-                >
-                  Open reboot controls
-                </Link>
-              )}
-              {action.code === 'verify_reboot' && host.execution_id && (
-                <Button
-                  className="mt-2"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => onVerifyReboots(host)}
-                >
-                  Verify reboots
-                </Button>
-              )}
-            </div>
-          )}
+          {action && <PendingActionNotice {...props} action={action} />}
           <UpdatePackageList packages={host.packages} />
-          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-sm">
-            <dt className="text-content-subtle">Verification</dt>
-            <dd className="flex flex-wrap items-center gap-2">
-              {updateStatusBadge(host.verification.status)}
-              {host.verification.message && (
-                <span className="text-content-muted">{host.verification.message}</span>
-              )}
-            </dd>
-            <dt className="text-content-subtle">Reboot decision</dt>
-            <dd className="text-content">
-              {host.reboot ? (
-                <span className="flex flex-wrap items-center gap-2">
-                  {updateStatusBadge(host.reboot.state)}
-                  {updateStatusBadge(host.reboot.decision_code)}
-                  {host.reboot.scheduled_for_at && (
-                    <span className="text-content-muted">
-                      scheduled {formatTimestamp(host.reboot.scheduled_for_at)}
-                    </span>
-                  )}
-                </span>
-              ) : (
-                'No decision yet'
-              )}
-            </dd>
-            <dt className="text-content-subtle">Reboot evidence</dt>
-            <dd className="text-content">
-              {!evidence
-                ? 'Not collected'
-                : evidence.outcome === 'success'
-                  ? evidence.value
-                    ? 'The host reports that it needs a reboot'
-                    : 'The host reports that no reboot is needed'
-                  : `Unknown (${evidence.outcome.replace(/_/g, ' ')})`}
-            </dd>
-            {host.approval && (
-              <>
-                <dt className="text-content-subtle">Approval request</dt>
-                <dd>{updateStatusBadge(host.approval.status)}</dd>
-              </>
-            )}
-          </dl>
-          <details>
-            <summary className="cursor-pointer text-sm text-content-muted">Governance</summary>
-            <div className="mt-2">
-              <GovernanceFacts
-                policy={host.policy}
-                approvalRequired={host.approval_required}
-                maintenanceWindow={host.maintenance_window}
-                rebootWindow={host.reboot_window}
-                reboot={host.reboot_behavior}
-                formatTimestamp={formatTimestamp}
-              />
-            </div>
-          </details>
+          <HostOutcome host={host} />
+          <HostGovernance host={host} />
         </section>
       </CardBody>
     </Card>

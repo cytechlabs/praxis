@@ -144,7 +144,7 @@ describe('enrichment requests', () => {
   });
 
   it('passes the KEV filter through only when it is set', async () => {
-    fetchMock.mockImplementation(async () => json(200, []));
+    fetchMock.mockImplementation(() => Promise.resolve(json(200, [])));
     await listPatchAdvisories({ kev: true });
     await listPatchAdvisories({ kev: false });
     await listPatchAdvisories({});
@@ -156,7 +156,7 @@ describe('enrichment requests', () => {
   });
 
   it('lists a host CVE matches with optional filters', async () => {
-    fetchMock.mockImplementation(async () => json(200, []));
+    fetchMock.mockImplementation(() => Promise.resolve(json(200, [])));
     await listHostCveMatches(7);
     await listHostCveMatches(7, { state: 'in_range', limit: 5 });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/backend/systems/7/cve-matches');

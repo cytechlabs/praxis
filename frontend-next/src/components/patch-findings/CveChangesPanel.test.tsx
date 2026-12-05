@@ -157,7 +157,7 @@ describe('CveChangesPanel', () => {
     const list = screen.getByTestId(`occurrences-${kind}`);
     expect(list.textContent).toContain('Occurred');
     // One entry per occurrence, oldest first.
-    expect(list.textContent!.split(',').length).toBe(3);
+    expect((list.textContent ?? '').split(',').length).toBe(3);
   });
 
   it('lists no occurrences for a change that happened once', () => {

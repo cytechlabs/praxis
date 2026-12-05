@@ -134,20 +134,31 @@ const CHANGES = {
   ],
 };
 
+/** Fixed API answers: the sidebar reads only these members of a response. */
+const succeeded = (body: unknown) => ({ ok: true, json: vi.fn().mockResolvedValue(body) });
+const failed = (detail: string) => ({
+  ok: false,
+  status: 500,
+  statusText: 'err',
+  json: vi.fn().mockResolvedValue({ detail }),
+  text: vi.fn().mockResolvedValue(''),
+});
+const answering = (response: unknown) => vi.fn().mockResolvedValue(response);
+
 function routeApi(
   assessment: () => Promise<unknown>,
-  changes: () => Promise<unknown> = async () => ({ ok: true, json: async () => CHANGES }),
+  changes: () => Promise<unknown> = answering(succeeded(CHANGES)),
 ) {
   apiFetch.mockImplementation(async (url: string) => {
     if (String(url).includes('/patch/advisories/assessment')) return assessment();
     if (String(url).includes('/patch/findings/changes')) return changes();
-    return { ok: true, json: async () => ({ items: ITEMS }) };
+    return succeeded({ items: ITEMS });
   });
 }
 
 beforeEach(() => {
   apiFetch.mockReset();
-  routeApi(async () => ({ ok: true, json: async () => ASSESSMENT }));
+  routeApi(answering(succeeded(ASSESSMENT)));
   window.localStorage.setItem('praxis-activity-sidebar-open', '1');
 });
 afterEach(() => {
@@ -208,33 +219,28 @@ describe('ActivitySidebar advisory assessment', () => {
   });
 
   it('says so when nothing has been assessed in the caller scope', async () => {
-    routeApi(async () => ({
-      ok: true,
-      json: async () => ({
-        ...ASSESSMENT,
-        hosts_total: 0,
-        hosts_assessed: 0,
-        hosts_affected: 0,
-        hosts_unknown: 0,
-        awaiting_vendor_fix: 0,
-        coverage_ratio: null,
-        last_assessment_at: null,
-        feeds: [],
-      }),
-    }));
+    routeApi(
+      answering(
+        succeeded({
+          ...ASSESSMENT,
+          hosts_total: 0,
+          hosts_assessed: 0,
+          hosts_affected: 0,
+          hosts_unknown: 0,
+          awaiting_vendor_fix: 0,
+          coverage_ratio: null,
+          last_assessment_at: null,
+          feeds: [],
+        }),
+      ),
+    );
     render(<ActivitySidebar />);
     expect(await screen.findByText('No assessment yet')).toBeTruthy();
     expect(screen.getByText('Coverage n/a')).toBeTruthy();
   });
 
   it('keeps the activity list working when the assessment cannot be loaded', async () => {
-    routeApi(async () => ({
-      ok: false,
-      status: 500,
-      statusText: 'err',
-      json: async () => ({ detail: 'assessment unavailable' }),
-      text: async () => '',
-    }));
+    routeApi(answering(failed('assessment unavailable')));
     render(<ActivitySidebar />);
     await waitFor(() =>
       expect(screen.getByText('Host unreachable: praxis-tserver01')).toBeTruthy(),
@@ -242,7 +248,6 @@ describe('ActivitySidebar advisory assessment', () => {
     expect(await screen.findByRole('alert')).toBeTruthy();
   });
 });
-
 
 describe('ActivitySidebar CVE status changes', () => {
   it('shows the latest changes for the viewer from the scoped route when opened', async () => {
@@ -276,16 +281,7 @@ describe('ActivitySidebar CVE status changes', () => {
   });
 
   it('keeps the activity list working when the changes cannot be loaded', async () => {
-    routeApi(
-      async () => ({ ok: true, json: async () => ASSESSMENT }),
-      async () => ({
-        ok: false,
-        status: 500,
-        statusText: 'err',
-        json: async () => ({ detail: 'changes unavailable' }),
-        text: async () => '',
-      }),
-    );
+    routeApi(answering(succeeded(ASSESSMENT)), answering(failed('changes unavailable')));
     render(<ActivitySidebar />);
     await waitFor(() =>
       expect(screen.getByText('Host unreachable: praxis-tserver01')).toBeTruthy(),

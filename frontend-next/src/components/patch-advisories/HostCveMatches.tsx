@@ -7,7 +7,8 @@
  * vendor verdict, and the identity, range comparison and missing evidence are
  * shown with it so an operator can see why Praxis reached it.
  */
-import { Fragment, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import TableColumns from '@/components/patch/TableColumns';
 import { Badge } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import KevBadge from '@/components/patch-advisories/KevBadge';
@@ -27,116 +28,6 @@ const IDENTITY_LABELS: Record<string, string> = {
   package_name: 'Package name in the record',
   cpe_product: 'CPE product in the record',
   product: 'Product name only',
-};
-
-const HostCveMatches = ({ systemId }: Props) => {
-  const [rows, setRows] = useState<HostCveMatch[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    listHostCveMatches(systemId)
-      .then((data) => {
-        if (!cancelled) {
-          setRows(data);
-          setError(null);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [systemId]);
-
-  return (
-    <section className="mt-6" data-testid="host-cve-matches">
-      <h3 className="text-sm font-medium text-content">
-        Upstream CVE record matches
-      </h3>
-      <p className="mb-2 text-xs text-content-subtle">
-        What published CVE records say about installed packages. This is
-        evidence, not a vendor verdict: a distribution verdict for the exact
-        installed build takes precedence, and anything that cannot be compared
-        credibly stays unknown.
-      </p>
-      {error && (
-        <p role="alert" className="text-xs text-danger">
-          Could not load CVE record matches: {error}
-        </p>
-      )}
-      {!error && rows === null && (
-        <p className="text-xs text-content-muted">Loading</p>
-      )}
-      {rows !== null && rows.length === 0 && (
-        <p className="text-sm text-content-muted">
-          No installed package matches a stored CVE record.
-        </p>
-      )}
-      {rows !== null && rows.length > 0 && (
-        <div className="overflow-x-auto rounded border border-border">
-          <table className="w-full text-sm">
-            <thead className="border-b border-border text-left text-content-muted">
-              <tr>
-                <th className="px-3 py-2">CVE</th>
-                <th className="px-3 py-2">Package</th>
-                <th className="px-3 py-2">Installed</th>
-                <th className="px-3 py-2">Evidence</th>
-                <th className="px-3 py-2">Reason</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {rows.map((m) => (
-                <Fragment key={m.id}>
-                  <tr data-testid={`cve-match-${m.cve_id}-${m.package_name}`}>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {m.cve_id}
-                      <KevBadge prioritization={m.prioritization} className="ml-2" />
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {m.package_name}
-                      {m.package_arch ? (
-                        <span className="ml-1 text-xs text-content-subtle">
-                          {m.package_arch}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-content">
-                      {m.installed_version ?? '-'}
-                    </td>
-                    <td className="px-3 py-1.5">
-                      <Badge variant={CVE_MATCH_STATE_TONE[m.state]}>
-                        {CVE_MATCH_STATE_LABELS[m.state]}
-                      </Badge>
-                      {m.pending_reassessment && (
-                        <div className="mt-1">
-                          <Badge variant="warning">Pending reassessment</Badge>
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-1.5 text-xs text-content-subtle">
-                      {m.pending_reassessment ?? m.reason ?? ''}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td colSpan={5} className="px-3 pb-2 pt-0">
-                      <details>
-                        <summary className="cursor-pointer text-xs text-content-muted hover:text-content">
-                          Evidence for {m.cve_id} / {m.package_name}
-                        </summary>
-                        <MatchEvidence match={m} />
-                      </details>
-                    </td>
-                  </tr>
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
-  );
 };
 
 const MatchEvidence = ({ match }: { match: HostCveMatch }) => {
@@ -220,6 +111,136 @@ const MatchEvidence = ({ match }: { match: HostCveMatch }) => {
         </div>
       )}
     </dl>
+  );
+};
+
+const COLUMNS = [
+  'CVE',
+  'Package',
+  'Installed',
+  'Evidence',
+  'Reason',
+];
+
+const MatchSummaryRow: React.FC<{ match: HostCveMatch }> = ({ match: m }) => (
+  <tr data-testid={`cve-match-${m.cve_id}-${m.package_name}`}>
+    <td className="px-3 py-1.5 font-mono text-content">
+      {m.cve_id}
+      <KevBadge prioritization={m.prioritization} className="ml-2" />
+    </td>
+    <td className="px-3 py-1.5 font-mono text-content">
+      {m.package_name}
+      {m.package_arch ? (
+        <span className="ml-1 text-xs text-content-subtle">
+          {m.package_arch}
+        </span>
+      ) : null}
+    </td>
+    <td className="px-3 py-1.5 font-mono text-content">
+      {m.installed_version ?? '-'}
+    </td>
+    <td className="px-3 py-1.5">
+      <Badge variant={CVE_MATCH_STATE_TONE[m.state]}>
+        {CVE_MATCH_STATE_LABELS[m.state]}
+      </Badge>
+      {m.pending_reassessment && (
+        <div className="mt-1">
+          <Badge variant="warning">Pending reassessment</Badge>
+        </div>
+      )}
+    </td>
+    <td className="px-3 py-1.5 text-xs text-content-subtle">
+      {m.pending_reassessment ?? m.reason ?? ''}
+    </td>
+  </tr>
+);
+
+const MatchDisclosure: React.FC<{ match: HostCveMatch }> = ({ match: m }) => (
+  <details>
+    <summary className="cursor-pointer text-xs text-content-muted hover:text-content">
+      Evidence for {m.cve_id} / {m.package_name}
+    </summary>
+    <MatchEvidence match={m} />
+  </details>
+);
+
+const MatchRows: React.FC<{ match: HostCveMatch }> = ({ match: m }) => (
+  <>
+    <MatchSummaryRow match={m} />
+    <tr>
+      <td colSpan={5} className="px-3 pb-2 pt-0">
+        <MatchDisclosure match={m} />
+      </td>
+    </tr>
+  </>
+);
+
+const MatchTable: React.FC<{ rows: HostCveMatch[] }> = ({ rows }) => (
+  <div className="overflow-x-auto rounded border border-border">
+    <table className="w-full text-sm">
+      <TableColumns
+        columns={COLUMNS}
+        className="border-b border-border text-left text-content-muted"
+        cellClassName="px-3 py-2"
+      />
+      <tbody className="divide-y divide-border">
+        {rows.map((m) => (
+          <MatchRows key={m.id} match={m} />
+        ))}
+      </tbody>
+    </table>
+  </div>
+);
+
+const HostCveMatches = ({ systemId }: Props) => {
+  const [rows, setRows] = useState<HostCveMatch[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listHostCveMatches(systemId)
+      .then((data) => {
+        if (!cancelled) {
+          setRows(data);
+          setError(null);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [systemId]);
+
+  return (
+    <section className="mt-6" data-testid="host-cve-matches">
+      <h3 className="text-sm font-medium text-content">
+        Upstream CVE record matches
+      </h3>
+      <p className="mb-2 text-xs text-content-subtle">
+        What published CVE records say about installed packages. This is
+        evidence, not a vendor verdict: a distribution verdict for the exact
+        installed build takes precedence, and anything that cannot be compared
+        credibly stays unknown.
+      </p>
+      {error && (
+        <p role="alert" className="text-xs text-danger">
+          Could not load CVE record matches: {error}
+        </p>
+      )}
+      {!error && rows === null && (
+        <p className="text-xs text-content-muted">Loading</p>
+      )}
+      {rows !== null && rows.length === 0 && (
+        <p className="text-sm text-content-muted">
+          No installed package matches a stored CVE record.
+        </p>
+      )}
+      {rows !== null && rows.length > 0 && (
+        <MatchTable rows={rows} />
+      )}
+    </section>
   );
 };
 

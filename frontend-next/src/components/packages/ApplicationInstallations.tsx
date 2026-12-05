@@ -8,6 +8,7 @@
  * view holds no product rules and decides nothing; the backend does.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import TableColumns from '@/components/patch/TableColumns';
 import { Badge, Button, Card, CardBody, CardHeader } from '@/components/ui';
 import { FormattedTimestamp } from '@/context/TimestampPreferencesContext';
 import {
@@ -318,8 +319,8 @@ const VerificationCell: React.FC<{
 }> = ({ item, systemId, mappingId, onChanged }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const v: ApplicationVerification | null | undefined = item.verification;
-  if (!v) return <span className="text-content-subtle">Not available</span>;
+  const verification: ApplicationVerification | null | undefined = item.verification;
+  if (!verification) return <span className="text-content-subtle">Not available</span>;
   const run = async () => {
     setBusy(true);
     setError(null);
@@ -334,17 +335,17 @@ const VerificationCell: React.FC<{
   };
   return (
     <div className="space-y-1" data-testid="verification">
-      <Badge variant={VERIFICATION_TONE[v.state] ?? 'neutral'}>
-        {VERIFICATION_LABEL[v.state] ?? v.state}
+      <Badge variant={VERIFICATION_TONE[verification.state] ?? 'neutral'}>
+        {VERIFICATION_LABEL[verification.state] ?? verification.state}
       </Badge>
-      {v.reason && <div className="text-xs text-content-muted">{v.reason}</div>}
-      {v.checked_at && (
+      {verification.reason && <div className="text-xs text-content-muted">{verification.reason}</div>}
+      {verification.checked_at && (
         <div className="text-xs text-content-subtle">
-          Checked <FormattedTimestamp value={v.checked_at} />
-          {v.running_version ? `, running ${v.running_version}` : ''}
+          Checked <FormattedTimestamp value={verification.checked_at} />
+          {verification.running_version ? `, running ${verification.running_version}` : ''}
         </div>
       )}
-      {v.checks
+      {verification.checks
         ?.filter((c) => c.status !== 'pass')
         .map((c) => (
           <div key={c.id} className="text-xs text-content-muted">
@@ -482,7 +483,7 @@ const HostRow: React.FC<{
   mappingId: string;
   onChanged: () => void;
 }> = ({ systemId, hostname, item, mappingId, onChanged }) => {
-  const a = item.assessment;
+  const assessment = item.assessment;
   return (
     <tr className="border-t border-border align-top" data-testid="application-host">
       <td className="px-3 py-2 text-sm">
@@ -498,24 +499,24 @@ const HostRow: React.FC<{
         </div>
         <div>
           <span className="text-content-subtle">Offered </span>
-          {a?.versions.offered ?? 'None'}
+          {assessment?.versions.offered ?? 'None'}
         </div>
         <div>
           <span className="text-content-subtle">Fixed </span>
-          {a?.versions.fixed ?? 'Not established'}
+          {assessment?.versions.fixed ?? 'Not established'}
         </div>
       </td>
       <td className="px-3 py-2 text-sm">
-        {a ? <AssessmentSummary assessment={a} /> : <span>Not assessed</span>}
+        {assessment ? <AssessmentSummary assessment={assessment} /> : <span>Not assessed</span>}
         <HostCheckAction
           item={item}
           systemId={systemId}
           mappingId={mappingId}
           onChanged={onChanged}
         />
-        {a && a.vendor.findings.length > 0 && (
+        {assessment && assessment.vendor.findings.length > 0 && (
           <ul className="mt-1 text-xs text-content-muted" data-testid="findings">
-            {a.vendor.findings.map((f) => (
+            {assessment.vendor.findings.map((f) => (
               <li key={f.cve_id}>
                 {f.cve_id}: affects {f.affected_branch}
                 {f.fixed_in ? `, fixed in ${f.fixed_in}` : ', no fix for this branch'}
@@ -538,6 +539,42 @@ const HostRow: React.FC<{
   );
 };
 
+const HOST_COLUMNS = [
+  'Host',
+  'Installed, offered and fixed',
+  'Assessment',
+  'Running version and health',
+];
+
+const ServerTable: React.FC<{
+  report: ApplicationHostsReport;
+  onChanged: () => void;
+}> = ({ report, onChanged }) => (
+  <div className="overflow-x-auto">
+    <table className="w-full text-left">
+      <TableColumns
+        columns={HOST_COLUMNS}
+        className="text-xs text-content-subtle"
+        cellClassName="px-3 py-2 font-medium"
+      />
+      <tbody>
+        {report.servers.flatMap((h) =>
+          h.items.map((item) => (
+            <HostRow
+              key={`${h.system_id}:${item.package}`}
+              systemId={h.system_id}
+              hostname={h.hostname}
+              item={item}
+              mappingId={report.mapping_id}
+              onChanged={onChanged}
+            />
+          )),
+        )}
+      </tbody>
+    </table>
+  </div>
+);
+
 export const ApplicationHostsTable: React.FC<{
   report: ApplicationHostsReport;
   onChanged: () => void;
@@ -548,32 +585,7 @@ export const ApplicationHostsTable: React.FC<{
         No {report.product} server package was found in the package inventory.
       </p>
     ) : (
-      <div className="overflow-x-auto">
-        <table className="w-full text-left">
-          <thead className="text-xs text-content-subtle">
-            <tr>
-              <th className="px-3 py-2 font-medium">Host</th>
-              <th className="px-3 py-2 font-medium">Installed, offered and fixed</th>
-              <th className="px-3 py-2 font-medium">Assessment</th>
-              <th className="px-3 py-2 font-medium">Running version and health</th>
-            </tr>
-          </thead>
-          <tbody>
-            {report.servers.flatMap((h) =>
-              h.items.map((item) => (
-                <HostRow
-                  key={`${h.system_id}:${item.package}`}
-                  systemId={h.system_id}
-                  hostname={h.hostname}
-                  item={item}
-                  mappingId={report.mapping_id}
-                  onChanged={onChanged}
-                />
-              )),
-            )}
-          </tbody>
-        </table>
-      </div>
+      <ServerTable report={report} onChanged={onChanged} />
     )}
     {report.release_notices && (
       <ReleaseNoticePanel

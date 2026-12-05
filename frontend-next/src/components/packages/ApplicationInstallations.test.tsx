@@ -101,7 +101,7 @@ afterEach(() => {
 
 describe('ApplicationHostsTable', () => {
   it('shows installed, offered and fixed versions with the lag named', () => {
-    render(<ApplicationHostsTable report={report()} onChanged={() => {}} />);
+    render(<ApplicationHostsTable report={report()} onChanged={vi.fn()} />);
     const versions = screen.getByTestId('host-versions').textContent;
     expect(versions).toContain('5.1.0-1');
     expect(versions).toContain('5.1.4-1');
@@ -113,15 +113,15 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('says when no fix is established instead of leaving the field empty', () => {
-    const a = assessment({
+    const assessed = assessment({
       versions: { installed: '5.1.0-1', offered: null, fixed: null },
       vendor: { ...assessment().vendor, state: 'insufficient_evidence', reason: 'no records', findings: [] },
       route: 'none',
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const versions = screen.getByTestId('host-versions').textContent;
@@ -132,7 +132,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('shows a guided upgrade with its reasons and the vendor reference', () => {
-    const a = assessment({
+    const assessed = assessment({
       route: 'guided_upgrade',
       guided_upgrade: {
         reasons: [{ code: 'topology_unknown', message: 'no declaration says this is single-node' }],
@@ -144,8 +144,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const box = screen.getByTestId('guided-upgrade');
@@ -178,7 +178,7 @@ describe('ApplicationHostsTable', () => {
             },
           ],
         })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.getByTestId('excluded-hosts').textContent).toContain('ci-1: app-runner (CI runner)');
@@ -208,7 +208,7 @@ describe('ApplicationHostsTable', () => {
         report={report({
           servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ can_verify: false })] }],
         })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.queryByText('Check running version and health')).toBeNull();
@@ -224,7 +224,7 @@ describe('ApplicationHostsTable', () => {
     render(
       <ApplicationHostsTable
         report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [item] }] })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.queryByText('Check running version and health')).toBeNull();
@@ -253,7 +253,7 @@ describe('ApplicationHostsTable', () => {
             },
           ],
         })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     const confirmed = screen.getByTestId('notice-confirmed');
@@ -276,7 +276,7 @@ describe('ApplicationHostsTable', () => {
             },
           ],
         })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.queryByTestId('notice-confirmed')).toBeNull();
@@ -306,7 +306,7 @@ describe('ApplicationHostsTable', () => {
           release_notices: { count: 3, newest_published: '2024-10-09T00:00:00Z', last_observed: null },
           servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ can_verify: false })] }],
         })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.getByTestId('release-notices').textContent).toContain('3 release notices retrieved from the vendor');
@@ -314,7 +314,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('says when the offered release is not verified as the official edition release', () => {
-    const a = assessment({
+    const assessed = assessment({
       vendor: {
         ...assessment().vendor,
         state: 'insufficient_evidence',
@@ -327,8 +327,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.getByTestId('identity-unverified').textContent).toContain(
@@ -337,7 +337,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('says the installed package is unconfirmed when its origin is unknown or unofficial', () => {
-    const a = assessment({
+    const assessed = assessment({
       vendor: {
         ...assessment().vendor,
         state: 'insufficient_evidence',
@@ -356,8 +356,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const note = screen.getByTestId('identity-unverified').textContent ?? '';
@@ -366,7 +366,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('reports what the installed package is apart from how it arrived', () => {
-    const a = assessment({
+    const assessed = assessment({
       vendor: {
         ...assessment().vendor,
         identity: {
@@ -395,8 +395,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const shown = screen.getByTestId('installed-identity').textContent ?? '';
@@ -409,7 +409,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('lists how a modified installation departs from the artifact', () => {
-    const a = assessment({
+    const assessed = assessment({
       vendor: {
         ...assessment().vendor,
         state: 'insufficient_evidence',
@@ -436,8 +436,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const shown = screen.getByTestId('installed-identity').textContent ?? '';
@@ -454,14 +454,14 @@ describe('ApplicationHostsTable', () => {
     render(
       <ApplicationHostsTable
         report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp()] }] })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.queryByTestId('installed-identity')).toBeNull();
   });
 
   it('lists every required stop in order, ending at the offered release', () => {
-    const a = assessment({
+    const assessed = assessment({
       route: 'guided_upgrade',
       guided_upgrade: {
         reasons: [{ code: 'cross_series', message: 'another series' }],
@@ -480,8 +480,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const steps = screen.getByTestId('ordered-path').querySelectorAll('li');
@@ -493,7 +493,7 @@ describe('ApplicationHostsTable', () => {
   });
 
   it('names a required stop the repository does not offer yet instead of overshooting', () => {
-    const a = assessment({
+    const assessed = assessment({
       route: 'guided_upgrade',
       guided_upgrade: {
         reasons: [{ code: 'topology_unknown', message: 'not declared' }],
@@ -507,8 +507,8 @@ describe('ApplicationHostsTable', () => {
     });
     render(
       <ApplicationHostsTable
-        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: assessed })] }] })}
+        onChanged={vi.fn()}
       />,
     );
     const box = screen.getByTestId('guided-upgrade');
@@ -534,7 +534,7 @@ describe('ApplicationHostsTable', () => {
     render(
       <ApplicationHostsTable
         report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [failing] }] })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
     expect(screen.getByText('Verification failed')).toBeTruthy();
@@ -621,14 +621,14 @@ describe('RepositoryUpdates with an assessed application', () => {
 
   it('claims a fix only from the vendor record and loads the per-host view', async () => {
     fetchMock.mockImplementation(async (url: string) => {
-      const u = String(url);
-      if (u.includes('/candidates')) {
+      const requested = String(url);
+      if (requested.includes('/candidates')) {
         return json(200, { items: [candidate()], total: 1, limit: 50, offset: 0 });
       }
-      if (u.includes('/applications/app/hosts')) return json(200, report());
-      if (u.includes('/origins/observed')) return json(200, []);
-      if (u.includes('/origins/trusted')) return json(200, []);
-      if (u.includes('/mappings')) return json(200, [mapping]);
+      if (requested.includes('/applications/app/hosts')) return json(200, report());
+      if (requested.includes('/origins/observed')) return json(200, []);
+      if (requested.includes('/origins/trusted')) return json(200, []);
+      if (requested.includes('/mappings')) return json(200, [mapping]);
       return json(404, {});
     });
     render(<RepositoryUpdates isAdmin={false} />);
@@ -646,7 +646,7 @@ describe('what a prerequisite or guided upgrade asks of the operator', () => {
     render(
       <ApplicationHostsTable
         report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [hostApp({ assessment: a })] }] })}
-        onChanged={() => {}}
+        onChanged={vi.fn()}
       />,
     );
 
@@ -706,16 +706,17 @@ describe('what a prerequisite or guided upgrade asks of the operator', () => {
 });
 
 describe('the host check an offered update needs', () => {
+  const requiredCheck: NonNullable<ApplicationAssessment['host_check']> = {
+    state: 'required',
+    reason: 'no host check is recorded for this installation',
+    offered_version: '5.1.4-1',
+    checked_at: null,
+    expires_at: null,
+    checks: [],
+  };
   const required = assessment({
     route: 'guided_upgrade',
-    host_check: {
-      state: 'required',
-      reason: 'no host check is recorded for this installation',
-      offered_version: '5.1.4-1',
-      checked_at: null,
-      expires_at: null,
-      checks: [],
-    },
+    host_check: requiredCheck,
   });
   const timing = { ...trackedOperationTiming };
   beforeEach(() => {
@@ -724,7 +725,7 @@ describe('the host check an offered update needs', () => {
   afterEach(() => {
     Object.assign(trackedOperationTiming, timing);
   });
-  const show = (item: HostApplication, onChanged: () => void = () => {}) =>
+  const show = (item: HostApplication, onChanged: () => void = vi.fn()) =>
     render(
       <ApplicationHostsTable
         report={report({ servers: [{ system_id: 7, hostname: 'app-1', items: [item] }] })}
@@ -817,7 +818,7 @@ describe('the host check an offered update needs', () => {
   });
 
   it.each([
-    ['the proxy fails', async () => proxyGaveUp(), 'HTTP 500'],
+    ['the proxy fails', vi.fn().mockResolvedValue(proxyGaveUp()), 'HTTP 500'],
     ['the line drops', () => Promise.reject(new TypeError('network error')), 'got no answer'],
   ])(
     'says unconfirmed and reads the host again when %s and a restart lost the record',
@@ -873,7 +874,7 @@ describe('the host check an offered update needs', () => {
     const onChanged = vi.fn();
     const running = assessment({
       ...required,
-      host_check: { ...required.host_check!, running_operation: 'o'.repeat(32) },
+      host_check: { ...requiredCheck, running_operation: 'o'.repeat(32) },
     });
     show(hostApp({ assessment: running }), onChanged);
     await waitFor(() =>

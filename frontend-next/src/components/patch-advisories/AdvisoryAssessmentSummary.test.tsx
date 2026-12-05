@@ -147,9 +147,7 @@ describe('AdvisoryAssessmentSummary', () => {
   });
 
   it('fetches when no summary is supplied', async () => {
-    fetchMock.mockImplementation(async () =>
-      json(200, summary({ hosts_affected: 11 })),
-    );
+    fetchMock.mockResolvedValue(json(200, summary({ hosts_affected: 11 })));
     render(<AdvisoryAssessmentSummary />);
     expect(screen.getByText('Loading assessment')).toBeTruthy();
     await waitFor(() => expect(screen.getByText('11')).toBeTruthy());
@@ -158,9 +156,7 @@ describe('AdvisoryAssessmentSummary', () => {
   });
 
   it('shows the error message when the fetch fails', async () => {
-    fetchMock.mockImplementation(async () =>
-      json(500, { detail: 'assessment unavailable' }),
-    );
+    fetchMock.mockResolvedValue(json(500, { detail: 'assessment unavailable' }));
     render(<AdvisoryAssessmentSummary />);
     await waitFor(() =>
       expect(screen.getByRole('alert').textContent).toContain('assessment unavailable'),

@@ -522,7 +522,7 @@ const hostCheckRead =
  * Run the read-only checks an offered update depends on and record the result.
  * A check that outlasts the request is followed through its operation record.
  */
-export async function checkApplicationHost(
+export function checkApplicationHost(
   systemId: number,
   mappingId: string,
   options: FollowOptions = {},
@@ -541,7 +541,7 @@ export async function checkApplicationHost(
 }
 
 /** Follow a host check that is already running, without asking for another. */
-export async function followHostCheck(
+export function followHostCheck(
   systemId: number,
   mappingId: string,
   operationId: string,

@@ -616,7 +616,7 @@ const dispatchRead =
  * Dispatch the next batch. A dispatch that outlasts the request is followed
  * through its operation record, which carries the counts and not the execution.
  */
-export async function dispatchNextPatchUpdateExecution(
+export function dispatchNextPatchUpdateExecution(
   id: number,
   options: FollowOptions = {},
 ): Promise<DispatchOutcome> {
@@ -638,7 +638,7 @@ export async function runningDispatch(id: number): Promise<string | null> {
 }
 
 /** Follow a dispatch that is already running, without asking for another. */
-export async function followDispatch(
+export function followDispatch(
   id: number,
   operationId: string,
   options: FollowOptions = {},

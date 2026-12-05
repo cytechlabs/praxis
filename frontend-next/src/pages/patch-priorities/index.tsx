@@ -14,34 +14,22 @@ import CoveragePanel from '@/components/patch-findings/CoveragePanel';
 import CveLookupBox from '@/components/patch-findings/CveLookupBox';
 import FindingsTable from '@/components/patch-findings/FindingsTable';
 import OutcomeGroups from '@/components/patch-findings/OutcomeGroups';
-import { LoadingState, nativeSelectClass, PageHeader } from '@/components/ui';
+import PriorityFilters, { type VerdictFilter } from '@/components/patch-findings/PriorityFilters';
+import { PriorityCounts, PriorityPager } from '@/components/patch-findings/PriorityListSummary';
+import { LoadingState, PageHeader } from '@/components/ui';
 import { useAuth } from '@/context/AuthContext';
 import {
-  BAND_LABELS,
-  BAND_VALUES,
   type FindingCoverage,
   type FindingList,
-  type FindingVerdict,
   getFindingCoverage,
   getOutcomeGroups,
   listFindings,
   type NextAction,
   type OutcomeGroups as Groups,
   type PriorityBand,
-  VERDICT_LABELS,
 } from '@/services/patchFindingService';
 
 const PAGE_SIZE = 50;
-
-type VerdictFilter = FindingVerdict | '';
-const VERDICT_FILTERS: VerdictFilter[] = [
-  '',
-  'confirmed_affected',
-  'potentially_vulnerable',
-  'fixed',
-  'not_applicable',
-  'unknown',
-];
 
 const PatchPrioritiesPage: React.FC = () => {
   const { canWrite } = useAuth();
@@ -117,21 +105,7 @@ const PatchPrioritiesPage: React.FC = () => {
         {!error && !list && <LoadingState />}
         {coverage && <CoveragePanel coverage={coverage} />}
         {list && (
-          <section aria-label="Counts" data-testid="finding-counts" className="flex flex-wrap gap-4 text-sm">
-            <span>
-              Confirmed affected:{' '}
-              <strong data-testid="count-confirmed">{list.counts.hosts.confirmed_affected}</strong>{' '}
-              hosts
-            </span>
-            <span>
-              Potentially vulnerable:{' '}
-              <strong data-testid="count-potential">{list.counts.hosts.potentially_vulnerable}</strong>{' '}
-              hosts
-            </span>
-            <span className="text-content-subtle">
-              Potential matches are counted separately and are never added to confirmed ones.
-            </span>
-          </section>
+          <PriorityCounts counts={list.counts} />
         )}
         {groups && (
           <OutcomeGroups
@@ -140,52 +114,14 @@ const PatchPrioritiesPage: React.FC = () => {
             onSelect={(state) => reset(() => setAction(state))}
           />
         )}
-        <div className="flex flex-wrap items-center gap-3 text-sm">
-          <label className="flex items-center gap-2">
-            <span className="text-content-subtle">Verdict</span>
-            <select
-              className={nativeSelectClass}
-              value={verdict}
-              onChange={(e) => reset(() => setVerdict(e.target.value as VerdictFilter))}
-            >
-              {VERDICT_FILTERS.map((v) => (
-                <option key={v || 'open'} value={v}>
-                  {v ? VERDICT_LABELS[v] : 'Open findings'}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-2">
-            <span className="text-content-subtle">Priority</span>
-            <select
-              className={nativeSelectClass}
-              value={band}
-              onChange={(e) => reset(() => setBand(e.target.value as PriorityBand | ''))}
-            >
-              <option value="">Any</option>
-              {BAND_VALUES.map((b) => (
-                <option key={b} value={b}>
-                  {BAND_LABELS[b]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={kev}
-              onChange={(e) => reset(() => setKev(e.target.checked))}
-            />
-            Known exploited only
-          </label>
-          <button
-            type="button"
-            className="text-link hover:text-link-hover"
-            onClick={() => reset(() => setVerdict('potentially_vulnerable'))}
-          >
-            Show potentially vulnerable
-          </button>
-        </div>
+        <PriorityFilters
+          verdict={verdict}
+          band={band}
+          kev={kev}
+          onVerdict={(value) => reset(() => setVerdict(value))}
+          onBand={(value) => reset(() => setBand(value))}
+          onKev={(value) => reset(() => setKev(value))}
+        />
         {list && (
           <>
             <p className="text-xs text-content-subtle">{list.order}</p>
@@ -195,28 +131,12 @@ const PatchPrioritiesPage: React.FC = () => {
               canReview={canWrite}
               onReviewed={() => void load()}
             />
-            <div className="flex items-center gap-3 text-sm">
-              <button
-                type="button"
-                disabled={offset === 0}
-                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-                className="text-link disabled:text-content-subtle"
-              >
-                Previous
-              </button>
-              <span className="text-content-muted">
-                {list.total === 0 ? 0 : offset + 1}-{Math.min(offset + PAGE_SIZE, list.total)} of{' '}
-                {list.total}
-              </span>
-              <button
-                type="button"
-                disabled={offset + PAGE_SIZE >= list.total}
-                onClick={() => setOffset(offset + PAGE_SIZE)}
-                className="text-link disabled:text-content-subtle"
-              >
-                Next
-              </button>
-            </div>
+            <PriorityPager
+              offset={offset}
+              pageSize={PAGE_SIZE}
+              total={list.total}
+              onOffset={setOffset}
+            />
           </>
         )}
       </div>

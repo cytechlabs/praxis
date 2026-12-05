@@ -1,5 +1,5 @@
 /** Exact CVE ID lookup. Validates the identifier, then opens its bookmarkable page. */
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { Button } from '@/components/ui';
 import { normalizeCveId } from '@/services/patchFindingService';
@@ -8,16 +8,24 @@ const CveLookupBox: React.FC<{ initial?: string }> = ({ initial = '' }) => {
   const router = useRouter();
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
 
-  const submit = (event: React.FormEvent) => {
+  const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    // Every submission, valid or not, supersedes the ones before it.
+    const ticket = ++latest.current;
     const cve = normalizeCveId(value);
     if (!cve) {
       setError('Enter a full CVE identifier such as CVE-2024-12345.');
       return;
     }
     setError(null);
-    void router.push(`/patch-priorities/cve/${cve}`);
+    try {
+      await router.push(`/patch-priorities/cve/${cve}`);
+    } catch {
+      if (ticket !== latest.current) return;
+      setError(`Could not open the page for ${cve}. Try again.`);
+    }
   };
 
   return (

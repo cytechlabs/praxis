@@ -97,7 +97,7 @@ const WhyWaiting: React.FC<Props> = ({ systemId, findingKey, packageName, arch }
                   </dd>
                 </div>
               )}
-              {detail.ring && detail.ring.ring && (
+              {detail.ring?.ring && (
                 <div>
                   <dt className="inline text-content-subtle">Ring: </dt>
                   <dd className="inline text-content">

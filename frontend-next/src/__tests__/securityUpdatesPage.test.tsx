@@ -26,7 +26,7 @@ vi.mock('@/context/TimestampPreferencesContext', () => ({
 const scope = vi.hoisted(() => ({
   value: {
     scope: { type: 'system', id: 7 },
-    setScope: () => {},
+    setScope: vi.fn(),
     systems: [],
     groups: [],
     smartGroups: [],

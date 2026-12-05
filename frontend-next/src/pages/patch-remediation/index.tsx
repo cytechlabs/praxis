@@ -201,8 +201,8 @@ const PatchRemediationPage: React.FC = () => {
     discardDraft();
     const token = latestDraft.current;
     try {
-      const p = await previewDraftRule(input());
-      if (token === latestDraft.current) setDraft(p);
+      const result = await previewDraftRule(input());
+      if (token === latestDraft.current) setDraft(result);
     } catch (err) {
       if (token === latestDraft.current) toast.error(errorText(err, 'Could not preview the rule'));
     }
@@ -223,8 +223,8 @@ const PatchRemediationPage: React.FC = () => {
 
   const preview = async (rule: RemediationRule) => {
     try {
-      const p = await previewRule(rule.id);
-      setPreviews((prev) => ({ ...prev, [rule.id]: p }));
+      const result = await previewRule(rule.id);
+      setPreviews((prev) => ({ ...prev, [rule.id]: result }));
     } catch (err) {
       toast.error(errorText(err, 'Could not preview the rule'));
     }
@@ -505,11 +505,10 @@ const PatchRemediationPage: React.FC = () => {
                   </div>
                   <p className="mt-1 text-content-muted">
                     {item.cves
-                      .map(
-                        (c) =>
-                          `${c.cve_id ?? c.finding_key}: ${c.outcome ?? c.expected}` +
-                          (c.pending_reason ? ` (${c.pending_reason})` : ''),
-                      )
+                      .map((c) => {
+                        const reason = c.pending_reason ? ` (${c.pending_reason})` : '';
+                        return `${c.cve_id ?? c.finding_key}: ${c.outcome ?? c.expected}${reason}`;
+                      })
                       .join('; ')}
                   </p>
                   {item.waiting && <p className="mt-1 text-content-muted">{item.waiting.message}</p>}

@@ -83,7 +83,7 @@ describe('advisory feed requests', () => {
   });
 
   it('builds the runs query from the supplied options only', async () => {
-    fetchMock.mockImplementation(async () => json(200, []));
+    fetchMock.mockImplementation(() => Promise.resolve(json(200, [])));
     await listAdvisoryFeedRuns({ source_kind: 'debian_security', limit: 5 });
     await listAdvisoryFeedRuns();
     expect(fetchMock.mock.calls[0][0]).toBe(
@@ -102,7 +102,7 @@ describe('advisory feed requests', () => {
   });
 
   it('passes the status filter on advisory lists', async () => {
-    fetchMock.mockImplementation(async () => json(200, []));
+    fetchMock.mockResolvedValue(json(200, []));
     await listPatchAdvisories({ status: 'withdrawn', limit: 10 });
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/backend/patch/advisories?status=withdrawn&limit=10',

@@ -28,6 +28,9 @@ class Refused extends Error {
   }
 }
 
+/** A send that gets this one response; nothing is ever sent a second time. */
+const answering = (response: Response) => vi.fn().mockResolvedValue(response);
+
 function tracked(send: () => Promise<Response>, reads: Array<OperationRecord | Error>) {
   const sent: string[] = [];
   const asked: Array<string | undefined> = [];
@@ -41,7 +44,9 @@ function tracked(send: () => Promise<Response>, reads: Array<OperationRecord | E
       }),
       read: vi.fn(async (id?: string) => {
         asked.push(id);
-        const next = reads.length > 1 ? reads.shift()! : reads[0];
+        const [next] = reads;
+        // The last scripted read repeats.
+        if (reads.length > 1) reads.shift();
         if (next instanceof Error) throw next;
         return next;
       }),
@@ -66,133 +71,133 @@ describe('following a long request', () => {
   });
 
   it('uses a successful answer and reads no record', async () => {
-    const t = tracked(async () => json(200, { state: 'passed' }), [record({})]);
-    await expect(runTrackedOperation(t.request)).resolves.toEqual({ state: 'passed' });
-    expect(t.request.read).not.toHaveBeenCalled();
+    const backend = tracked(answering(json(200, { state: 'passed' })), [record({})]);
+    await expect(runTrackedOperation(backend.request)).resolves.toEqual({ state: 'passed' });
+    expect(backend.request.read).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['the proxy gives up', async () => proxyGaveUp()],
+    ['the proxy gives up', answering(proxyGaveUp())],
     ['the line drops', () => Promise.reject(new TypeError('network error'))],
   ])('waits for the recorded result when %s, sending once', async (_name, send) => {
-    const t = tracked(send, [
+    const backend = tracked(send, [
       record({ state: 'running', status_code: null }),
       record({ state: 'running', status_code: null }),
       record({ result: { state: 'passed' } }),
     ]);
     const waiting = vi.fn();
-    await expect(runTrackedOperation(t.request, { onWaiting: waiting })).resolves.toEqual({
+    await expect(runTrackedOperation(backend.request, { onWaiting: waiting })).resolves.toEqual({
       state: 'passed',
     });
-    expect(t.request.send).toHaveBeenCalledTimes(1);
-    expect(new Set(t.asked)).toEqual(new Set(t.sent));
+    expect(backend.request.send).toHaveBeenCalledTimes(1);
+    expect(new Set(backend.asked)).toEqual(new Set(backend.sent));
     expect(waiting).toHaveBeenCalled();
   });
 
   it('delivers a recorded refusal as the refusal it was', async () => {
-    const t = tracked(async () => proxyGaveUp(), [
+    const backend = tracked(answering(proxyGaveUp()), [
       record({ state: 'running' }),
       record({ status_code: 409, detail: 'no update is offered' }),
     ]);
-    const failure = await runTrackedOperation(t.request).catch((e: unknown) => e as OperationFailedError);
+    const failure = await runTrackedOperation(backend.request).catch((e: unknown) => e as OperationFailedError);
     expect(failure).toBeInstanceOf(OperationFailedError);
     const refusal = failure as OperationFailedError;
     expect([refusal.status, refusal.message]).toEqual([409, 'no update is offered']);
   });
 
   it.each([
-    ['an API refusal', async () => json(403, { detail: 'no' }), 403, 1],
-    ['a server error the API composed', async () => json(503, { detail: 'later' }), 503, 1],
-    ['a refusal from in front of the API', async () => new Response('Invalid host header', { status: 400 }), 400, 3],
+    ['an API refusal', answering(json(403, { detail: 'no' })), 403, 1],
+    ['a server error the API composed', answering(json(503, { detail: 'later' })), 503, 1],
+    ['a refusal from in front of the API', answering(new Response('Invalid host header', { status: 400 })), 400, 3],
   ])('leaves %s standing when there is no record', async (_n, send, status, reads) => {
-    const t = tracked(send, [record({ state: 'unknown' })]);
-    const failure = await runTrackedOperation(t.request).catch((e: unknown) => e as Refused);
+    const backend = tracked(send, [record({ state: 'unknown' })]);
+    const failure = await runTrackedOperation(backend.request).catch((e: unknown) => e as Refused);
     expect(failure).toBeInstanceOf(Refused);
     expect((failure as Refused).status).toBe(status);
-    expect(t.request.read).toHaveBeenCalledTimes(reads);
-    expect(t.request.send).toHaveBeenCalledTimes(1);
+    expect(backend.request.read).toHaveBeenCalledTimes(reads);
+    expect(backend.request.send).toHaveBeenCalledTimes(1);
   });
 
   it.each([
-    ['the proxy fails', async () => proxyGaveUp(), 'the request failed (HTTP 500)'],
-    ['the gateway has no backend', async () => new Response(null, { status: 502 }), 'HTTP 502'],
+    ['the proxy fails', answering(proxyGaveUp()), 'the request failed (HTTP 500)'],
+    ['the gateway has no backend', answering(new Response(null, { status: 502 })), 'HTTP 502'],
     ['the line drops', () => Promise.reject(new TypeError('offline')), 'the request got no answer'],
-    ['a success is cut short', async () => new Response('{"sta', { status: 200 }), 'got no answer'],
+    ['a success is cut short', answering(new Response('{"sta', { status: 200 })), 'got no answer'],
   ])(
     'reports unconfirmed when %s and a restarted server knows nothing at the first read',
     async (_name, send, saw) => {
-      const t = tracked(send, [record({ state: 'unknown' })]);
-      const failure = await runTrackedOperation(t.request).catch((e: unknown) => e as Error);
+      const backend = tracked(send, [record({ state: 'unknown' })]);
+      const failure = await runTrackedOperation(backend.request).catch((e: unknown) => e as Error);
       expect(failure).toBeInstanceOf(OperationUnconfirmedError);
       expect((failure as Error).message).toContain(saw);
       expect((failure as Error).message).toContain('may have restarted');
-      expect(t.request.send).toHaveBeenCalledTimes(1);
-      expect(new Set(t.asked)).toEqual(new Set(t.sent));
+      expect(backend.request.send).toHaveBeenCalledTimes(1);
+      expect(new Set(backend.asked)).toEqual(new Set(backend.sent));
     },
   );
 
   it('reports unconfirmed when the record is unreadable first and gone once the server is back', async () => {
-    const t = tracked(async () => proxyGaveUp(), [new Error('down'), record({ state: 'unknown' })]);
-    await expect(runTrackedOperation(t.request)).rejects.toBeInstanceOf(OperationUnconfirmedError);
-    expect(t.request.send).toHaveBeenCalledTimes(1);
+    const backend = tracked(answering(proxyGaveUp()), [new Error('down'), record({ state: 'unknown' })]);
+    await expect(runTrackedOperation(backend.request)).rejects.toBeInstanceOf(OperationUnconfirmedError);
+    expect(backend.request.send).toHaveBeenCalledTimes(1);
   });
 
   it('ends a restart before the first read and one between later reads the same way', async () => {
-    const before = tracked(async () => proxyGaveUp(), [record({ state: 'unknown' })]);
-    const later = tracked(async () => proxyGaveUp(), [
+    const before = tracked(answering(proxyGaveUp()), [record({ state: 'unknown' })]);
+    const later = tracked(answering(proxyGaveUp()), [
       record({ state: 'running' }),
       record({ state: 'running' }),
       record({ state: 'unknown' }),
     ]);
-    for (const t of [before, later]) {
-      const failure = await runTrackedOperation(t.request).catch((e: unknown) => e as Error);
+    for (const backend of [before, later]) {
+      const failure = await runTrackedOperation(backend.request).catch((e: unknown) => e as Error);
       expect(failure).toBeInstanceOf(OperationUnconfirmedError);
       expect((failure as Error).message).toContain('may have restarted');
       expect((failure as Error).message).toContain('Check the recorded results');
-      expect(t.request.send).toHaveBeenCalledTimes(1);
+      expect(backend.request.send).toHaveBeenCalledTimes(1);
     }
   });
 
   it('keeps a busy refusal when the other operation is over by the time it is asked about', async () => {
-    const t = tracked(async () => json(409, { detail: 'already running' }), [
+    const backend = tracked(answering(json(409, { detail: 'already running' })), [
       record({ state: 'unknown' }),
       record({ state: 'idle', operation_id: null }),
     ]);
-    await expect(runTrackedOperation(t.request)).rejects.toBeInstanceOf(Refused);
+    await expect(runTrackedOperation(backend.request)).rejects.toBeInstanceOf(Refused);
   });
 
   it('keeps an API refusal when the record cannot be read', async () => {
-    const t = tracked(async () => json(422, { detail: 'paused' }), [new Error('no')]);
-    await expect(runTrackedOperation(t.request)).rejects.toBeInstanceOf(Refused);
+    const backend = tracked(answering(json(422, { detail: 'paused' })), [new Error('no')]);
+    await expect(runTrackedOperation(backend.request)).rejects.toBeInstanceOf(Refused);
   });
 
   it('reports a refusal the API answered directly as it always was', async () => {
-    const t = tracked(async () => json(422, { detail: 'paused' }), [
+    const backend = tracked(answering(json(422, { detail: 'paused' })), [
       record({ status_code: 422, detail: 'paused' }),
     ]);
-    await expect(runTrackedOperation(t.request)).rejects.toBeInstanceOf(Refused);
+    await expect(runTrackedOperation(backend.request)).rejects.toBeInstanceOf(Refused);
   });
 
   it('names the failure it saw when nothing can be confirmed', async () => {
-    const t = tracked(async () => proxyGaveUp(), [new Error('still down')]);
-    await expect(runTrackedOperation(t.request)).rejects.toThrow(
+    const backend = tracked(answering(proxyGaveUp()), [new Error('still down')]);
+    await expect(runTrackedOperation(backend.request)).rejects.toThrow(
       'the request failed (HTTP 500) and its record could not be read',
     );
   });
 
   it('follows the operation already running when refused as busy', async () => {
-    const t = tracked(async () => json(409, { detail: 'already running' }), [
+    const backend = tracked(answering(json(409, { detail: 'already running' })), [
       record({ state: 'unknown' }),
       record({ state: 'running', operation_id: 'theirs' }),
       record({ operation_id: 'theirs', result: { state: 'failed' } }),
     ]);
-    await expect(runTrackedOperation(t.request)).resolves.toEqual({ state: 'failed' });
-    expect(t.asked.slice(1)).toEqual([undefined, 'theirs']);
-    expect(t.request.send).toHaveBeenCalledTimes(1);
+    await expect(runTrackedOperation(backend.request)).resolves.toEqual({ state: 'failed' });
+    expect(backend.asked.slice(1)).toEqual([undefined, 'theirs']);
+    expect(backend.request.send).toHaveBeenCalledTimes(1);
   });
 
   it('rides out failed reads and gives up only after several in a row', async () => {
-    const flaky = tracked(async () => proxyGaveUp(), [
+    const flaky = tracked(answering(proxyGaveUp()), [
       new Error('a'),
       record({ state: 'running' }),
       new Error('b'),
@@ -202,17 +207,17 @@ describe('following a long request', () => {
       record({ result: { state: 'passed' } }),
     ]);
     await expect(runTrackedOperation(flaky.request)).resolves.toEqual({ state: 'passed' });
-    const gone = tracked(async () => proxyGaveUp(), [new Error('still down')]);
+    const gone = tracked(answering(proxyGaveUp()), [new Error('still down')]);
     await expect(runTrackedOperation(gone.request)).rejects.toBeInstanceOf(OperationUnconfirmedError);
     expect(gone.request.read).toHaveBeenCalledTimes(3);
   });
 
   it('says the outcome is unconfirmed when a followed operation disappears', async () => {
-    const t = tracked(async () => proxyGaveUp(), [
+    const backend = tracked(answering(proxyGaveUp()), [
       record({ state: 'running' }),
       record({ state: 'unknown' }),
     ]);
-    await expect(runTrackedOperation(t.request)).rejects.toThrow('may have restarted');
+    await expect(runTrackedOperation(backend.request)).rejects.toThrow('may have restarted');
   });
 
   it('stops following when told to', async () => {

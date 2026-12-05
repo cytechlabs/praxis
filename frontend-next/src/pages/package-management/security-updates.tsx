@@ -151,6 +151,11 @@ const SecurityUpdates = () => {
     }
   };
 
+  const getSystemHostname = (systemId: number) => {
+    const sys = systems.find((s) => s.id === systemId);
+    return sys ? sys.hostname : String(systemId);
+  };
+
   const handleApplyAll = () => {
     if (selectedSystem === 'all') return;
     const unheldUpdates = updates.filter((u) => !heldPackageNames.has(u.package_name));
@@ -207,11 +212,6 @@ const SecurityUpdates = () => {
     () => updates.slice(pageOffset, pageOffset + pageLimit),
     [updates, pageOffset]
   );
-
-  const getSystemHostname = (systemId: number) => {
-    const sys = systems.find((s) => s.id === systemId);
-    return sys ? sys.hostname : String(systemId);
-  };
 
   return (
     <MainLayout>
