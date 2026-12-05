@@ -246,6 +246,36 @@ def health_text(version=INSTALLED, code="200", database="ok"):
     return f"PRAXIS_HEALTH\n{json.dumps(body, indent=2)}\nPRAXIS_HTTP {code}\n"
 
 
+def _given(value, default):
+    return value if value is not None else default()
+
+
+def _artifact_answer(script, installation, files):
+    if isinstance(files, str):
+        return files
+    manager, name, revision = installation or (
+        ("rpm", "grafana", "11.6.14-1")
+        if "/etc/sysconfig/" in script
+        else ("apt", "grafana", INSTALLED)
+    )
+    return listing(manager, package_files(manager, name, revision), change=files)
+
+
+def _free_space_answer(script, free_kib):
+    return "".join(
+        f"PRAXIS_DF {path}\n/dev/vda1 104857600 1048576 {free_kib} 2% /\n"
+        for path in re.findall(r"PRAXIS_DF (\S+)'", script)
+    )
+
+
+def _locations_answer(locations, installed_location):
+    # Counts of a lookup that succeeded.
+    return (
+        f"PRAXIS_LOCATIONS installed {installed_location or locations} 0\n"
+        f"PRAXIS_LOCATIONS offered {locations} 0\n"
+    )
+
+
 def grafana_answer(
     cmd,
     *,
@@ -270,38 +300,28 @@ def grafana_answer(
     if cmd[0] != "sh" or len(cmd) < 3:
         return None
     script = cmd[2]
-    if "PRAXIS_ARTIFACT_END" in script:
-        if isinstance(files, str):
-            return files
-        manager, name, revision = installation or (
-            ("rpm", "grafana", "11.6.14-1")
-            if "/etc/sysconfig/" in script
-            else ("apt", "grafana", INSTALLED)
-        )
-        return listing(manager, package_files(manager, name, revision), change=files)
-    if "PRAXIS_SERVICE_END" in script:
-        return service if service is not None else service_text()
-    if "PRAXIS_CONFIG; if" in script:
-        return configuration if configuration is not None else config_text()
-    if "PRAXIS_PLUGINS" in script:
-        if plugins is not None:
-            return plugins
-        return plugins_text(plugin_line("grafana-lokiexplore-app"))
-    if "grafana_db_" in script:
-        return backups if backups is not None else backups_text(version)
-    if "PRAXIS_DF" in script:
-        return "".join(
-            f"PRAXIS_DF {path}\n/dev/vda1 104857600 1048576 {free_kib} 2% /\n"
-            for path in re.findall(r"PRAXIS_DF (\S+)'", script)
-        )
-    if "PRAXIS_HEALTH" in script:
-        return health if health is not None else health_text(version)
-    if "PRAXIS_LOCATIONS" in script:
-        # Counts of a lookup that succeeded.
-        return (
-            f"PRAXIS_LOCATIONS installed {installed_location or locations} 0\n"
-            f"PRAXIS_LOCATIONS offered {locations} 0\n"
-        )
+    # The first marker the script carries decides which check it is.
+    checks = (
+        (
+            "PRAXIS_ARTIFACT_END",
+            lambda: _artifact_answer(script, installation, files),
+        ),
+        ("PRAXIS_SERVICE_END", lambda: _given(service, service_text)),
+        ("PRAXIS_CONFIG; if", lambda: _given(configuration, config_text)),
+        (
+            "PRAXIS_PLUGINS",
+            lambda: _given(
+                plugins, lambda: plugins_text(plugin_line("grafana-lokiexplore-app"))
+            ),
+        ),
+        ("grafana_db_", lambda: _given(backups, lambda: backups_text(version))),
+        ("PRAXIS_DF", lambda: _free_space_answer(script, free_kib)),
+        ("PRAXIS_HEALTH", lambda: _given(health, lambda: health_text(version))),
+        ("PRAXIS_LOCATIONS", lambda: _locations_answer(locations, installed_location)),
+    )
+    for marker, answer in checks:
+        if marker in script:
+            return answer()
     return None
 
 

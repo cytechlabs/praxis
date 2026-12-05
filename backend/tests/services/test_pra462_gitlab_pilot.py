@@ -1578,7 +1578,8 @@ def test_a_failed_check_is_recorded_as_failed(db, make_host):
 def test_verify_application_runs_the_checks_and_records_the_result(db, make_host):
     host = make_host()
     add_candidate(db, host, installed="17.5.4-ce.0", offered="17.5.4-ce.1")
-    answers = iter(verification_outputs())
+    answers = verification_outputs()
+    assert len(answers) == 5
 
     class Result:
         error = None
@@ -1591,11 +1592,12 @@ def test_verify_application_runs_the_checks_and_records_the_result(db, make_host
 
     def run(system, argv):
         ran.append(argv)
-        return Result(next(answers))
+        return Result(answers.pop(0))
 
     out = discovery.verify_application(db, host, "gitlab", run=run, actor={})
     assert out["state"] == "verified" and out["verification"]["state"] == "verified"
-    assert len(ran) == 5 and all(a[:2] == ["sh", "-c"] for a in ran)
+    assert len(ran) == 5 and not answers
+    assert all(a[:2] == ["sh", "-c"] for a in ran)
     assert "dpkg-query" in ran[4][2] and "gitlab-ce" in ran[4][2]
 
 
@@ -1607,9 +1609,21 @@ class _Out:
         self.stdout = stdout
 
 
-def _runner(**kw):
-    answers = iter(verification_outputs(**kw))
-    return lambda system, argv: _Out(next(answers))
+def verify_scripted(db, host, **kw):
+    """Verify against a host answering with ``verification_outputs(**kw)``."""
+    answers = verification_outputs(**kw)
+    assert len(answers) == 5
+    ran = []
+
+    def run(_system, argv):
+        ran.append(argv)
+        return _Out(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "gitlab", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 5 and not answers
+    return result
 
 
 def _deployed(monkeypatch, target, at):
@@ -1635,9 +1649,7 @@ def test_a_deployed_revision_other_than_the_installed_one_is_not_recorded_verifi
     pkg.last_audited = now - timedelta(hours=1)
     _deployed(monkeypatch, "17.5.4-ce.1", now)
     # The host still runs 17.5.4 and the package manager still reports ce.0.
-    out = discovery.verify_application(
-        db, host, "gitlab", run=_runner(package="17.5.4-ce.0"), actor={}
-    )
+    out = verify_scripted(db, host, package="17.5.4-ce.0")
     assert out["state"] == "failed" and out["installed_version"] == "17.5.4-ce.1"
     assert {c["id"]: c["status"] for c in out["checks"]}["package_revision"] == "fail"
     assert out["verification"]["state"] == "failed"
@@ -1653,9 +1665,7 @@ def test_the_deployed_revision_is_verified_once_the_host_reports_it(
     now = datetime.utcnow()
     pkg.last_audited = now - timedelta(hours=1)
     _deployed(monkeypatch, "17.5.4-ce.1", now)
-    out = discovery.verify_application(
-        db, host, "gitlab", run=_runner(package="17.5.4-ce.1"), actor={}
-    )
+    out = verify_scripted(db, host, package="17.5.4-ce.1")
     assert out["state"] == "verified" and out["installed_version"] == "17.5.4-ce.1"
     assert out["verification"]["state"] == "verified"
 
@@ -1669,9 +1679,7 @@ def test_an_inventory_refreshed_after_the_deployment_is_exact_evidence(
     pkg.last_audited = now - timedelta(minutes=5)
     _deployed(monkeypatch, "17.5.4-ce.1", now - timedelta(minutes=30))
     # The live package query is not answered; the fresh exact audit covers it.
-    out = discovery.verify_application(
-        db, host, "gitlab", run=_runner(package=None), actor={}
-    )
+    out = verify_scripted(db, host, package=None)
     assert out["state"] == "verified"
     detail = {c["id"]: c["detail"] for c in out["checks"]}["package_revision"]
     assert "live check was not answered" in detail
@@ -1685,17 +1693,13 @@ def test_unrelated_writes_do_not_make_the_inventory_fresh(db, make_host):
     pkg.last_audited = now - timedelta(days=2)
     pkg.updated_at = now
     db.flush()
-    out = discovery.verify_application(
-        db, host, "gitlab", run=_runner(package=None), actor={}
-    )
+    out = verify_scripted(db, host, package=None)
     assert out["state"] == "pending"
     detail = {c["id"]: c["detail"] for c in out["checks"]}["package_revision"]
     assert "more than 24 hours ago" in detail
     pkg.last_audited = None
     db.flush()
-    never = discovery.verify_application(
-        db, host, "gitlab", run=_runner(package=None), actor={}
-    )
+    never = verify_scripted(db, host, package=None)
     assert never["state"] == "pending"
 
 

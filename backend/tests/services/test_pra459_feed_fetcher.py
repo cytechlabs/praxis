@@ -346,21 +346,20 @@ def test_ipv4_is_tried_before_ipv6(monkeypatch):
 
 
 def test_a_name_that_changes_its_answer_to_a_blocked_address_is_refused(monkeypatch):
-    answers = iter(
-        ["93.184.216.34", "169.254.169.254", "169.254.169.254", "169.254.169.254"]
-    )
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda *a, **k: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), 443))
-        ],
-    )
+    lookups = []
+
+    def rebinding(*_a, **_k):
+        lookups.append("93.184.216.34" if not lookups else "169.254.169.254")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (lookups[-1], 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding)
     pub = FakePublisher()
     pub.serve(URL, b"{}")
     with pytest.raises(FeedUnavailable, match="outbound policy"):
         _get(pub)
     assert pub.requests == []  # the rebound address was never connected to
+    # The check and the address selection of one attempt; a refusal is not retried.
+    assert lookups == ["93.184.216.34", "169.254.169.254"]
 
 
 # -- the same scheme and address policy for every exact pinned destination ---------------

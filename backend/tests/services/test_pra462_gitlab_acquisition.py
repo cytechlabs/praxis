@@ -93,7 +93,9 @@ def verify(db, host, package=TARGET):
     instance of the release the package names (``None``: the package manager
     gives no answer, so the inventory is the only revision evidence)."""
     version = (package or TARGET).split(":")[-1].split("-")[0]
-    answers = iter(verification_outputs(package=package, code=version, runtime=version))
+    answers = verification_outputs(package=package, code=version, runtime=version)
+    assert len(answers) == 5
+    ran = []
 
     class Out:
         error = None
@@ -102,9 +104,15 @@ def verify(db, host, package=TARGET):
         def __init__(self, stdout):
             self.stdout = stdout
 
-    return discovery.verify_application(
-        db, host, "gitlab", run=lambda _s, _a: Out(next(answers)), actor={}
-    )
+    def run(_system, argv):
+        ran.append(argv)
+        return Out(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "gitlab", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 5 and not answers
+    return result
 
 
 def vendor(db, host):

@@ -1118,10 +1118,19 @@ class _Answer:
 
 
 def verify(db, host, outputs):
-    answers = iter(outputs)
-    return discovery.verify_application(
-        db, host, "grafana", run=lambda _s, _a: _Answer(next(answers)), actor={}
-    )
+    answers = list(outputs)
+    assert len(answers) == 4
+    ran = []
+
+    def run(_system, argv):
+        ran.append(argv)
+        return _Answer(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "grafana", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 4 and not answers
+    return result
 
 
 def governed_upgrade(db, admin_user, host):

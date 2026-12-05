@@ -115,28 +115,36 @@ def test_verify_records_a_stopped_server_as_failed_and_a_healthy_one_as_verified
     host = make_host()
     candidate(db, host, installed="11.6.14-04", offered="11.6.15")
     db.commit()
-    scripted = {}
+    answers, ran = [], []
 
-    def answer(_db, _host, _argv):
-        return _Result(next(scripted["answers"]))
+    def answer(_db, _host, argv):
+        ran.append(argv)
+        return _Result(answers.pop(0))
 
     monkeypatch.setattr(dispatch, "default_dispatch", answer)
     url = f"{BASE}/systems/{host.id}/applications/grafana/verify"
-    scripted["answers"] = iter(
+    answers.extend(
         verification_outputs(
             service=service_text(active="inactive"), health=health_text(code="000")
         )
     )
+    assert len(answers) == 4
     res = authed_client.post(url)
     assert res.status_code == 200, res.text
+    # The verifier treats a dispatch error as an unanswered command, so the
+    # calls are counted here.
+    assert len(ran) == 4 and not answers
     assert res.json()["state"] == "failed"
     shown = authed_client.get(f"{BASE}/systems/{host.id}/applications").json()[0]
     assert shown["verification"]["state"] == "failed"
     assert any(
         "service is inactive" in c["detail"] for c in shown["verification"]["checks"]
     )
-    scripted["answers"] = iter(verification_outputs())
+    ran.clear()
+    answers.extend(verification_outputs())
+    assert len(answers) == 4
     res = authed_client.post(url)
+    assert len(ran) == 4 and not answers
     assert res.json()["state"] == "verified", res.json()["checks"]
     assert res.json()["running_version"] == OFFERED_RELEASE
     assert res.json()["acquisition"]["state"] == "not_recorded"

@@ -289,11 +289,13 @@ def test_an_inventory_refreshed_after_the_deployment_is_not_second_guessed(
     assert equal["version"] == "17.5.4-ce.0"
 
 
-def _verify_after_deployment(db, host, package):
+def verify_after_deployment(db, host, package):
     from app.services import third_party_update_service as discovery
     from tests.services.test_pra462_gitlab_pilot import verification_outputs
 
-    answers = iter(verification_outputs(package=package))
+    answers = verification_outputs(package=package)
+    assert len(answers) == 5
+    ran = []
 
     class Out:
         error = None
@@ -302,9 +304,15 @@ def _verify_after_deployment(db, host, package):
         def __init__(self, stdout):
             self.stdout = stdout
 
-    return discovery.verify_application(
-        db, host, "gitlab", run=lambda _s, _a: Out(next(answers)), actor={}
-    )
+    def run(_system, argv):
+        ran.append(argv)
+        return Out(answers.pop(0))
+
+    result = discovery.verify_application(db, host, "gitlab", run=run, actor={})
+    # The verifier treats a runner error as an unanswered command, so the calls
+    # are counted here.
+    assert len(ran) == 5 and not answers
+    return result
 
 
 def test_a_deployment_is_verified_only_when_the_host_reports_the_deployed_revision(
@@ -316,11 +324,11 @@ def test_a_deployment_is_verified_only_when_the_host_reports_the_deployed_revisi
     summary, _ = execute(db, admin_user, host, "gl-verify-real", GitlabRecorder())
     assert summary.succeeded_count == 1
     # The inventory still lists 17.5.1-ce.0; the host did not take the package.
-    not_taken = _verify_after_deployment(db, host, "17.5.1-ce.0")
+    not_taken = verify_after_deployment(db, host, "17.5.1-ce.0")
     assert not_taken["state"] == "failed"
     assert not_taken["installed_version"] == "17.5.4-ce.0"
     # The host reports the deployed revision, with the runtime and readiness.
-    taken = _verify_after_deployment(db, host, "17.5.4-ce.0")
+    taken = verify_after_deployment(db, host, "17.5.4-ce.0")
     assert taken["state"] == "verified" and taken["installed_version"] == "17.5.4-ce.0"
     assert taken["verification"]["state"] == "verified"
 
@@ -350,11 +358,11 @@ def test_the_approved_epoch_and_architecture_are_part_of_the_deployed_identity(
     assert dep["epoch"] == 1 and dep["architecture"] == "amd64"
     # The host reports the same version and release at epoch zero: not the
     # package that was approved.
-    zero = _verify_after_deployment(db, host, "17.5.4-ce.0")
+    zero = verify_after_deployment(db, host, "17.5.4-ce.0")
     assert zero["state"] == "failed"
     detail = {c["id"]: c["detail"] for c in zero["checks"]}["package_revision"]
     assert "0:17.5.4-ce.0 installed, not the expected 1:17.5.4-ce.0" in detail
-    right = _verify_after_deployment(db, host, "1:17.5.4-ce.0")
+    right = verify_after_deployment(db, host, "1:17.5.4-ce.0")
     assert right["state"] == "verified"
     assert right["verification"]["state"] == "verified"
     # A check recorded for epoch zero never counts for the epoch-one target.

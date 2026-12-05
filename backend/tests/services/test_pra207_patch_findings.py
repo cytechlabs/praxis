@@ -688,7 +688,12 @@ def _review(db, host, **kw):
             )
         except AssertionError:
             args["evidence_basis"], args["previous_event_id"] = "none", None
-    return reviews.record_review(db, **args)
+    return reviews.record_review(
+        db,
+        evidence_basis=args.pop("evidence_basis"),
+        previous_event_id=args.pop("previous_event_id"),
+        **args,
+    )
 
 
 def test_a_review_annotates_the_finding_and_never_decides_it(db, lab):

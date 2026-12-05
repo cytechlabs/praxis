@@ -154,14 +154,22 @@ def test_verify_records_the_result_and_flips_the_state(
     host = make_host()
     add_candidate(db, host, installed="17.5.4-ce.0", offered="17.5.4-ce.1")
     db.commit()
-    answers = iter(verification_outputs())
-    monkeypatch.setattr(
-        dispatch, "default_dispatch", lambda _db, _host, _argv: _Result(next(answers))
-    )
+    answers = verification_outputs()
+    assert len(answers) == 5
+    ran = []
+
+    def answer(_db, _host, argv):
+        ran.append(argv)
+        return _Result(answers.pop(0))
+
+    monkeypatch.setattr(dispatch, "default_dispatch", answer)
     before = authed_client.get(f"{BASE}/systems/{host.id}/applications").json()
     assert before[0]["verification"]["state"] == "pending"
     res = authed_client.post(f"{BASE}/systems/{host.id}/applications/gitlab/verify")
     assert res.status_code == 200, res.text
+    # The verifier treats a dispatch error as an unanswered command, so the
+    # calls are counted here.
+    assert len(ran) == 5 and not answers
     assert res.json()["state"] == "verified"
     # No governed installation of this package ever ran, so the installed
     # origin stays unknown and the response says why.
