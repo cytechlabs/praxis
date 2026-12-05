@@ -62,7 +62,7 @@ def test_ten_stuck_items_do_not_starve_an_eleventh_eligible_partial_failure(
     # Five kernel updates: the fixed package is on disk and the evidence is
     # fresh, but the running kernel is not proven, so each stays pending.
     for n in range(5):
-        host, package, facts = kernel_run(
+        host, package, _ = kernel_run(
             db, lab, admin_user, transport, exit_code=100, name=f"kern{n}"
         )
         settle_with(db, host, package, KERNEL_FIXED)

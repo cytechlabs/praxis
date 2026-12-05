@@ -46,7 +46,7 @@ def site(monkeypatch):
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
-            pass
+            """Keep request logging out of the test output."""
 
         def do_GET(self):  # noqa: N802
             state.hits.append((self.path, self.headers.get("If-None-Match")))

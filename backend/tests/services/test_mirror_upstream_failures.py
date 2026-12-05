@@ -56,7 +56,7 @@ class _Upstream:
                 super().__init__(*args, directory=str(upstream.root), **kwargs)
 
             def log_message(self, *_args):
-                pass
+                """Keep request logging out of the test output."""
 
             def do_GET(self):  # noqa: N802
                 if upstream.mode == "not_found":

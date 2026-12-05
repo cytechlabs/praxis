@@ -59,11 +59,7 @@ class Channels(List[Dict[str, Any]]):
 
 def install(monkeypatch) -> Channels:
     channels = Channels()
-    monkeypatch.setattr(
-        alert_service,
-        "_post",
-        lambda url, body, secret: channels.post(url, body, secret),
-    )
+    monkeypatch.setattr(alert_service, "_post", channels.post)
     return channels
 
 

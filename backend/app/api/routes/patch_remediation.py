@@ -77,9 +77,7 @@ def _cves(values: Optional[List[str]]) -> Optional[List[str]]:
     return out
 
 
-def _rule_view(
-    db: Session, rule: PatchRemediationRule, *, with_ids: bool = True
-) -> Dict[str, Any]:
+def _rule_view(rule: PatchRemediationRule) -> Dict[str, Any]:
     return {
         "id": rule.id,
         "name": rule.name,
@@ -337,7 +335,7 @@ def list_rules(
         if rules.rule_within_scope(db, r, scope)
     ]
     _private(response)
-    return {"items": [_rule_view(db, r) for r in visible], "total": len(visible)}
+    return {"items": [_rule_view(r) for r in visible], "total": len(visible)}
 
 
 @router.post("/rules/draft-preview", response_model=Dict[str, Any])
@@ -387,7 +385,7 @@ def create_rule(
         )
     except rules.RuleError as exc:
         raise _rule_error(exc) from exc
-    return _rule_view(db, rule)
+    return _rule_view(rule)
 
 
 @router.get("/rules/{rule_id}", response_model=Dict[str, Any])
@@ -398,9 +396,7 @@ def get_rule(
     current_user=Depends(get_current_user),
 ) -> Any:
     _private(response)
-    return _rule_view(
-        db, _rule_or_404(db, rule_id, scoped_system_ids(db, current_user))
-    )
+    return _rule_view(_rule_or_404(db, rule_id, scoped_system_ids(db, current_user)))
 
 
 @router.patch("/rules/{rule_id}", response_model=Dict[str, Any])
@@ -421,7 +417,7 @@ def update_rule(
         )
     except rules.RuleError as exc:
         raise _rule_error(exc) from exc
-    return _rule_view(db, rule)
+    return _rule_view(rule)
 
 
 @router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -475,7 +471,7 @@ def enable_rule(
         )
     except rules.RuleError as exc:
         raise _rule_error(exc) from exc
-    return _rule_view(db, rule)
+    return _rule_view(rule)
 
 
 @router.post("/rules/{rule_id}/disable", response_model=Dict[str, Any])
@@ -495,7 +491,7 @@ def disable_rule(
         )
     except rules.RuleError as exc:
         raise _rule_error(exc) from exc
-    return _rule_view(db, rule)
+    return _rule_view(rule)
 
 
 @router.post("/rules/{rule_id}/evaluate", response_model=Dict[str, Any])

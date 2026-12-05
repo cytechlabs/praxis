@@ -110,7 +110,7 @@ def _setup(db, user, label, count=1, **kwargs):
 
 
 def test_due_reboot_is_sent_and_verified_without_an_api_caller(db, admin_user):
-    execution, [row_id], _, _ = _setup(db, admin_user, "auto")
+    _, [row_id], _, _ = _setup(db, admin_user, "auto")
     fake = FakeHosts()
 
     _work(db, fake)
@@ -541,7 +541,7 @@ def test_a_host_with_an_unverified_reboot_is_not_sent_another(db, admin_user):
 
 
 def test_threshold_pauses_the_batch_until_an_operator_resumes(db, admin_user, operator):
-    execution, row_ids, _, _ = _setup(
+    execution, _, _, _ = _setup(
         db, admin_user, "thresh", count=3, max_parallel=1, threshold=0
     )
     fake = FakeHosts()
@@ -579,7 +579,7 @@ def test_threshold_pauses_the_batch_until_an_operator_resumes(db, admin_user, op
 
 
 def test_verification_failures_also_pause_the_batch(db, admin_user):
-    execution, row_ids, _, _ = _setup(
+    execution, _, _, _ = _setup(
         db, admin_user, "vthresh", count=2, max_parallel=1, threshold=0
     )
     fake = FakeHosts()
@@ -663,7 +663,7 @@ def test_reschedule_stays_inside_the_window_and_survives_a_reconcile(
 
 
 def test_send_now_still_needs_an_open_window(db, admin_user, operator):
-    execution, [row_id], window, _ = _setup(db, admin_user, "now-closed")
+    execution, [row_id], _, _ = _setup(db, admin_user, "now-closed")
     fake = FakeHosts()
     result = patch_reboot_operator_service.dispatch_now(
         db,
@@ -1444,7 +1444,7 @@ def test_verify_now_does_not_wait_for_the_due_time(db, admin_user, operator):
 
 
 def test_health_reports_sweeps_backlog_and_scope(db, admin_user):
-    _, row_ids, _, _ = _setup(db, admin_user, "health", count=2)
+    _, _, _, _ = _setup(db, admin_user, "health", count=2)
     before = patch_reboot_automation.health(db, None)
     assert before["healthy"] is False
     assert before["backlog"]["due"] == 2

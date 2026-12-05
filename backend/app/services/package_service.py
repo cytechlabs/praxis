@@ -1359,8 +1359,9 @@ class PackageService:
             for upd in self._parse_available_updates_detailed(output, pkg_manager)
         ]
 
+    @staticmethod
     def _parse_available_updates_detailed(
-        self, output: str, pkg_manager: str
+        output: str, pkg_manager: str
     ) -> List[Dict[str, Any]]:
         """Parse available updates with the candidate's own identity.
 

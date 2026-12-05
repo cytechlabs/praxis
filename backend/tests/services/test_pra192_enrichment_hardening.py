@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import socket
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 

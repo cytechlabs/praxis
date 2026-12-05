@@ -29,7 +29,7 @@ No test issues a real reboot command — they all pass a fake
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Callable, List, Optional
 
 import pytest
@@ -41,7 +41,6 @@ from app.db.models import (
     MaintenanceWindow,
     Package,
     PackageUpdate,
-    PatchUpdateExecutionReboot,
     System,
 )
 from app.services import (

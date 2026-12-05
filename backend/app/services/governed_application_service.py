@@ -253,9 +253,8 @@ def free_space(db: Session, system_id: int, cfg: Dict[str, Any]) -> Dict[str, An
                 path == mount
                 or path.startswith(mount.rstrip("/") + "/")
                 or mount == "/"
-            ):
-                if best is None or len(mount) > len(str(best.get("mountpoint"))):
-                    best = disk
+            ) and (best is None or len(mount) > len(str(best.get("mountpoint")))):
+                best = disk
         if best is None:
             return {
                 **base,
@@ -1393,9 +1392,7 @@ class GovernedApplication:
         ) == revision_key(installed_version, installed_epoch):
             return target
         audited_after = (
-            inventory_audited_at is not None
-            and inventory_audited_at <= now
-            and inventory_audited_at > dep["at"]
+            inventory_audited_at is not None and dep["at"] < inventory_audited_at <= now
         )
         if audited_after:
             return target

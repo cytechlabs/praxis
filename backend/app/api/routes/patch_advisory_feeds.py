@@ -233,7 +233,7 @@ async def _read_bounded_body(request: Request, limit: int) -> bytes:
 def _import_document(db: Session, source_kind: str, body: bytes, actor: dict) -> dict:
     try:
         document = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="the import is not valid JSON",

@@ -573,7 +573,7 @@ def _document_batches(
         except FeedParseError as exc:
             failure = FeedDocumentError(f"{advisory_id}: {str(exc)[:160]}")
             failure.__cause__ = exc
-        except (ValueError, UnicodeDecodeError) as exc:
+        except ValueError as exc:
             failure = FeedDocumentError(f"{advisory_id}: document is not valid JSON")
             failure.__cause__ = exc
         else:

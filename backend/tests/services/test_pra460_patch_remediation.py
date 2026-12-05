@@ -18,7 +18,6 @@ from app.db.models import (
     PatchPolicy,
     PatchRemediationItem,
     PatchUpdatePlan,
-    PatchUpdatePlanHost,
     PatchUpdatePlanSelectedPackage,
 )
 from app.services import patch_advisory_service as svc
@@ -152,7 +151,7 @@ def test_no_vendor_fix_is_awaiting_action_not_selectable(db, lab, policy):
 
 
 def test_stale_repository_evidence_is_never_selected(db, lab, policy):
-    host, package = vulnerable_host(db, lab)
+    host, _ = vulnerable_host(db, lab)
     host.update_listing_observed_at = datetime.utcnow() - timedelta(days=10)
     db.flush()
     change = proposal_for(db, host)

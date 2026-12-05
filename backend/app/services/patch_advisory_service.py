@@ -2638,12 +2638,11 @@ def current_target_versions(
     ids = set(advisory_ids)
     if not ids:
         return {}
-    return {
-        target_id: fixed_version
-        for target_id, fixed_version in db.query(
+    return dict(
+        db.query(
             PatchAdvisoryFixedPackage.id, PatchAdvisoryFixedPackage.fixed_version
         ).filter(PatchAdvisoryFixedPackage.advisory_id.in_(ids))
-    }
+    )
 
 
 def superseded_reason(

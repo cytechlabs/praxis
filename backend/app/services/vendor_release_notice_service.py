@@ -38,7 +38,7 @@ from html.parser import HTMLParser
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from sqlalchemy import text
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
 from ..db.models import VendorReleaseNotice
@@ -513,7 +513,7 @@ def _serialize_writes(db: Session) -> None:
     and writes. The unique key is the backstop."""
     if db.get_bind().dialect.name == "postgresql":
         db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('vendor_release_notices'))")
+            sql_text("SELECT pg_advisory_xact_lock(hashtext('vendor_release_notices'))")
         )
 
 

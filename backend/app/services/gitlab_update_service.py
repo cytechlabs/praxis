@@ -875,7 +875,7 @@ def _notice_review(  # pylint: disable=too-many-locals,too-many-branches,too-man
     known = set()
     for row, entry in entries:
         known.add(row.cve_id)
-        have, off = states.get(row.cve_id, (ranges.STATE_UNKNOWN, ranges.STATE_UNKNOWN))
+        have, _ = states.get(row.cve_id, (ranges.STATE_UNKNOWN, ranges.STATE_UNKNOWN))
         record_eds = record_editions(cfg, row)
         applies = record_eds is not None and edition_id in record_eds
         note = held.get(row.cve_id)

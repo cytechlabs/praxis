@@ -147,7 +147,7 @@ def parse_catalog(data: Any) -> KevCatalog:
             raise FeedParseError("KEV catalog exceeds the size limit")
         try:
             data = json.loads(bytes(data).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
+        except ValueError as exc:
             raise FeedParseError("KEV catalog is not valid JSON") from exc
     if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
         raise FeedParseError("KEV catalog has no vulnerabilities list")

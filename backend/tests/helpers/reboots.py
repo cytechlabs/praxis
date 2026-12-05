@@ -297,7 +297,7 @@ def fake_ssh(monkeypatch, db, hosts: List[System]) -> SimpleNamespace:
 
     class _Service:
         def __init__(self, *_args, **_kwargs):
-            pass
+            """Accepts whatever the real service is built with."""
 
         def get_connection(self, _system_id):
             wire.connecting()

@@ -641,9 +641,11 @@ def test_one_publication_of_a_tree_runs_at_a_time(mirror):
     healthy = _Healthy(mirror)
     with Publication(mirror.live) as first:
         first.clone()
-        with pytest.raises(PublicationError, match="another publication"):
-            with Publication(mirror.live):
-                pass
+        with (
+            pytest.raises(PublicationError, match="another publication"),
+            Publication(mirror.live),
+        ):
+            pass
         assert first.staging.is_dir()
 
         result = mirror.sync(2)

@@ -211,4 +211,4 @@ def validate_base_url(value: Any) -> str:
         raise ValueError("base_url must not contain a query string")
     if parts.fragment or "#" in value:
         raise ValueError("base_url must not contain a fragment")
-    return value.rstrip("/") if parts.path not in ("", "/") else value.rstrip("/")
+    return value.rstrip("/")

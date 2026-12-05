@@ -9,7 +9,6 @@ import pytest
 from app.db.models import (
     Package,
     PackageUpdate,
-    PatchAdvisory,
     PatchUpdateExecutionHost,
     PatchUpdateExecutionHostPackage,
     PatchUpdatePlanSelectedPackage,
@@ -351,7 +350,7 @@ def path_of(db):
 
 
 def test_a_genuine_legacy_manual_import_keeps_its_exception(db, admin_user, make_host):
-    host, pkg, _ = _import_host(db, make_host, held=True)
+    host, _, _ = _import_host(db, make_host, held=True)
     execution = _import_plan(db, admin_user, host, "disp-import-legacy")
     assert path_of(db) == "operator_import"
     rescan_with_failed_listing(db, host, INSTALLED_VIM)
@@ -405,7 +404,7 @@ def test_a_manual_import_for_a_mapped_package_is_a_repository_row(
 def test_a_legacy_import_that_becomes_governed_is_judged_strictly_against_what_was_approved(
     db, admin_user, make_host
 ):
-    host, pkg, _ = _import_host(db, make_host)
+    host, _, _ = _import_host(db, make_host)
     execution = _import_plan(db, admin_user, host, "disp-import-governed-later")
     assert path_of(db) == "operator_import"
     trust(db, "http://x/y", allow_installed_origin_change=False)
@@ -746,7 +745,6 @@ def test_dispatch_refuses_an_unknown_installed_origin_until_reviewed(
 
 
 def selected_row(db, admin_user, host, slug):
-    from tests.services.test_pra189_third_party_discovery import selected
 
     return selected(db, plan(db, admin_user, host, slug))["gitlab-ce"]
 
@@ -756,7 +754,7 @@ def test_dispatch_refuses_when_the_installed_origin_changed_since_the_snapshot(
 ):
     host = make_host("dnf")
     trust(db, "vendor", manager="rpm", allow_installed_origin_change=False)
-    pkg, upd = add_candidate(
+    pkg, _ = add_candidate(
         db,
         host,
         name="tool",

@@ -1057,9 +1057,11 @@ def _apply_plan(
         )
         result.withdrawn += count
         if plan.deletions_cursor is not None:
-            merged = {**(source.cursor or {}), **plan.deletions_cursor}
-            merged["deletions_backlog"] = plan.deletions_remaining
-            source.cursor = merged
+            source.cursor = {
+                **(source.cursor or {}),
+                **plan.deletions_cursor,
+                "deletions_backlog": plan.deletions_remaining,
+            }
         if plan.withdrawn_ids:
             details["withdrawn_ids"] = plan.withdrawn_ids[:25]
         enqueue_hosts_for_targets(db, moved, "catalog")

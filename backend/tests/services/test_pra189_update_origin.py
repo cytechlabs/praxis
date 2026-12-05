@@ -283,7 +283,7 @@ def test_duplicate_instances_collapse_and_the_cap_is_on_distinct_identities():
 
 
 def test_the_same_repository_in_two_channels_is_two_instances():
-    kept, distinct, complete = origins.distinct_sources(
+    _, distinct, complete = origins.distinct_sources(
         _row(
             (500, "https://a.example.com/x", "s/main"),
             (500, "https://a.example.com/x", "s/universe"),

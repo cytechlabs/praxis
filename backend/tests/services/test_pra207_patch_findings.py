@@ -531,7 +531,7 @@ def test_a_potential_match_on_a_host_the_catalog_does_not_cover_stays_potential(
 
 
 def test_a_changed_vendor_statement_is_pending_verification_until_reassessed(db, lab):
-    host, package = _curl(db, lab, "revised")
+    host, _ = _curl(db, lab, "revised")
     compute(db, host)
     target = db.query(PatchAdvisoryFixedPackage).one()
     target.fixed_version = "7.88.1-10+deb12u9"
@@ -1020,7 +1020,7 @@ def test_a_host_counts_once_per_cve_per_verdict(db, lab):
 
 
 def test_outcomes_group_a_mixed_fleet_and_drill_down_by_cve_and_action(db, lab):
-    behind, behind_pkg = _curl(db, lab, "mix-behind")
+    behind, _ = _curl(db, lab, "mix-behind")
     offered, offered_pkg = _curl(db, lab, "mix-offered")
     fixed, _ = _curl(db, lab, "mix-fixed", installed="7.88.1-10+deb12u5")
     fresh_listing(db, behind)
@@ -1199,18 +1199,24 @@ def test_the_timeline_and_review_tables_enforce_their_contracts(db, lab):
     db.add_all([timeline(), review()])
     db.flush()
     for duplicate in (timeline(), review()):
-        with pytest.raises(IntegrityError):
-            with db.begin_nested():
-                db.add(duplicate)
-                db.flush()
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.add(timeline(package_name="other", episode=0))
+        with (
+            pytest.raises(IntegrityError),
+            db.begin_nested(),
+        ):
+            db.add(duplicate)
             db.flush()
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.add(review(package_name="other", decision="fixed"))
-            db.flush()
+    with (
+        pytest.raises(IntegrityError),
+        db.begin_nested(),
+    ):
+        db.add(timeline(package_name="other", episode=0))
+        db.flush()
+    with (
+        pytest.raises(IntegrityError),
+        db.begin_nested(),
+    ):
+        db.add(review(package_name="other", decision="fixed"))
+        db.flush()
 
 
 # -- corrections: evaluated evidence is not current evidence -----------------------------------------
@@ -1793,10 +1799,12 @@ def test_the_review_history_table_is_append_only_and_vocabulary_checked(db, lab)
     # The same finding can be reviewed again and again: each is its own row.
     db.add_all([event(), event()])
     db.flush()
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.add(event(decision="fixed"))
-            db.flush()
+    with (
+        pytest.raises(IntegrityError),
+        db.begin_nested(),
+    ):
+        db.add(event(decision="fixed"))
+        db.flush()
 
 
 # -- round 2: installed proof, match identity, lookup currency ----------------------------------------------

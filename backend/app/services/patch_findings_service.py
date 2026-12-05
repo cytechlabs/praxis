@@ -1745,9 +1745,12 @@ def build_snapshot(
             VERDICT_NOT_APPLICABLE,
             VERDICT_POTENTIAL,
         )
-        if verdict in decided and (reasons or not host.assessed):
-            if verdict != VERDICT_POTENTIAL or reasons:
-                verdict = VERDICT_UNKNOWN
+        if (
+            verdict in decided
+            and (reasons or not host.assessed)
+            and (verdict != VERDICT_POTENTIAL or reasons)
+        ):
+            verdict = VERDICT_UNKNOWN
         fixed_target = (
             ctx["target_rows"].get(row.fixed_package_id)
             if row is not None and row.fixed_package_id is not None
@@ -1845,10 +1848,13 @@ def build_snapshot(
         if vendor_view and vendor_view["freshness"] in ("stale", "never"):
             stale.append("vendor advisory feed")
             missing.append("the vendor advisory feed is not fresh")
-        if acc.cve_id is not None:
-            if catalog_known and catalog.get("freshness") == "stale":
-                stale.append("known-exploitation catalog")
-                missing.append("the known-exploitation catalog is stale")
+        if (
+            acc.cve_id is not None
+            and catalog_known
+            and catalog.get("freshness") == "stale"
+        ):
+            stale.append("known-exploitation catalog")
+            missing.append("the known-exploitation catalog is stale")
         if acc.match is not None and feeds.get("cve_list_v5") in ("stale", "never"):
             stale.append("CVE record feed")
             missing.append("the CVE record feed is not fresh")
@@ -2053,7 +2059,7 @@ def build_snapshot(
             ),
             "evaluated_at": _iso(
                 max(
-                    [
+                    (
                         t
                         for t in (
                             row.evaluated_at if row is not None else None,
@@ -2064,7 +2070,7 @@ def build_snapshot(
                             ),
                         )
                         if t is not None
-                    ],
+                    ),
                     default=None,
                 )
             ),
@@ -2180,8 +2186,8 @@ def build_snapshot(
             "missing_evidence": list(dict.fromkeys(missing)),
             "last_change_at": evaluated["evaluated_at"],
             "links": _links(acc.cve_id, advisory_list),
+            "_fingerprint": fingerprint,
         }
-        finding["_fingerprint"] = fingerprint
         if priority is not None:
             finding["_order"] = scoring.ordering_key(
                 score=priority["score"],

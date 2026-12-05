@@ -520,7 +520,7 @@ def test_a_recheck_that_cannot_reach_the_host_says_so_and_changes_nothing(
 ):
     class Unreachable:
         def __init__(self, session):
-            pass
+            """Accepts the session the real service takes."""
 
         def scan_packages(self, system_id, refresh=True):
             raise SSHConnectionError("connection refused")

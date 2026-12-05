@@ -687,7 +687,6 @@ def test_deletion_cursor_and_withdrawals_commit_together(db, pub, events, monkey
 
 
 def test_capped_deletion_backlog_is_counted_and_continues(db, pub, events, monkeypatch):
-    from app.services.advisory_feeds import redhat_csaf
 
     _enable(db, SOURCE_KIND_REDHAT_UPDATEINFO)
     _run(db, pub, SOURCE_KIND_REDHAT_UPDATEINFO)
@@ -1283,7 +1282,6 @@ def test_ubuntu_releases_are_fetched_and_parsed_one_at_a_time(
     _two_release_oval(pub)
     order = []
     real_parse = ubuntu_oval.parse_oval
-    real_get = pub.fetcher().get
 
     def parse(data, release=None):
         order.append(("parse", release))
@@ -1313,7 +1311,6 @@ def test_ubuntu_releases_are_fetched_and_parsed_one_at_a_time(
         ("get", "noble"),
         ("parse", "noble"),
     ]
-    del real_get
     releases = {
         r[0] for r in db.query(PatchAdvisoryFixedPackage.distro_release).distinct()
     }

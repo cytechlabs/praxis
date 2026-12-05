@@ -21,7 +21,6 @@ from app.db.models import (
     PatchAdvisory,
     PatchPolicy,
     PatchRemediationItem,
-    PatchUpdateExecution,
     PatchUpdateExecutionHost,
     PatchUpdatePlan,
     PatchUpdatePlanHost,
@@ -346,7 +345,7 @@ def test_a_failure_while_binding_leaves_no_item_and_no_plan(
     make_policy(db, admin_user)
     host, _ = make_host(db, lab, "a")
     db.commit()
-    proposals = [p for p in rem.build_proposals(db, {host.id})]
+    proposals = list(rem.build_proposals(db, {host.id}))
 
     def boom(*_a, **_k):
         raise RuntimeError("bind failed")
@@ -562,7 +561,7 @@ def test_a_withdrawn_finding_does_not_settle_an_interrupted_host_as_fixed(
 def test_a_manual_interrupted_host_is_reconciled_by_the_pass(
     db, lab, admin_user, transport
 ):
-    host, package, _plan, execution = started_manual_run(db, lab, admin_user)
+    host, package, _plan, _ = started_manual_run(db, lab, admin_user)
     run = db.query(PatchUpdateExecutionHost).one()
     run.state = "running"
     run.started_at = datetime.utcnow() - timedelta(hours=2)

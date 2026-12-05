@@ -176,27 +176,29 @@ def fetch(url: str, destination: BinaryIO, limit: int) -> Tuple[int, str]:
     size = 0
     deadline = time.monotonic() + _FETCH_SECONDS
     try:
-        with httpx.Client(timeout=60.0, follow_redirects=False) as client:
-            with client.stream(
+        with (
+            httpx.Client(timeout=60.0, follow_redirects=False) as client,
+            client.stream(
                 "GET",
                 pinned,
                 headers={"Host": f"{host}{port}", "Accept-Encoding": "identity"},
                 extensions={"sni_hostname": host},
-            ) as response:
-                if response.status_code != 200:
+            ) as response,
+        ):
+            if response.status_code != 200:
+                raise ArtifactError(
+                    UNAVAILABLE,
+                    f"{parsed.path} answered {response.status_code}",
+                )
+            for chunk in response.iter_raw(1024 * 1024):
+                size += len(chunk)
+                if size > limit or time.monotonic() > deadline:
                     raise ArtifactError(
                         UNAVAILABLE,
-                        f"{parsed.path} answered {response.status_code}",
+                        f"{parsed.path} is larger or slower than allowed",
                     )
-                for chunk in response.iter_raw(1024 * 1024):
-                    size += len(chunk)
-                    if size > limit or time.monotonic() > deadline:
-                        raise ArtifactError(
-                            UNAVAILABLE,
-                            f"{parsed.path} is larger or slower than allowed",
-                        )
-                    digest.update(chunk)
-                    destination.write(chunk)
+                digest.update(chunk)
+                destination.write(chunk)
     except (httpx.HTTPError, OSError) as exc:
         raise ArtifactError(
             UNAVAILABLE, f"{parsed.path} could not be fetched: {type(exc).__name__}"

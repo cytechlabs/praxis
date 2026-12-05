@@ -25,7 +25,6 @@ from app.db.models import (
     HostFacts,
     Package,
     PackageUpdate,
-    PatchUpdateExecutionHost,
     PatchUpdatePlanSelectedPackage,
     System,
     UpdateOriginTrust,
@@ -263,7 +262,7 @@ def test_a_repository_behind_the_vendor_fix_is_lag_not_a_fix(db, grafana_host):
 def test_lag_is_reported_without_any_offer(db, grafana_host):
     import_records(db, "CVE-2026-33380")
     host = grafana_host()
-    pkg, upd = candidate(db, host)
+    _, upd = candidate(db, host)
     db.delete(upd)
     db.flush()
     item = discovery.describe_applications(db, host)[0]
@@ -549,7 +548,7 @@ def test_a_host_check_counts_only_for_exactly_what_it_looked_at(
 
 def test_the_host_check_needs_an_offer_and_one_server_package(db, grafana_host):
     host = grafana_host("dnf")
-    pkg, upd = rpm_candidate(db, host)
+    _, upd = rpm_candidate(db, host)
     trust(db, origin="grafana", manager="rpm")
     transport = host_for(db, host)
     db.delete(upd)
@@ -928,7 +927,7 @@ def listing(installed=INSTALLED, offered=OFFERED, channel=STABLE):
 
 def checked_rpm(db, host):
     """An RPM server whose host check passed, ready to plan."""
-    pkg, upd = official(db, host)
+    _, _ = official(db, host)
     return host_for(db, host)
 
 

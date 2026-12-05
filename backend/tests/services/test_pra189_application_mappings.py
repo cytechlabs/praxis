@@ -286,6 +286,7 @@ def test_cli_runs_offline_without_any_database_settings(tmp_path):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         assert done.returncode == expect, (args, done.stderr[-800:])
         assert "DATABASE" not in done.stderr and "POSTGRES" not in done.stderr

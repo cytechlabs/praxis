@@ -219,7 +219,7 @@ def test_dnf_refuses_when_a_newer_revision_appears_beside_the_approved_one(
     """After approval the repository also offers 1.0-3. Both the approved and the
     newer revision are listed; the approved one still resolves, and the install
     is refused anyway because the candidate moved."""
-    host, _package, item, execution = approved_run(db, seed_distro, admin_user)
+    _, _package, item, execution = approved_run(db, seed_distro, admin_user)
     as_root(NEWER)
     listing = on_host(
         "sudo -n dnf -q repoquery --upgrades --qf '%{epoch}:%{version}-%{release}' praxis-demo"

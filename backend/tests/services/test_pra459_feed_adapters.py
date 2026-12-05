@@ -44,7 +44,7 @@ def _by_id(advisories):
 
 
 def test_debian_resolved_entry_maps_to_source_targets_without_inventing_a_backport():
-    advisories, skipped, per_release = _debian()
+    advisories, _, per_release = _debian()
     adv = _by_id(advisories)["CVE-2024-0727"]
     targets = {t["distro_release"]: t for t in adv.fixed_packages}
     assert set(targets) == {"bookworm", "trixie"}
@@ -191,7 +191,7 @@ def test_oval_merges_one_usn_across_releases():
     data = bz2.decompress((FIX / "ubuntu_noble_usn_sample.oval.xml.bz2").read_bytes())
     definitions, tests, stamp, _mismatch = ubuntu_oval.parse_oval(data, "noble")
     # Present the same file as a second release: one advisory, two release sets.
-    advisories, _s, counts = ubuntu_oval.merge_releases(
+    advisories, _s, _ = ubuntu_oval.merge_releases(
         {"noble": (definitions, tests), "jammy": (definitions, tests)},
         {"noble": stamp, "jammy": stamp},
     )

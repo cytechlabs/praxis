@@ -119,9 +119,12 @@ class _BoundedDecoder:
     def finish(self) -> None:
         if self._kind == "bz2" and self._d is not None and not self._d.eof:
             raise FeedParseError("truncated compressed content")
-        if self._kind in ("gzip", "deflate") and self._d is not None:
-            if not self._d.eof:
-                raise FeedParseError("truncated compressed content")
+        if (
+            self._kind in ("gzip", "deflate")
+            and self._d is not None
+            and not self._d.eof
+        ):
+            raise FeedParseError("truncated compressed content")
 
 
 def _check_destination(
@@ -350,39 +353,41 @@ class Fetcher:
         """One request. Returns a FetchResult, or the Response when the status
         is retryable. Raises for non-retryable failures."""
         self.requests_made += 1
-        with self._client_factory() as client:
-            with client.stream(
+        with (
+            self._client_factory() as client,
+            client.stream(
                 "GET",
                 pinned,
                 headers=headers,
                 extensions={"sni_hostname": sni_host},
-            ) as response:
-                status = response.status_code
-                if status == 304:
-                    return FetchResult(
-                        status=304,
-                        body=None,
-                        not_modified=True,
-                        etag=response.headers.get("etag"),
-                        last_modified=response.headers.get("last-modified"),
-                    )
-                if status == 429 or status >= 500:
-                    return response
-                if 300 <= status < 400:
-                    raise FeedUnavailable("publisher answered with a redirect")
-                if status == 404:
-                    raise FeedNotFound("publisher answered HTTP 404")
-                if status != 200:
-                    raise FeedUnavailable(f"publisher answered HTTP {status}")
-                declared = response.headers.get("content-length", "")
-                if declared.isdigit() and int(declared) > max_transfer_bytes:
-                    raise FeedParseError("response exceeds the transfer size limit")
-                return self._read(
-                    response,
-                    max_transfer_bytes=max_transfer_bytes,
-                    max_decoded_bytes=max_decoded_bytes,
-                    decode=decode,
+            ) as response,
+        ):
+            status = response.status_code
+            if status == 304:
+                return FetchResult(
+                    status=304,
+                    body=None,
+                    not_modified=True,
+                    etag=response.headers.get("etag"),
+                    last_modified=response.headers.get("last-modified"),
                 )
+            if status == 429 or status >= 500:
+                return response
+            if 300 <= status < 400:
+                raise FeedUnavailable("publisher answered with a redirect")
+            if status == 404:
+                raise FeedNotFound("publisher answered HTTP 404")
+            if status != 200:
+                raise FeedUnavailable(f"publisher answered HTTP {status}")
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > max_transfer_bytes:
+                raise FeedParseError("response exceeds the transfer size limit")
+            return self._read(
+                response,
+                max_transfer_bytes=max_transfer_bytes,
+                max_decoded_bytes=max_decoded_bytes,
+                decode=decode,
+            )
 
     def _read(
         self,

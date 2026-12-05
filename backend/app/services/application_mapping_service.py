@@ -758,17 +758,20 @@ def qualify_update(
     cons = doc["upgrade_constraints"]
     stops = [(parse_numeric(stop["series"]), stop) for stop in cons["required_stops"]]
     for series, stop in stops:
-        if series == ins_series and stop.get("patch") is not None:
-            if ins[2] < stop["patch"]:
-                result.update(
-                    code="stop_patch_required",
-                    reason=(
-                        f"the installed release is below the required upgrade stop "
-                        f"{_stop_label(stop)}; upgrade to it first"
-                    ),
-                    required_stop=_stop_label(stop),
-                )
-                return result
+        if (
+            series == ins_series
+            and stop.get("patch") is not None
+            and ins[2] < stop["patch"]
+        ):
+            result.update(
+                code="stop_patch_required",
+                reason=(
+                    f"the installed release is below the required upgrade stop "
+                    f"{_stop_label(stop)}; upgrade to it first"
+                ),
+                required_stop=_stop_label(stop),
+            )
+            return result
     for series, stop in stops:
         if ins_series < series < cand_series:
             result.update(
