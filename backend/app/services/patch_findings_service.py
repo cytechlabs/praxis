@@ -2146,9 +2146,12 @@ def _evidence_gaps(
     stale.extend(feed_stale)
     if judged.verdict == VERDICT_POTENTIAL and potential:
         missing.extend(potential["uncertainty"][:4])
-    if judged.verdict == VERDICT_UNKNOWN and judged.row is not None:
-        if judged.row.reason:
-            missing.append(judged.row.reason)
+    if (
+        judged.verdict == VERDICT_UNKNOWN
+        and judged.row is not None
+        and judged.row.reason
+    ):
+        missing.append(judged.row.reason)
     missing.extend(f"superseded evidence: {r}" for r in judged.reasons)
     if not judged.host.assessed:
         missing.append("no completed assessment for this host")

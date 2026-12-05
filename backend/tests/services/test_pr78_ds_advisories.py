@@ -272,9 +272,7 @@ def _open_outage_count(db):
 
 LEGACY_CALLS = {
     "reconcile-source-only": lambda db, s, read, now: notices.reconcile(db, s),
-    "reconcile-positional": lambda db, s, read, now: notices.reconcile(
-        db, s, read, now
-    ),
+    "reconcile-positional": notices.reconcile,
     "reconcile-keyword": lambda db, s, read, now: notices.reconcile(
         db=db, source=s, derived=read, now=now
     ),
