@@ -114,9 +114,9 @@ every finding is auto-resolved. See <a href="/help/remediation-workflow">Remedia
 <h2 id="maintenance-windows-do-not-hold-every-flow">Maintenance windows do not hold every flow</h2>
 <p>A patch plan that you build and start yourself, with no remediation work in it,
 is not held or refused because its maintenance window is closed. A scheduled
-update job skips hosts with no open window without queuing them, and a run with
-only skipped hosts is recorded as completed. A manual <strong>Run now</strong> ignores
-windows. These behaviours are not new in 1.1. Direct updates and patch
+update job skips hosts with no open window without queuing them, and a run in
+which every host was skipped is recorded as skipped. A manual <strong>Run now</strong> ignores
+windows. The hold behaviours are not new in 1.1; the <code>skipped</code> run status is. Direct updates and patch
 remediation wait only for a window that is bound to their policy or plan; see
 <a href="/help/jobs-and-scheduling#other-work">other work and windows</a>.</p>
 <h2 id="recurring-job-schedules-are-read-at-startup">Recurring job schedules are read at startup</h2>

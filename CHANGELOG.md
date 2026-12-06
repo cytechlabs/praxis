@@ -59,6 +59,17 @@ updates, reboots and mirrors behave differently.
   directory exchange. RPM mirrors with an unavailable upstream report `failed`.
 - Offline mirror imports are validated before activation, and delta imports are
   assembled from the signed manifest only.
+- A job run in which no host succeeded or failed, because every host was skipped
+  or none matched, is recorded as `skipped` instead of `completed`. It starts
+  neither `on_success` nor `on_failure` dependents; a run with at least one
+  success and no failure stays `completed` and still starts `on_success`
+  dependents. A host held by another package operation is skipped, not failed,
+  and a host not started because of a cancel is recorded as cancelled. A cancel
+  takes precedence over any host counts. Job
+  History, the Fleet Dashboard, the activity feed and the jobs CSV export
+  (new `systems_skipped` column) report skip counts, runs stored by earlier
+  versions are read the same way without being rewritten, and an all-skipped run
+  raises `job_completed` with warning severity.
 - Scheduled `update` and `security_update` jobs and the schedule views read
   maintenance windows in the time zone saved with them, and agree on when a
   window is open and next opens, across overnight windows and daylight saving
@@ -135,8 +146,7 @@ Limits already present in 1.0.2, now documented or corrected:
 
 - A maintenance window does not hold a patch plan you build and start yourself
   unless it carries remediation work, which is new in 1.1.0.
-- A scheduled update job skips, rather than queues, hosts with no open window,
-  and a run with only skipped hosts is recorded as completed.
+- A scheduled update job skips, rather than queues, hosts with no open window.
 - A recurring job created or rescheduled while the backend is running does not
   fire on the new schedule until the backend restarts.
 - Airgap deltas cannot express removed files, and a completed import cannot be

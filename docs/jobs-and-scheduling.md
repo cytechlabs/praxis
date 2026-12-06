@@ -59,9 +59,11 @@ Leave all three blank to update everything with a pending update.
 
 A job can depend on another job's last execution via `depends_on_job_id` plus a `chain_condition`:
 
-- `on_success` - run only if the upstream completed successfully
-- `on_failure` - run only if the upstream failed (useful for remediation jobs)
+- `on_success` - run only if the upstream's last run has the status `completed`
+- `on_failure` - run only if the upstream's last run has the status `failed` (useful for remediation jobs)
 - `on_complete` - run whenever the upstream finishes, regardless of outcome
+
+A run that acted on no host has the status `skipped`, which satisfies neither `on_success` nor `on_failure`; only `on_complete` follows it. Two checks apply the conditions. When a run finishes, its immediate children are started, but a cancelled run starts none of them, whatever the condition. When a child's own schedule fires, it looks at the parent's latest history of any status, so an `on_complete` child still runs after a cancelled parent. A run in which at least one host succeeded and none failed is `completed` even if other hosts were skipped, so it still starts an `on_success` job. One failed host makes the run `failed`, whatever else succeeded. See [run outcomes](#run-outcomes).
 
 Chains let you compose workflows: backup > update > smoke-test, with remediation jobs on failure branches.
 
@@ -83,6 +85,23 @@ Chains let you compose workflows: backup > update > smoke-test, with remediation
 - Rollback status (when relevant for update jobs)
 
 Use the status filter to triage failures across the fleet, and the date-range filter for scoped investigation.
+
+### Run outcomes
+
+Each run is recorded with one status, decided from what happened to its hosts:
+
+| Status | When |
+|---|---|
+| `completed` | At least one host succeeded and none failed. Skipped hosts do not change this. |
+| `failed` | At least one host failed. |
+| `skipped` | No host succeeded or failed: every host was skipped, or a scheduled run found no active system for its target. |
+| `cancelled` | A user cancelled the run. This takes precedence over every success and failure count: a cancelled run with failed or succeeded hosts is still `cancelled`. Hosts that had not started are recorded as cancelled and counted as not run. |
+
+A host is skipped when another package operation holds it (busy), or, for a scheduled `update` or `security_update` run, when no window is open for it. The run's message gives the count of each reason, for example `2 systems skipped (busy)` and `1 systems skipped (outside maintenance window)`; an empty target says `No active systems matched the job target`. **Run now** never creates such a run: it refuses a job with no active target system before any history is recorded.
+
+Job History, the Fleet Dashboard recent jobs, the activity feed and the jobs CSV export show the number of skipped hosts beside the status (`systems_skipped`; the export column is blank when the run recorded no per-system results). Job History has a **Skipped** filter and count. Runs recorded before the upgrade are read the same way without being rewritten: a host recorded as busy is counted as skipped and not also as failed, and a host recorded as skipped with the message `Cancelled before execution` is counted as not run. A run that an earlier version recorded as `completed` with a stored count of zero successful hosts is treated as `skipped` when it is used to decide a chain; one with no stored count keeps its recorded status.
+
+A job you run once (not recurring) is `completed` afterwards, or `cancelled` if cancelled, whatever its run's status was. A recurring job returns to `scheduled` and runs again at its next time.
 
 ## Failed jobs
 
@@ -119,7 +138,7 @@ and patch remediation use windows differently; see [other work](#other-work).
 A scheduled run of an `update` or `security_update` job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment, judged in the time zone saved with the window. This includes a host that no window applies to.
 
 - A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window. The skip message names the next opening, in UTC, only when one exists.
-- A run in which no host failed is recorded as `completed` and raises `job_completed`, even if every host was skipped. The history entry says how many systems were skipped outside a maintenance window. Check it; a `job_failed` alert does not cover skipped hosts.
+- A run in which every host was skipped is recorded as `skipped`, not `completed`. It raises `job_completed` with warning severity and a title such as `Job 'Nightly updates' skipped` (the job's name is in single quotes). Existing subscriptions still receive it, and it starts neither `on_success` nor `on_failure` jobs. A run with some hosts updated and others skipped is `completed` and lists the skip counts. A `job_failed` alert does not cover skipped hosts; watch for the warning or the history status.
 - A job started by a dependency chain is checked in the same way.
 - `package_scan` and `audit` jobs run at any time.
 - **Run now** ignores maintenance windows for every job type.
@@ -144,4 +163,4 @@ governed by the policy's separate reboot window; see
 
 ## Notifications
 
-Job completion fires one of four events: `job_completed`, `job_failed`, `job_cancelled`, `job_rollback`. Each creates an in-app Notification for the requesting user and, if any Alert Config subscribes to the event, dispatches to Slack / a webhook. See [Monitoring & Alerts](monitoring-and-alerts.md) for alert wiring.
+Job completion fires one of four events: `job_completed`, `job_failed`, `job_cancelled`, `job_rollback`. A `completed` run and a `skipped` run (no host acted on, with warning severity) both raise `job_completed`. Each creates an in-app Notification for the requesting user and, if any Alert Config subscribes to the event, dispatches to Slack / a webhook. See [Monitoring & Alerts](monitoring-and-alerts.md) for alert wiring.

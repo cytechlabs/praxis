@@ -91,9 +91,9 @@ every finding is auto-resolved. See [Remediation Workflow](remediation-workflow.
 
 A patch plan that you build and start yourself, with no remediation work in it,
 is not held or refused because its maintenance window is closed. A scheduled
-update job skips hosts with no open window without queuing them, and a run with
-only skipped hosts is recorded as completed. A manual **Run now** ignores
-windows. These behaviours are not new in 1.1. Direct updates and patch
+update job skips hosts with no open window without queuing them, and a run in
+which every host was skipped is recorded as skipped. A manual **Run now** ignores
+windows. The hold behaviours are not new in 1.1; the `skipped` run status is. Direct updates and patch
 remediation wait only for a window that is bound to their policy or plan; see
 [other work and windows](jobs-and-scheduling.md#other-work).
 

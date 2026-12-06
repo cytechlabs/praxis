@@ -23,6 +23,7 @@ upgrade, not during it.
 | Direct and bulk package updates follow patch policy | Anyone who updates packages from the package pages or the package API | [Give hosts a policy and review automation](#direct-updates-follow-patch-policy) |
 | Praxis sends and verifies reboots on its own | Anyone with patch policies that reboot | [Deal with waiting reboots and pending approvals](#reboots-are-sent-automatically) |
 | Maintenance windows are read in their saved time zone | Anyone with scheduled update jobs and windows that cross midnight or carry a time zone | [Review your windows](#maintenance-windows) |
+| A job run that acted on no host is `skipped`, not `completed` | Anyone with `on_success` job chains or alerts on job outcomes | [Review chains and alerts](#job-outcomes) |
 | Upstream mirror URLs that carry credentials are no longer synced | Mirror operators | [Find and replace them](#mirrors) |
 | Publishing a mirror needs a file system that can exchange directories atomically | Mirror operators, in particular with the mirror root on NFS | [Check the mirror root](#mirrors) |
 | Bundled PostgreSQL, OpenBao and Caddy move to newer patch releases | Bundled deployments | [Take a bundle and a volume snapshot](#bundled-services) |
@@ -86,6 +87,33 @@ in UTC, as before.
   is never open, so a job that relied on one now skips its hosts.
 - Windows you bind to a patch policy are still read in UTC. See
   [patch windows](guide-patch-windows.md).
+
+## Job outcomes
+
+A job run in which every host was skipped (busy, or outside a maintenance
+window) or, for a scheduled run, no active system matched is now recorded as
+`skipped`. It used to be `completed`. **Run now** refuses a job with no active
+target system before it records a run. A cancelled run stays `cancelled`
+whatever its host counts.
+
+- An `on_success` job no longer starts after such a run, and an `on_failure` job
+  does not either. An `on_complete` job still does. A run with at least one
+  success and no failure is still `completed` and starts `on_success` jobs. A
+  cancelled run starts none of its immediate children, but a child that fires on
+  its own schedule with `on_complete` still runs after a cancelled parent,
+  because it reads the parent's latest history.
+- The run raises `job_completed` with warning severity and a title such as
+  `Job 'Nightly updates' skipped`.
+  Alert configurations on `job_completed` still receive it; adjust any that
+  treat every `job_completed` as success.
+- A host held by another package operation is counted as skipped and not as
+  failed, and a host not started because of a cancel is counted as cancelled.
+  Job History, the dashboard, the activity feed and the jobs export now show the
+  skip counts, including for runs stored before the upgrade, which are read this
+  way and not rewritten. A stored `completed` run with a recorded count of zero
+  successful hosts reads as `skipped` for chaining; one with no recorded count
+  keeps `completed`. The jobs export gains a `systems_skipped` column at the
+  end, so tools that read it by position are unaffected.
 
 ## Mirrors
 

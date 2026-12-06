@@ -90,7 +90,8 @@ cleanly:
 
 If you also run scheduled jobs, subscribe an alert configuration to
 `job_failed`. That event comes from jobs, not from patch plan executions, and a
-run whose hosts were only skipped does not raise it. Check the plan page and the
+run whose hosts were only skipped does not raise it; that run is recorded as
+`skipped` and raises `job_completed` with warning severity. Check the plan page and the
 job history after each window. See
 [monitoring and alerts](monitoring-and-alerts.md).
 

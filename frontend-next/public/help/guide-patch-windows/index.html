@@ -115,7 +115,8 @@ method on the credential, then re-dispatch or reset the failed reboot.</li>
 <h2 id="6-make-failures-reach-you">6. Make failures reach you</h2>
 <p>If you also run scheduled jobs, subscribe an alert configuration to
 <code>job_failed</code>. That event comes from jobs, not from patch plan executions, and a
-run whose hosts were only skipped does not raise it. Check the plan page and the
+run whose hosts were only skipped does not raise it; that run is recorded as
+<code>skipped</code> and raises <code>job_completed</code> with warning severity. Check the plan page and the
 job history after each window. See
 <a href="/help/monitoring-and-alerts">monitoring and alerts</a>.</p>
 <h2 id="common-mistakes">Common mistakes</h2>
