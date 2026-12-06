@@ -52,7 +52,7 @@ language schedule builder.</p>
 <p>Define windows around the constraint that actually exists: a database host that
 may only be touched on Sunday early morning, an edge site in a different
 timezone, a change freeze before a release.</p>
-<p>Windows are read in UTC. What a window does depends on how the work starts:</p>
+<p>A window carries the time zone it was saved with. Scheduled jobs and the schedule views read it in that zone, including overnight windows and daylight saving changes; a window saved without one is read in UTC. Patch policy work (direct updates and remediation) reads its bound window in UTC, so define a window you bind to a policy in UTC. What a window does depends on how the work starts:</p>
 <ul>
 <li>A <strong>patch plan you build and start yourself</strong>, with no remediation work in it,
 is not held or refused because its window is closed. Start and dispatch it
@@ -67,7 +67,7 @@ closed and starts after it opens. See
 while it is open. With no window bound it can dispatch at any time. See
 <a href="/help/patch-remediation">patch remediation</a>.</li>
 <li>A <strong>scheduled <code>update</code> or <code>security_update</code> job</strong> skips each host that has no
-open window, and does not queue it. See
+open window in the window’s own time zone, and does not queue it. See
 <a href="/help/jobs-and-scheduling#scheduled-jobs-outside-a-window">scheduled jobs outside a window</a>.</li>
 <li>A <strong>reboot</strong> from a patch plan is governed by the policy’s reboot window.</li>
 </ul>

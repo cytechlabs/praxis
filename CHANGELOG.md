@@ -59,6 +59,13 @@ updates, reboots and mirrors behave differently.
   directory exchange. RPM mirrors with an unavailable upstream report `failed`.
 - Offline mirror imports are validated before activation, and delta imports are
   assembled from the signed manifest only.
+- Scheduled `update` and `security_update` jobs and the schedule views read
+  maintenance windows in the time zone saved with them, and agree on when a
+  window is open and next opens, across overnight windows and daylight saving
+  changes. Patch policy dispatch (direct updates and remediation) follows its
+  own rules and still reads a bound window in UTC. A weekday now
+  names the day a window starts, and a schedule with a missing start or end
+  time, equal times or an unknown time zone is never open.
 - The fleet agent is built with Go 1.26.11.
 
 ### Security

@@ -22,6 +22,7 @@ upgrade, not during it.
 | --- | --- | --- |
 | Direct and bulk package updates follow patch policy | Anyone who updates packages from the package pages or the package API | [Give hosts a policy and review automation](#direct-updates-follow-patch-policy) |
 | Praxis sends and verifies reboots on its own | Anyone with patch policies that reboot | [Deal with waiting reboots and pending approvals](#reboots-are-sent-automatically) |
+| Maintenance windows are read in their saved time zone | Anyone with scheduled update jobs and windows that cross midnight or carry a time zone | [Review your windows](#maintenance-windows) |
 | Upstream mirror URLs that carry credentials are no longer synced | Mirror operators | [Find and replace them](#mirrors) |
 | Publishing a mirror needs a file system that can exchange directories atomically | Mirror operators, in particular with the mirror root on NFS | [Check the mirror root](#mirrors) |
 | Bundled PostgreSQL, OpenBao and Caddy move to newer patch releases | Bundled deployments | [Take a bundle and a volume snapshot](#bundled-services) |
@@ -70,6 +71,21 @@ window and verifies that each host restarted. It starts with the backend.
   `PRAXIS_REBOOT_VERIFY_TIMEOUT_SECONDS` in `.env`.
 
 See [reboot scheduling](patch-workflows.md#reboot-scheduling).
+
+## Maintenance windows
+
+Scheduled `update` and `security_update` jobs and the schedule views now read a
+window's clock times in the time zone saved with it. A window with none is read
+in UTC, as before.
+
+- A weekday names the day the window starts. A window set for Friday 22:00 to
+  06:00 is open until 06:00 on Saturday, not on Friday morning.
+- Open the schedule view after upgrading and compare the next openings with what
+  you intend, especially for windows saved with a time zone other than UTC.
+- A window with no start time, no end time, equal times or an unknown time zone
+  is never open, so a job that relied on one now skips its hosts.
+- Windows you bind to a patch policy are still read in UTC. See
+  [patch windows](guide-patch-windows.md).
 
 ## Mirrors
 

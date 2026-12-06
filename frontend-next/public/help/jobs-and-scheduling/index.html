@@ -136,7 +136,15 @@
 <h2 id="job-templates">Job templates</h2>
 <p><code>Automate > Job Templates</code> saves a reusable job definition (target + params + schedule). Templates are great for “I run this same weekly patch job across 5 different smart groups” patterns - instantiate a template with a different target and you’re done.</p>
 <h2 id="maintenance-windows">Maintenance windows</h2>
-<p><code>Automate > Maintenance Windows</code> defines recurring time windows, read in UTC, for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.</p>
+<p><code>Automate > Maintenance Windows</code> defines recurring time windows for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.</p>
+<p>A schedule is a set of weekdays with a start and an end time, read as clock times in the time zone saved with the window. A window saved without a time zone is read in UTC.</p>
+<ul>
+<li>The weekday names the local day on which the window starts. An end time earlier than the start time runs into the next day, so Friday 22:00 to 06:00 is open until 06:00 on Saturday. The end time is not included.</li>
+<li>Across a daylight saving change, clock times that do not exist never occur, and clock times that occur twice are open both times.</li>
+<li>An unknown time zone, a missing start or end time, equal start and end times, or an unreadable schedule is never open.</li>
+<li>The next opening shown for a host, the upcoming schedule and the check that decides a scheduled job all use these same rules, so they agree. Times are returned in UTC.</li>
+</ul>
+<p>These rules are used by the windows check for scheduled jobs and by the schedule views. Patch plans, direct updates and patch remediation read their bound window differently; see <a href="#other-work">other work</a>.</p>
 <p>Use windows for:</p>
 <ul>
 <li>Database servers where you want patches confined to Sunday 02:00-04:00</li>
@@ -146,9 +154,9 @@
 <h3 id="scheduled-jobs-outside-a-window">Scheduled jobs outside a window</h3>
 <p>These rules apply to jobs defined under <strong>Automate</strong>. Patch plans, direct updates
 and patch remediation use windows differently; see <a href="#other-work">other work</a>.</p>
-<p>A scheduled run of an <code>update</code> or <code>security_update</code> job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment. This includes a host that no window applies to.</p>
+<p>A scheduled run of an <code>update</code> or <code>security_update</code> job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment, judged in the time zone saved with the window. This includes a host that no window applies to.</p>
 <ul>
-<li>A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window.</li>
+<li>A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window. The skip message names the next opening, in UTC, only when one exists.</li>
 <li>A run in which no host failed is recorded as <code>completed</code> and raises <code>job_completed</code>, even if every host was skipped. The history entry says how many systems were skipped outside a maintenance window. Check it; a <code>job_failed</code> alert does not cover skipped hosts.</li>
 <li>A job started by a dependency chain is checked in the same way.</li>
 <li><code>package_scan</code> and <code>audit</code> jobs run at any time.</li>
@@ -188,7 +196,7 @@ every window that targets a host:</p>
 
 
 <table><thead><tr><th>Work</th><th>With a window bound</th><th>With no window bound</th></tr></thead><tbody><tr><td><a href="/help/packages#direct-and-bulk-updates">Direct and bulk updates</a></td><td>Accepted work waits while the window is closed and starts after it opens.</td><td>Not restricted to a window.</td></tr><tr><td>Unattended <a href="/help/patch-remediation">patch remediation</a></td><td>Dispatches only while the window is open.</td><td>Can dispatch at any time that approval and the other rules allow.</td></tr><tr><td>A plan that carries remediation work and that you start yourself</td><td>Each host is rechecked and left pending while the window is closed.</td><td>Not restricted to a window.</td></tr><tr><td>Any other patch plan you build and start yourself</td><td>The window is not checked when you start or dispatch the plan. Do both inside the window yourself.</td><td>Not restricted to a window.</td></tr></tbody></table>
-<p>For direct updates and remediation, windows are read in UTC, and a bound window
+<p>For direct updates and remediation, a bound window is read in UTC, not in a saved time zone, and a bound window
 that is missing, disabled or cannot be evaluated, including one that declares
 another time zone, is never treated as open. Reboots from patch plans are
 governed by the policy’s separate reboot window; see

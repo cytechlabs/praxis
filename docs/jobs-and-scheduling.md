@@ -94,7 +94,16 @@ Use the status filter to triage failures across the fleet, and the date-range fi
 
 ## Maintenance windows
 
-`Automate > Maintenance Windows` defines recurring time windows, read in UTC, for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.
+`Automate > Maintenance Windows` defines recurring time windows for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.
+
+A schedule is a set of weekdays with a start and an end time, read as clock times in the time zone saved with the window. A window saved without a time zone is read in UTC.
+
+- The weekday names the local day on which the window starts. An end time earlier than the start time runs into the next day, so Friday 22:00 to 06:00 is open until 06:00 on Saturday. The end time is not included.
+- Across a daylight saving change, clock times that do not exist never occur, and clock times that occur twice are open both times.
+- An unknown time zone, a missing start or end time, equal start and end times, or an unreadable schedule is never open.
+- The next opening shown for a host, the upcoming schedule and the check that decides a scheduled job all use these same rules, so they agree. Times are returned in UTC.
+
+These rules are used by the windows check for scheduled jobs and by the schedule views. Patch plans, direct updates and patch remediation read their bound window differently; see [other work](#other-work).
 
 Use windows for:
 
@@ -107,9 +116,9 @@ Use windows for:
 These rules apply to jobs defined under **Automate**. Patch plans, direct updates
 and patch remediation use windows differently; see [other work](#other-work).
 
-A scheduled run of an `update` or `security_update` job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment. This includes a host that no window applies to.
+A scheduled run of an `update` or `security_update` job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment, judged in the time zone saved with the window. This includes a host that no window applies to.
 
-- A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window.
+- A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window. The skip message names the next opening, in UTC, only when one exists.
 - A run in which no host failed is recorded as `completed` and raises `job_completed`, even if every host was skipped. The history entry says how many systems were skipped outside a maintenance window. Check it; a `job_failed` alert does not cover skipped hosts.
 - A job started by a dependency chain is checked in the same way.
 - `package_scan` and `audit` jobs run at any time.
@@ -127,7 +136,7 @@ every window that targets a host:
 | A plan that carries remediation work and that you start yourself | Each host is rechecked and left pending while the window is closed. | Not restricted to a window. |
 | Any other patch plan you build and start yourself | The window is not checked when you start or dispatch the plan. Do both inside the window yourself. | Not restricted to a window. |
 
-For direct updates and remediation, windows are read in UTC, and a bound window
+For direct updates and remediation, a bound window is read in UTC, not in a saved time zone, and a bound window
 that is missing, disabled or cannot be evaluated, including one that declares
 another time zone, is never treated as open. Reboots from patch plans are
 governed by the policy's separate reboot window; see
