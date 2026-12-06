@@ -4,7 +4,7 @@ Resolves ``profile_slugs`` + snapshot selector into a fully-populated
 ``BundleDescriptor`` — or refuses with a structured reason. The
 planner runs **before** any DB row is created (planner-validation
 refusals do NOT create an ``airgap_bundles`` row; they emit
-``airgap_export_refused`` audit only).
+``airgap_export.refused`` audit only).
 
 Locks (PRA-160 design conversation):
   * Profile-scoped is the operator-facing primitive. Channels and

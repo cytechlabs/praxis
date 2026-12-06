@@ -113,6 +113,7 @@ from ..mirror_paths import (
 )
 from ..mirror_trace import tree_has_exposing_trace
 from .paths import airgap_import_staging_root
+from .refusal_audit import refusal_event
 from .schema import BundleDescriptor, UnsupportedSchemaVersion, deserialize_descriptor
 
 logger = logging.getLogger(__name__)
@@ -2239,19 +2240,16 @@ class AirgapImportOrchestrator:
         code: str,
         context: dict,
     ) -> None:
-        """Emit a pre-row refusal audit. Mirrors the slice-#1
-        ``airgap_export_refused`` shape — keyed on the request hash
-        so dashboards group identical refusals.
-        """
-        request_hash = hashlib.sha256(
-            f"{code}|{sorted(context.items())}".encode("utf-8")
-        ).hexdigest()[:32]
+        """Audit a request refused before it changed any import row."""
         safe_emit(
-            action="airgap_import_refused",
-            actor_user_id=actor_user_id,
-            target_kind="airgap_import_request",
-            target_id=request_hash,
-            context={"code": code, **context},
+            **refusal_event(
+                action="airgap_import.refused",
+                target_kind="airgap_import_request",
+                actor_user_id=actor_user_id,
+                code=code,
+                refusal_context=context,
+                identifier="bundle_id",
+            )
         )
 
 
