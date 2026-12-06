@@ -399,16 +399,15 @@ serviced no better than that selection implies.</p>
 
 
 
-
-
-
-
-<table><thead><tr><th></th><th>Status</th></tr></thead><tbody><tr><td><code>1.0.2</code></td><td>Known limitation. The <code>vault</code> and <code>db_backup</code> services install operating system packages each time their containers start, so a first start, a restart or a recreation needs a reachable package repository. Copying the images to the host is not enough.</td></tr><tr><td><code>1.1.0</code> requirement</td><td>The released bundled stack is required to run with no internet access.</td></tr><tr><td><code>1.1.0</code> evidence</td><td>Pending. The Compose files described here still install those packages, and no run on an isolated host has been recorded. Treat the configuration as not validated.</td></tr></tbody></table>
-<p><a href="/help/install#disconnected-hosts-and-staged-images">Disconnected hosts and staged images</a>
-describes how to move the images. <a href="/help/airgap">Airgap export and import</a> moves
-mirrored package content to a disconnected control plane; it does not install,
-start or restore the control plane itself. License activation does not need a
-network; see <a href="/help/editions#license-activation-offline">editions</a>.</p>
+<table><thead><tr><th>Version</th><th>Bundled stack with no internet access</th></tr></thead><tbody><tr><td><code>1.1.0</code></td><td>Built to run with no internet access once the complete set of release images is on the host: first start, restart, recreation, backup and restore fetch no image and install no package. Release qualification is per architecture (<code>amd64</code> and <code>arm64</code>).</td></tr><tr><td><code>1.0.2</code> and earlier</td><td>Not supported. The <code>vault</code> and <code>db_backup</code> services install operating system packages each time their containers start, so every start needs a reachable package repository. Copying the images is not enough.</td></tr></tbody></table>
+<p>The set of images comes from your Compose files and profiles; see
+<a href="/help/install#disconnected-hosts-and-staged-images">disconnected hosts and staged images</a>
+for staging, loading, starting, recreating and restoring without fetching
+anything. Install, upgrade and rebuilding from source still need network access
+on a connected host. <a href="/help/airgap">Airgap export and import</a> moves mirrored
+package content to a disconnected control plane; it does not install, start or
+restore the control plane itself. License activation does not need a network;
+see <a href="/help/editions#license-activation-offline">editions</a>.</p>
 <h2 id="advisory-and-third-party-coverage">Advisory and third-party coverage</h2>
 <p>Being a supported managed host does not mean every kind of evidence exists for
 it. This table is the boundary of the evidence features; the linked pages are

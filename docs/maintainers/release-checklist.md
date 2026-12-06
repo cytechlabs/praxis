@@ -37,7 +37,8 @@ These run in CI and gate merges / publishes; keep them green.
 - **Publish gate** (`.github/workflows/publish.yml`): three jobs, in order.
   `verify` resolves the release inputs, runs `check-release-readiness.sh`, and
   re-runs backend migrations + tests and frontend lint/type-check against the
-  exact tagged ref. `build` then builds both production images, runs the Trivy
+  exact tagged ref. `build` then builds the three production images (backend, frontend and
+  OpenBao runtime), runs the Trivy
   CRITICAL gate against them, generates their SBOMs, and assembles a validation
   release index. Both hold read-only tokens and cannot push. Only `publish`
   holds write, package, OIDC, and attestation permissions, and it runs only for
@@ -164,11 +165,20 @@ they are verification only.
    internet access. With the complete versioned image set staged on a connected
    host and transferred, run an isolated host with no outbound access through
    first install and start, restart, recreation, restore and validation, and
-   confirm that nothing is fetched. Until that run is accepted, operator
-   documentation must not describe the configuration as supported. Update
-   [running without internet access](../support-matrix.md#running-without-internet-access),
-   the install guide, known limitations and the changelog from the implemented
-   interface and the recorded result.
+   confirm that nothing is fetched. Run it against the release images
+   themselves, not images built locally. The supported architectures are
+   `amd64` and `arm64`: qualify each natively on a Linux Docker Engine host (not
+   Docker Desktop, not emulation) and keep one record per architecture. Cover
+   `docker image save` and `load` onto a second host, a bundled-only and a
+   proxy restore, a restore into a fresh project, published ports, and the
+   02:00 backup run. Earlier results on a local build or on one architecture do
+   not count for the other. Until both records exist, do not state offline
+   support as qualified in public documentation beyond what the packaging
+   guarantees (nothing installs or fetches at start), and then update
+   [running without internet access](../support-matrix.md#running-without-internet-access)
+   and the install guide to what the records show. Also record the derived
+   OpenBao runtime's own upgrade run from the previous bundled version: the
+   earlier 2.6.1 to 2.6.6 evidence used the upstream image, not this image.
 
 ## 3. Version alignment
 
@@ -211,7 +221,7 @@ record and requires the agent release to already exist:
      attaches the seven assets to the Release.
    - Verify it (step 8) before continuing.
 2. **App / container release:** `vX.Y.Z` (e.g. `v1.0.0`).
-   - Triggers `publish.yml`: builds and gates the backend/frontend images once,
+   - Triggers `publish.yml`: builds and gates the backend, frontend and OpenBao runtime images once,
      promotes those exact images to GHCR, and attaches the SBOMs and release
      index to the GitHub Release.
    - It requires `agent-vX.Y.Z` to be published and fails deliberately if it is
@@ -226,8 +236,8 @@ record and requires the agent release to already exist:
 Before pushing either tag, run both release workflows once via
 `workflow_dispatch` with `dry_run` left checked:
 
-- **Publish** builds both production images, archives them, runs the
-  release-time Trivy CRITICAL gate against those archives, generates both SBOMs,
+- **Publish** builds the three production images, archives them, runs the
+  release-time Trivy CRITICAL gate against those archives, generates all three SBOMs,
   and assembles a validation release index, without pushing an image, creating a
   release, or minting an attestation. The output is the
   `release-validation-<X.Y.Z>` run artifact.
@@ -248,8 +258,8 @@ After pushing the `vX.Y.Z` tag (which follows the agent tag, per step 4):
 - [ ] The `build` job (single image build + archive + Trivy CRITICAL gate +
       SBOMs + validation index) **passed** before `publish` started.
 - [ ] The `publish` job promoted the archived images without rebuilding, and
-      completed without error, including both provenance and both SBOM
-      attestations.
+      completed without error, including the provenance and SBOM
+      attestations of all three images.
 
 After pushing the `agent-vX.Y.Z` tag:
 
@@ -269,11 +279,14 @@ Confirm the published images exist and match the release record:
 ```sh
 docker pull ghcr.io/cytechlabs/praxis-backend:X.Y.Z
 docker pull ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
+docker pull ghcr.io/cytechlabs/praxis-openbao:X.Y.Z
 docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-backend:X.Y.Z
 docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
+docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-openbao:X.Y.Z
 ```
 
-- [ ] Both `X.Y.Z` image tags are present in GHCR.
+- [ ] All three `X.Y.Z` image tags (backend, frontend, openbao) are present in
+      GHCR.
 - [ ] The digests match the ones recorded in `release-index.json` on the Release.
 - [ ] For a stable release, the `X.Y` and `latest` tags also point at this
       release's digests.
@@ -285,23 +298,25 @@ docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
 
 The publish workflow attaches `release-index.json` (the machine-readable release
 record) and generates the release body from it. It names the source commit,
-every shipped component, both image digests, the SBOM files, the agent artifact
+every shipped component, the three image digests, the SBOM files, the agent artifact
 checksums, and the security gates that ran.
 
 ```sh
 gh release download vX.Y.Z --pattern release-index.json
 jq -r '.source.commit, (.components[] | "\(.name) \(.digest // "n/a")")' release-index.json
 
-gh attestation verify oci://ghcr.io/cytechlabs/praxis-backend@sha256:<digest> \
-    --repo cytechlabs/praxis
+for image in backend frontend openbao; do
+    gh attestation verify oci://ghcr.io/cytechlabs/praxis-${image}@sha256:<digest-of-${image}> \
+        --repo cytechlabs/praxis
+done
 ```
 
-- [ ] `release-index.json` names the commit that was tagged and both image
+- [ ] `release-index.json` names the commit that was tagged and the three image
       digests from step 6.
-- [ ] The CycloneDX 1.6 SBOMs `sbom-backend-X.Y.Z.cdx.json` and
-      `sbom-frontend-X.Y.Z.cdx.json` are attached to the GitHub Release, and
+- [ ] The CycloneDX 1.6 SBOMs `sbom-backend-X.Y.Z.cdx.json`,
+      `sbom-frontend-X.Y.Z.cdx.json` and `sbom-openbao-X.Y.Z.cdx.json` are attached to the GitHub Release, and
       each one's `metadata.component.name` is the digest reference it describes.
-- [ ] `gh attestation verify` succeeds for both image digests (build provenance
+- [ ] `gh attestation verify` succeeds for all three image digests (build provenance
       and SBOM attestation, keyless via GitHub OIDC).
 - [ ] The Trivy CRITICAL gate passed in the `build` job for this ref (no
       unaccepted CRITICAL CVEs).

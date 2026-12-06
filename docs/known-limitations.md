@@ -188,11 +188,12 @@ observed, and each product has further
 Grafana support ships the vendor signing key, whose current signing subkey
 expires in August 2027.
 
-## The bundled stack is not yet validated without internet access
+## Bundled stack versions before 1.1.0 need a package repository
 
-The bundled `vault` and `db_backup` services install operating system packages
-when they start. This limitation is present in 1.0.2. The requirement that 1.1.0
-run without internet access has no recorded validation yet. See
+In `1.0.2` and earlier the bundled `vault` and `db_backup` services install
+operating system packages when they start, so those versions cannot start,
+restart or be recreated on a host with no internet access. From `1.1.0` they run
+from the release images alone. See
 [running without internet access](support-matrix.md#running-without-internet-access).
 
 ## Mirrors cannot authenticate to an upstream

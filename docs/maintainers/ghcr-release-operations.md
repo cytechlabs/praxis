@@ -36,14 +36,20 @@ nothing to the other.
 There are no robot accounts, no per-project quotas, and no retention or garbage
 collection policies. Untagged versions accumulate until someone deletes them.
 
-## 2. The two Praxis packages
+## 2. The Praxis packages
 
-A Praxis release publishes exactly two container packages:
+Releases before 1.1.0 publish the first two container packages below; from
+1.1.0 a release publishes three:
 
 ```text
 ghcr.io/cytechlabs/praxis-backend
 ghcr.io/cytechlabs/praxis-frontend
+ghcr.io/cytechlabs/praxis-openbao
 ```
+
+The third is the bundled secrets runtime (official OpenBao plus the tools its
+startup scripts need). Make it public and link it to the repository the same way
+as the others.
 
 These names are a public contract. Deployments pin them through
 `PRAXIS_VERSION` in the production compose files, so renaming a package breaks
@@ -133,7 +139,7 @@ pull:
    **Write**. Without this the publish workflow cannot push to an existing
    package.
 4. Under **Danger Zone**, choose **Change visibility** and set **Public**.
-5. Repeat for `praxis-frontend`.
+5. Repeat for `praxis-frontend` and `praxis-openbao`.
 
 Then verify from a logged-out client:
 
@@ -189,8 +195,8 @@ The publish workflow has a non-publishing path. Run it from the Actions tab:
 - Run workflow, leave **dry_run** checked.
 
 It runs the full gate (backend migrations and tests, frontend lint and type
-check, release readiness), builds both production images, archives them, runs
-the Trivy CRITICAL gate against those archives, generates both SBOMs, and
+check, release readiness), builds the three production images, archives them, runs
+the Trivy CRITICAL gate against those archives, generates the three SBOMs, and
 assembles a validation release index. Nothing is pushed, no release is created,
 and no attestation is minted. The results are attached to the run as the
 `release-validation-<version>` artifact.
@@ -250,16 +256,16 @@ git push origin v<X.Y.Z>
 The workflow then:
 
 1. re-runs the verification gate against the tagged commit;
-2. builds, archives, and gates both images once, under a read-only token;
+2. builds, archives, and gates all three images once, under a read-only token;
 3. refuses to continue unless the repository is `cytechlabs/praxis`, the ref is
-   a `vX.Y.Z` tag, no GitHub Release exists for it, and neither image version is
+   a `vX.Y.Z` tag, no GitHub Release exists for it, and none of the image versions is
    already published;
 4. requires the matching `agent-v<X.Y.Z>` release, confirms that tag resolves to
    the same source commit, and downloads its checksum manifest;
 5. loads the gated archives and pushes them to GHCR without rebuilding;
 6. generates a CycloneDX SBOM from each **published digest**;
 7. attests build provenance and the SBOM for each image through GitHub OIDC; and
-8. creates the GitHub Release with both SBOMs, `release-index.json`, and the
+8. creates the GitHub Release with the three SBOMs, `release-index.json`, and the
    generated index as the release body.
 
 Every existence check in step 3 fails closed. Only an authoritative not-found
@@ -340,8 +346,8 @@ package needs no credentials.
 
 ### Inspect the SBOM
 
-Each release attaches `sbom-backend-<X.Y.Z>.cdx.json` and
-`sbom-frontend-<X.Y.Z>.cdx.json`. They are CycloneDX 1.6 JSON generated from the
+Each release attaches `sbom-backend-<X.Y.Z>.cdx.json`,
+`sbom-frontend-<X.Y.Z>.cdx.json` and `sbom-openbao-<X.Y.Z>.cdx.json`. They are CycloneDX 1.6 JSON generated from the
 published digests, not from the tags. The agent's own SBOMs are CycloneDX 1.5,
 because a different generator produces them; both are valid CycloneDX and the
 release index records each component's spec version.

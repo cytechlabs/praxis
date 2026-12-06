@@ -291,8 +291,13 @@ The Compose files pin the bundled services to these images:
 | Service | Image | Verified upgrade from |
 | --- | --- | --- |
 | `db` | `postgres:15.20-alpine` | `postgres:15.18-alpine` |
-| `vault` | `openbao/openbao:2.6.6` | `openbao/openbao:2.6.1`, and a `hashicorp/vault:1.15.4` volume |
+| `vault` | `ghcr.io/cytechlabs/praxis-openbao` at the release version, built on `openbao/openbao:2.6.6` | `openbao/openbao:2.6.1`, and a `hashicorp/vault:1.15.4` volume |
 | `caddy` | `caddy:2.11.9-alpine` | `caddy:2.11.4-alpine` |
+
+The upgrade evidence in this table was gathered with the upstream OpenBao image
+that the release runtime is built on. The runtime image itself, with `jq` and
+`openssl` added, is a separate artifact; take the backup and snapshot below
+before moving to it.
 
 All three upgrade in place on the existing named volumes. No dump and reload,
 unseal key change, token rotation, or certificate re-trust is needed. The
@@ -784,7 +789,7 @@ sessions through the upgraded proxy, or production-sized data.
 
 `scripts/backup.sh`:
 
-- Runs inside the `db_backup` alpine sidecar container under cron at
+- Runs inside the `db_backup` sidecar container (`postgres:15.20-alpine`) under cron at
   `0 2 * * *` (02:00 daily, container time).
 - Connects to the bundled `db` service over the docker network using
   `${POSTGRES_USER:-postgres}` and the deployment's required

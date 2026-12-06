@@ -321,7 +321,11 @@ install runbook in a later release.</li>
 
 
 
-<table><thead><tr><th>Service</th><th>Image</th><th>Verified upgrade from</th></tr></thead><tbody><tr><td><code>db</code></td><td><code>postgres:15.20-alpine</code></td><td><code>postgres:15.18-alpine</code></td></tr><tr><td><code>vault</code></td><td><code>openbao/openbao:2.6.6</code></td><td><code>openbao/openbao:2.6.1</code>, and a <code>hashicorp/vault:1.15.4</code> volume</td></tr><tr><td><code>caddy</code></td><td><code>caddy:2.11.9-alpine</code></td><td><code>caddy:2.11.4-alpine</code></td></tr></tbody></table>
+<table><thead><tr><th>Service</th><th>Image</th><th>Verified upgrade from</th></tr></thead><tbody><tr><td><code>db</code></td><td><code>postgres:15.20-alpine</code></td><td><code>postgres:15.18-alpine</code></td></tr><tr><td><code>vault</code></td><td><code>ghcr.io/cytechlabs/praxis-openbao</code> at the release version, built on <code>openbao/openbao:2.6.6</code></td><td><code>openbao/openbao:2.6.1</code>, and a <code>hashicorp/vault:1.15.4</code> volume</td></tr><tr><td><code>caddy</code></td><td><code>caddy:2.11.9-alpine</code></td><td><code>caddy:2.11.4-alpine</code></td></tr></tbody></table>
+<p>The upgrade evidence in this table was gathered with the upstream OpenBao image
+that the release runtime is built on. The runtime image itself, with <code>jq</code> and
+<code>openssl</code> added, is a separate artifact; take the backup and snapshot below
+before moving to it.</p>
 <p>All three upgrade in place on the existing named volumes. No dump and reload,
 unseal key change, token rotation, or certificate re-trust is needed. The
 PostgreSQL upgrade stays within major version 15; do not point an existing
@@ -496,7 +500,7 @@ sessions through the upgraded proxy, or production-sized data.</p>
 <h2 id="backup--restore-drill">Backup / Restore Drill</h2>
 <p><code>scripts/backup.sh</code>:</p>
 <ul>
-<li>Runs inside the <code>db_backup</code> alpine sidecar container under cron at
+<li>Runs inside the <code>db_backup</code> sidecar container (<code>postgres:15.20-alpine</code>) under cron at
 <code>0 2 * * *</code> (02:00 daily, container time).</li>
 <li>Connects to the bundled <code>db</code> service over the docker network using
 <code>${POSTGRES_USER:-postgres}</code> and the deployment’s required

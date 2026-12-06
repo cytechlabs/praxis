@@ -128,14 +128,24 @@ an isolated host.
 
 ## Disconnected hosts and staged images
 
-Running the bundled stack with no internet access is not yet validated. With the
-current Compose files, `vault` and `db_backup` install operating system packages
-each time they start, so the steps below are not sufficient on their own. Read
-[running without internet access](support-matrix.md#running-without-internet-access)
-for the current status before you plan such a deployment.
+From `1.1.0`, the bundled stack is built to run on a host with no internet access
+once the complete set of release images is on that host, for `amd64` and `arm64`. The `vault` and `db_backup`
+services no longer install packages when they start, so first start, restart
+and recreation fetch nothing. Earlier versions are different: `1.0.2` and
+before install operating system packages each time those two containers start,
+so copying their images to a disconnected host is not enough, and they need a
+reachable package repository.
 
-The steps move the images that your Compose files name. On a connected host of
-the same architecture, in the release checkout with your `.env` in place:
+The set is whatever your Compose files and profiles name. The stock production
+overlay with the bundled and proxy profiles names six distinct images: the three
+first-party images (backend, frontend and the OpenBao runtime,
+`ghcr.io/cytechlabs/praxis-openbao`, all versioned by `PRAXIS_VERSION`), and the
+pinned PostgreSQL, Caddy and Prometheus images. PostgreSQL also serves as the
+helper for backup and restore, so there is no seventh image. List the set, do not
+assume it.
+
+**Stage on a connected host** of the same architecture as the target, in the
+release checkout with your `.env` in place and `PRAXIS_VERSION` pinned:
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
@@ -148,9 +158,13 @@ docker image save --output praxis-images.tar $(cat praxis-images.txt)
 sha256sum praxis-images.tar > praxis-images.tar.sha256
 ```
 
-[Verify the release artifacts](verify-release-artifacts.md) while you are still
-connected. Transfer the archive, its checksum, and the same checkout and `.env`,
-protecting `.env` as the secret it is. On the disconnected host:
+Use the profiles you will run. [Verify the release artifacts](verify-release-artifacts.md)
+while you are still connected, and record each image ID. Check that every image
+exists for the architecture of the target host before you transfer anything.
+Transfer the archive, its checksum, and the same checkout and `.env`, protecting
+`.env` as the secret it is.
+
+**Load and start on the disconnected host:**
 
 ```sh
 sha256sum -c praxis-images.tar.sha256
@@ -160,8 +174,56 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
     --profile bundled --profile proxy up -d --pull never --no-build
 ```
 
-`--pull never` and `--no-build` stop Compose from fetching or building images.
-They do not stop a running container from downloading packages.
+`--pull never` and `--no-build` make Compose fail rather than fetch or build.
+Use them for every later start on that host, and do not run `compose pull` there:
+it is the connected-host step. `up` after loading is where the flags go.
+
+**Restart and recreation.** A restart keeps the containers. Recreating them
+uses the images already on the host:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy restart
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy up -d --force-recreate --pull never --no-build
+```
+
+Do not remove an image from the host while a container might need it again.
+
+**Restore.** Restore replaces the volumes of the selected project, after it asks
+you to confirm (`--yes` skips the prompt). Rehearse on a fresh project name
+(`--project`) rather than on the live one. `scripts/restore-bundle.sh` neither pulls nor builds. Load every
+image first, including the PostgreSQL image it uses as a helper. Before it
+changes anything it resolves one set of services and profiles, prints them as
+the effective profiles, and checks that every image of that set is present for
+the platform it will run on; a missing or wrong-platform image stops it with
+the target untouched. Select profiles explicitly when the target should include
+more than the bundled services:
+
+```sh
+PRAXIS_BACKUP_PASSPHRASE='<passphrase>' scripts/restore-bundle.sh \
+    --bundle /path/to/praxis-backup.bundle.enc --env-file /path/to/.env \
+    --profile proxy
+```
+
+Without `--profile` it uses `COMPOSE_PROFILES` from the environment, the env
+file or `.env`. If it cannot reproduce that selection, or an existing service
+cannot be restored without starting one nobody selected, it stops and asks for
+`--profile`. The check is by image reference on the local image store; it does
+not verify content or signatures, so verify while connected.
+
+**Validate** on the isolated host: `compose ps` shows the expected services
+running, those with a health check healthy; `compose exec vault bao status`
+shows an unsealed server; the health check below answers with the expected
+version; you can sign in and reveal a credential secret; the logs of `vault` and
+`db_backup` show no package download; and a backup dump completes.
+
+**Upgrade.** Stage the new set on a connected host, load it, then follow the
+[upgrade guide](upgrade.md) with `--pull never --no-build`. Keep the previous
+images until the new version is confirmed, because a rollback needs them.
+
+[Airgap export and import](airgap.md) is a separate workflow that moves mirrored
+package content.
 
 ## Confirm it came up
 

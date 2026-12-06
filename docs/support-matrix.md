@@ -148,17 +148,19 @@ serviced no better than that selection implies.
 
 ## Running without internet access
 
-| | Status |
+| Version | Bundled stack with no internet access |
 |---|---|
-| `1.0.2` | Known limitation. The `vault` and `db_backup` services install operating system packages each time their containers start, so a first start, a restart or a recreation needs a reachable package repository. Copying the images to the host is not enough. |
-| `1.1.0` requirement | The released bundled stack is required to run with no internet access. |
-| `1.1.0` evidence | Pending. The Compose files described here still install those packages, and no run on an isolated host has been recorded. Treat the configuration as not validated. |
+| `1.1.0` | Built to run with no internet access once the complete set of release images is on the host: first start, restart, recreation, backup and restore fetch no image and install no package. Release qualification is per architecture (`amd64` and `arm64`). |
+| `1.0.2` and earlier | Not supported. The `vault` and `db_backup` services install operating system packages each time their containers start, so every start needs a reachable package repository. Copying the images is not enough. |
 
-[Disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images)
-describes how to move the images. [Airgap export and import](airgap.md) moves
-mirrored package content to a disconnected control plane; it does not install,
-start or restore the control plane itself. License activation does not need a
-network; see [editions](editions.md#license-activation-offline).
+The set of images comes from your Compose files and profiles; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images)
+for staging, loading, starting, recreating and restoring without fetching
+anything. Install, upgrade and rebuilding from source still need network access
+on a connected host. [Airgap export and import](airgap.md) moves mirrored
+package content to a disconnected control plane; it does not install, start or
+restore the control plane itself. License activation does not need a network;
+see [editions](editions.md#license-activation-offline).
 
 ## Advisory and third-party coverage
 

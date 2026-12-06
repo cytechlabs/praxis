@@ -25,6 +25,7 @@ public-facing: describe capabilities, not internal issue IDs or process details.
 ```sh
 docker pull ghcr.io/cytechlabs/praxis-backend:<X.Y.Z>
 docker pull ghcr.io/cytechlabs/praxis-frontend:<X.Y.Z>
+docker pull ghcr.io/cytechlabs/praxis-openbao:<X.Y.Z>
 ```
 
 Pin the release in `.env`:
@@ -68,18 +69,22 @@ sha256sum -c checksums.txt
 - `release-index.json` is the machine-readable release record: source commit,
   image digests, SBOM files, agent artifact checksums, and the gates that ran.
 - A CycloneDX 1.6 SBOM for each image is attached to this release
-  (`sbom-backend-<X.Y.Z>.cdx.json`, `sbom-frontend-<X.Y.Z>.cdx.json`),
+  (`sbom-backend-<X.Y.Z>.cdx.json`, `sbom-frontend-<X.Y.Z>.cdx.json`,
+  `sbom-openbao-<X.Y.Z>.cdx.json`),
   generated from the published digests rather than from the tags. The agent's
   per-architecture SBOMs are CycloneDX 1.5.
 - Build provenance and the SBOM are attested for each image with keyless GitHub
-  OIDC. There is no public key to distribute:
+  OIDC. There is no public key to distribute. Digests for backend, frontend and
+  openbao are in `release-index.json`:
 
   ```sh
-  gh attestation verify oci://ghcr.io/cytechlabs/praxis-backend@sha256:<digest> \
-      --repo cytechlabs/praxis
+  for image in backend frontend openbao; do
+      gh attestation verify oci://ghcr.io/cytechlabs/praxis-${image}@sha256:<digest-of-${image}> \
+          --repo cytechlabs/praxis
+  done
   ```
 
-- Trivy ran against both production images at release time; no unaccepted
+- Trivy ran against all three production images at release time; no unaccepted
   `CRITICAL` findings. SARIF reports for `HIGH` and below are in the
   `security-reports` build artifact on the corresponding CI run.
 

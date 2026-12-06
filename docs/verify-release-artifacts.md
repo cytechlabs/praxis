@@ -12,11 +12,13 @@ public release.
 
 ## What a release publishes
 
-A release publishes exactly two container images:
+Releases before `1.1.0` publish two container images, the first two below.
+From `1.1.0` a release publishes three:
 
 ```text
 ghcr.io/cytechlabs/praxis-backend
 ghcr.io/cytechlabs/praxis-frontend
+ghcr.io/cytechlabs/praxis-openbao
 ```
 
 and, under the matching `agent-vX.Y.Z` tag, the fleet agent as signed tarballs.
@@ -77,7 +79,11 @@ cosign verify-attestation \
     ghcr.io/cytechlabs/praxis-backend@sha256:<digest>
 ```
 
-Repeat for `praxis-frontend`.
+Repeat for `praxis-frontend` and, from `1.1.0`, `praxis-openbao`. Each image has its
+own digest, SBOM (`sbom-backend-1.1.0.cdx.json`, `sbom-frontend-1.1.0.cdx.json`,
+`sbom-openbao-1.1.0.cdx.json`) and attestations; the release index lists all of
+them. The pinned PostgreSQL, Caddy and Prometheus images are third-party images
+and are not covered by these attestations.
 
 ## Check the SBOM describes what you pulled
 

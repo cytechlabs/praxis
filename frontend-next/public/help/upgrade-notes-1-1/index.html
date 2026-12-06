@@ -175,6 +175,14 @@ report <code>failed</code>.</li>
 <code>15.20</code>, OpenBao <code>2.6.1</code> to <code>2.6.6</code>, and Caddy <code>2.11.4</code> to <code>2.11.9</code>. External
 PostgreSQL and external OpenBao or Vault deployments are not affected by these
 pins.</p>
+<p>The <code>vault</code> service now runs <code>ghcr.io/cytechlabs/praxis-openbao</code>, a release
+image published with the backend and frontend, in place of the upstream OpenBao
+image plus a package install at every start. The <code>db_backup</code> sidecar runs
+<code>postgres:15.20-alpine</code> in place of Alpine plus a package install. Deploy the
+<code>1.1.0</code> Compose files together with the <code>1.1.0</code> images. An installation from the
+source tree builds the runtime with <code>up -d --build</code>. The package installs are
+gone, so a disconnected host can run the stack from loaded images; see
+<a href="/help/install#disconnected-hosts-and-staged-images">disconnected hosts and staged images</a>.</p>
 <p>Before you change any Compose file, follow
 <a href="/help/production-hardening#bundled-service-version-upgrades">bundled service version upgrades</a>:
 keep a copy of the files you deploy with, take an off-host backup bundle and a

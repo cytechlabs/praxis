@@ -110,6 +110,15 @@ The `1.1.0` Compose files move the bundled services from PostgreSQL `15.18` to
 PostgreSQL and external OpenBao or Vault deployments are not affected by these
 pins.
 
+The `vault` service now runs `ghcr.io/cytechlabs/praxis-openbao`, a release
+image published with the backend and frontend, in place of the upstream OpenBao
+image plus a package install at every start. The `db_backup` sidecar runs
+`postgres:15.20-alpine` in place of Alpine plus a package install. Deploy the
+`1.1.0` Compose files together with the `1.1.0` images. An installation from the
+source tree builds the runtime with `up -d --build`. The package installs are
+gone, so a disconnected host can run the stack from loaded images; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
+
 Before you change any Compose file, follow
 [bundled service version upgrades](production-hardening.md#bundled-service-version-upgrades):
 keep a copy of the files you deploy with, take an off-host backup bundle and a

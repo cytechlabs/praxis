@@ -46,7 +46,8 @@ instead; you do not need this document.
 
    Do not build on a disconnected host. The `1.0.2` bundled stack also installs
    operating system packages when `vault` and `db_backup` start, so staged
-   images alone do not make it run without internet access. See
+   images alone do not make it run without internet access. `1.1.0` removes
+   that need; see
    [disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
 
 3. **Confirm the running version and health.** The new backend applies database

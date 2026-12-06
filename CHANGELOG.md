@@ -66,6 +66,24 @@ updates, reboots and mirrors behave differently.
   own rules and still reads a bound window in UTC. A weekday now
   names the day a window starts, and a schedule with a missing start or end
   time, equal times or an unknown time zone is never open.
+- The bundled `vault` service runs a release-built OpenBao image,
+  `ghcr.io/cytechlabs/praxis-openbao`, versioned with the backend and frontend
+  images and pinned to OpenBao 2.6.6 with `jq` and `openssl` added at build
+  time. The `db_backup` sidecar runs `postgres:15.20-alpine`. Neither installs
+  packages when it starts, so no start downloads anything. The image set can be
+  staged on a connected host, loaded on another, and started with
+  `--pull never --no-build`. The release requirement is that the bundled stack
+  starts, restarts, recreates and restores with no internet access on `amd64`
+  and `arm64`; the full lifecycle result on each architecture is not yet
+  recorded for a release candidate.
+- `scripts/backup-bundle.sh` and `scripts/restore-bundle.sh` use
+  `postgres:15.20-alpine` as their helper and neither pull nor build, so restore
+  uses images already on the host. Restore
+  resolves one set of profiles (`--profile`, `COMPOSE_PROFILES`, the env file or
+  `.env`), and checks that every image of that set exists for its platform
+  before it changes anything.
+- The `db_backup` sidecar installs its cron entry once however often it starts,
+  and keeps any other job in its crontab.
 - The fleet agent is built with Go 1.26.11.
 
 ### Security
@@ -124,8 +142,8 @@ Limits already present in 1.0.2, now documented or corrected:
 - Airgap deltas cannot express removed files, and a completed import cannot be
   replaced in place.
 - The bundled stack installs operating system packages when `vault` and
-  `db_backup` start. 1.1.0 is required to run without internet access, and no
-  validation of that is recorded yet.
+  `db_backup` start, so 1.0.2 and earlier need a package repository for every
+  start. 1.1.0 removes the package installs at start.
 
 The single backend worker, single agent broker, SSH-only browser terminal and
 free edition host cap are unchanged from 1.0.

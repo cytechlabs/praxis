@@ -9,7 +9,7 @@ optical, NFS), and import it on the disconnected control plane as
 `source_mode='imported_offline'` mirrors that don't sync upstream.
 
 This moves mirrored package content. It does not install or run the
-disconnected control plane; see
+disconnected control plane. To run the bundled stack with no internet access, see
 [disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
 
 ## At a glance

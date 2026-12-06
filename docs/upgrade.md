@@ -48,7 +48,9 @@ Pin the new version in `.env`:
 PRAXIS_VERSION=1.1.0
 ```
 
-Then pull and restart:
+Then pull and restart. On a host with no internet access, load the staged images
+instead of running `pull`, and add `--pull never --no-build` to `up`; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
