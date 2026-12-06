@@ -629,6 +629,10 @@ def test_force_refused_on_completed_import(
     with pytest.raises(BundleAlreadyImported) as exc_info:
         orchestrator.run_import(path=str(staged_tar), force=True, actor_user_id=None)
     assert exc_info.value.context["reason"] == "force_refused_on_completed_import"
+    assert exc_info.value.context["existing_status"] == "ok"
+    message = str(exc_info.value)
+    assert "export a new bundle and import it" in message
+    assert "soft-delete" not in message
 
 
 def test_force_reuses_failed_row(db, mock_vault, patch_gpg, tmp_path, monkeypatch):

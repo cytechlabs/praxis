@@ -24,6 +24,7 @@ upgrade, not during it.
 | Praxis sends and verifies reboots on its own | Anyone with patch policies that reboot | [Deal with waiting reboots and pending approvals](#reboots-are-sent-automatically) |
 | Maintenance windows are read in their saved time zone | Anyone with scheduled update jobs and windows that cross midnight or carry a time zone | [Review your windows](#maintenance-windows) |
 | A job run that acted on no host is `skipped`, not `completed` | Anyone with `on_success` job chains or alerts on job outcomes | [Review chains and alerts](#job-outcomes) |
+| A different admin must approve a just-in-time access request | Anyone who uses access requests, in particular with a single admin account | [Arrange a second approver](#access-request-approval) |
 | Upstream mirror URLs that carry credentials are no longer synced | Mirror operators | [Find and replace them](#mirrors) |
 | Publishing a mirror needs a file system that can exchange directories atomically | Mirror operators, in particular with the mirror root on NFS | [Check the mirror root](#mirrors) |
 | Bundled PostgreSQL, OpenBao and Caddy move to newer patch releases | Bundled deployments | [Take a bundle and a volume snapshot](#bundled-services) |
@@ -114,6 +115,16 @@ whatever its host counts.
   successful hosts reads as `skipped` for chaining; one with no recorded count
   keeps `completed`. The jobs export gains a `systems_skipped` column at the
   end, so tools that read it by position are unaffected.
+
+## Access request approval
+
+A just-in-time access request must be approved by an admin other than the person
+who made it. An attempt to approve your own request is refused.
+
+- Make sure at least one other admin can decide each requester's requests. With
+  a single admin account, add a second one for a different person before that
+  admin needs to request access.
+- Review automation that creates and approves requests with the same account.
 
 ## Mirrors
 

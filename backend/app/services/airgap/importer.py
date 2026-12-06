@@ -1932,9 +1932,9 @@ class AirgapImportOrchestrator:
                 raise BundleAlreadyImported(
                     f"bundle_id={bundle_id!r} is already at status='ok' "
                     "and force=True does not cascade-replace imported "
-                    "mirror/channel/profile rows in v1; soft-delete "
-                    "those entities and re-import, or wait for the "
-                    "follow-up cascade-replace path",
+                    "mirror/channel/profile rows. Replacing a completed "
+                    "import in place is not supported; to bring in newer "
+                    "content, export a new bundle and import it",
                     {
                         "bundle_id": bundle_id,
                         "existing_status": "ok",

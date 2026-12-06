@@ -19,7 +19,7 @@ reboots on the governed patch lifecycle, and tightens mirror publication. The
 changes below are relative to 1.0.2.
 
 Read the [1.1 upgrade notes](docs/upgrade-notes-1-1.md) before upgrading: direct
-updates, reboots and mirrors behave differently.
+updates, reboots, mirrors and access request approval behave differently.
 
 ### Added
 
@@ -59,6 +59,8 @@ updates, reboots and mirrors behave differently.
   directory exchange. RPM mirrors with an unavailable upstream report `failed`.
 - Offline mirror imports are validated before activation, and delta imports are
   assembled from the signed manifest only.
+- A just-in-time access request must be approved by an admin other than the
+  requester.
 - A job run in which no host succeeded or failed, because every host was skipped
   or none matched, is recorded as `skipped` instead of `completed`. It starts
   neither `on_success` nor `on_failure` dependents; a run with at least one
