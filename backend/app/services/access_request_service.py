@@ -3,7 +3,7 @@
 Flow:
     1. A user submits an AccessRequest specifying fleet_role + scope +
        duration + justification.
-    2. An admin approves or rejects.
+    2. An admin approves or rejects. The approver must not be the requester.
     3. On approval: a time-bound AccessBinding is created (subject = the
        requester, expires_at = now + duration). The request row stores the
        resulting binding ID so the UI can show 'access active until…'.
@@ -132,6 +132,11 @@ def approve(
         raise AccessRequestError(f"access request {request_id} not found")
     if req.status != "pending":
         raise AccessRequestError(f"cannot approve request in state {req.status!r}")
+    # Two-person rule: must stay ahead of binding creation and every write.
+    if req.requested_by == decider_id:
+        raise AccessRequestError(
+            "approver must not be the requester (separation of duties)"
+        )
 
     binding = abs_svc.create_binding(
         db,
