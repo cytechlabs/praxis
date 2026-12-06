@@ -312,7 +312,7 @@ def _job_history_row(j: JobHistory) -> dict:
 
 @router.get("/jobs")
 async def export_jobs(
-    format: str = Query("csv", regex="^(csv|json)$"),
+    export_format: str = Query("csv", alias="format", regex="^(csv|json)$"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -325,7 +325,7 @@ async def export_jobs(
 
     rows = [_job_history_row(j) for j in jobs]
 
-    if format == "json":
+    if export_format == "json":
         return _json_response(rows, "jobs-export.json")
 
     output = io.StringIO()
