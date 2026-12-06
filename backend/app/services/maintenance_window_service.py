@@ -1,17 +1,37 @@
 """
 Maintenance window service for checking and managing maintenance windows (PRA-79).
+
+A schedule's weekdays and start/end times are wall-clock values in its
+``timezone`` (UTC when absent). A window is open exactly while the local clock
+reads inside the configured times: a weekday names the local day the window
+starts on, an end earlier than the start runs into the next day, and the end is
+exclusive. Across a DST change, times the clock skips never occur and times it
+repeats are open both times. A schedule that cannot be evaluated is never open.
+
+The effective check, the next opening and the upcoming list are all derived from
+``_occurrence`` so they cannot disagree. Instants are naive UTC.
 """
 
 import json
 import logging
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.orm import Session
 
 from ..db.models import Group, MaintenanceWindow, System
 
 logger = logging.getLogger(__name__)
+
+_UTC_NAMES = frozenset({"UTC", "Z", "ETC/UTC"})
+_DAY_MINUTES = 24 * 60
+# Offsets are sampled this far apart when looking for a transition inside a
+# window; zone transitions are much further apart than this.
+_OFFSET_PROBE = timedelta(hours=6)
+# A weekly window recurs within 7 days; the extra week covers an occurrence that
+# a DST change skips entirely.
+_NEXT_WINDOW_HORIZON_DAYS = 14
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +94,142 @@ def _parse_schedule(schedule_json: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+class _Calendar(NamedTuple):
+    """An evaluable schedule. Minutes are counted from local midnight."""
+
+    zone: Optional[ZoneInfo]  # None means UTC
+    days: List[Any]
+    start_minutes: int
+    end_minutes: int
+    start_time: str
+    end_time: str
+
+
+def _parse_minutes(value: Any) -> Optional[int]:
+    """Minutes after midnight for ``HH:MM``; ``24:00`` is the end of the day."""
+    try:
+        hours, minutes = map(int, value.split(":"))
+    except (ValueError, AttributeError):
+        return None
+    total = hours * 60 + minutes
+    if hours < 0 or not 0 <= minutes <= 59 or total > _DAY_MINUTES:
+        return None
+    return total
+
+
+def _calendar(window: MaintenanceWindow) -> Optional[_Calendar]:
+    """Read a window's schedule, or ``None`` when it cannot be evaluated."""
+    schedule = _parse_schedule(window.schedule)
+    if not schedule or not isinstance(schedule, dict):
+        return None
+
+    days = schedule.get("day_of_week", [])
+    # Both times are required: filling in a missing one would open the window
+    # from or until midnight, which nobody configured.
+    start_time_str = schedule.get("start_time")
+    end_time_str = schedule.get("end_time")
+    start_minutes = _parse_minutes(start_time_str)
+    end_minutes = _parse_minutes(end_time_str)
+    if (
+        not isinstance(days, list)
+        # JSON true/false compare equal to 1/0 but are not weekdays.
+        or any(isinstance(day, bool) for day in days)
+        or start_minutes is None
+        or end_minutes is None
+        or start_minutes == _DAY_MINUTES
+        or start_minutes == end_minutes  # empty window
+    ):
+        return None
+
+    # Records written before time zones were saved carry none: they are UTC.
+    # Only an absent, null or empty value means that; 0, false, [] and {} do not.
+    name = schedule.get("timezone")
+    if name is None or name == "":
+        name = "UTC"
+    zone = None
+    if not isinstance(name, str) or name.strip().upper() not in _UTC_NAMES:
+        try:
+            zone = ZoneInfo(name.strip())
+        except (AttributeError, OSError, ValueError, ZoneInfoNotFoundError):
+            # Never fall back to UTC: that would open the window at other times.
+            logger.warning(
+                "Maintenance window %s has an unknown time zone %r; treating it "
+                "as closed",
+                window.id,
+                name,
+            )
+            return None
+
+    return _Calendar(
+        zone, days, start_minutes, end_minutes, start_time_str, end_time_str
+    )
+
+
+def _utc_offset(zone: Optional[ZoneInfo], instant: datetime) -> timedelta:
+    """The zone's offset from UTC at a naive UTC instant."""
+    if zone is None:
+        return timedelta(0)
+    return instant.replace(tzinfo=timezone.utc).astimezone(zone).utcoffset()
+
+
+def _local_date(zone: Optional[ZoneInfo], instant: datetime) -> date:
+    return (instant + _utc_offset(zone, instant)).date()
+
+
+def _offset_spans(
+    zone: Optional[ZoneInfo], first: datetime, last: datetime
+) -> List[Tuple[datetime, datetime, timedelta]]:
+    """Split ``[first, last)`` (naive UTC) into spans of constant offset."""
+    spans = []
+    span_start = probe = first
+    offset = _utc_offset(zone, first)
+    while probe < last:
+        following = min(probe + _OFFSET_PROBE, last)
+        if _utc_offset(zone, following) != offset:
+            low, high = probe, following
+            while high - low > timedelta(seconds=1):
+                middle = low + timedelta(seconds=(high - low).total_seconds() // 2)
+                if _utc_offset(zone, middle) == offset:
+                    low = middle
+                else:
+                    high = middle
+            spans.append((span_start, high, offset))
+            span_start = following = high
+            offset = _utc_offset(zone, high)
+        probe = following
+    spans.append((span_start, last, offset))
+    return spans
+
+
+def _occurrence(calendar: _Calendar, day: date) -> List[Tuple[datetime, datetime]]:
+    """The naive UTC intervals of the window that starts on local ``day``.
+
+    Empty when ``day`` is not a scheduled weekday or the clock skips the whole
+    window. More than one interval when the clock repeats part of it."""
+    if day.weekday() not in calendar.days:
+        return []
+    midnight = datetime.combine(day, time())
+    wall_start = midnight + timedelta(minutes=calendar.start_minutes)
+    wall_end = midnight + timedelta(minutes=calendar.end_minutes)
+    if wall_end < wall_start:
+        wall_end += timedelta(days=1)
+
+    intervals: List[Tuple[datetime, datetime]] = []
+    # A day of margin on each side exceeds any offset from UTC.
+    for first, last, offset in _offset_spans(
+        calendar.zone, wall_start - timedelta(days=1), wall_end + timedelta(days=1)
+    ):
+        start = max(first, wall_start - offset)
+        end = min(last, wall_end - offset)
+        if start >= end:
+            continue
+        if intervals and intervals[-1][1] == start:
+            intervals[-1] = (intervals[-1][0], end)
+        else:
+            intervals.append((start, end))
+    return intervals
+
+
 def get_windows_for_system(db: Session, system_id: int) -> List[MaintenanceWindow]:
     """Return all applicable maintenance windows for a system."""
     system = db.query(System).filter(System.id == system_id).first()
@@ -126,48 +282,25 @@ def is_in_maintenance_window(
     Returns (is_in_window, window_details_or_None).
     """
     now = check_time or datetime.utcnow()
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
     windows = get_windows_for_system(db, system_id)
 
     for window in windows:
-        schedule = _parse_schedule(window.schedule)
-        if not schedule:
+        calendar = _calendar(window)
+        if not calendar:
             continue
 
-        day_of_week = schedule.get("day_of_week", [])
-        start_time_str = schedule.get("start_time", "00:00")
-        end_time_str = schedule.get("end_time", "00:00")
-
-        # Current day of week (0=Monday in Python, convert: spec uses 0=Mon..6=Sun)
-        current_dow = now.weekday()  # 0=Monday
-        if current_dow not in day_of_week:
-            continue
-
-        # Parse start/end times
-        try:
-            start_h, start_m = map(int, start_time_str.split(":"))
-            end_h, end_m = map(int, end_time_str.split(":"))
-        except (ValueError, AttributeError):
-            continue
-
-        start_minutes = start_h * 60 + start_m
-        end_minutes = end_h * 60 + end_m
-        current_minutes = now.hour * 60 + now.minute
-
-        # Handle overnight windows (e.g., 22:00 - 06:00)
-        if start_minutes <= end_minutes:
-            in_window = start_minutes <= current_minutes < end_minutes
-        else:
-            in_window = (
-                current_minutes >= start_minutes or current_minutes < end_minutes
-            )
-
-        if in_window:
-            return True, {
-                "window_id": window.id,
-                "window_name": window.name,
-                "start_time": start_time_str,
-                "end_time": end_time_str,
-            }
+        today = _local_date(calendar.zone, now)
+        # An overnight window that started yesterday may still be open.
+        for day in (today - timedelta(days=1), today):
+            if any(start <= now < end for start, end in _occurrence(calendar, day)):
+                return True, {
+                    "window_id": window.id,
+                    "window_name": window.name,
+                    "start_time": calendar.start_time,
+                    "end_time": calendar.end_time,
+                }
 
     return False, None
 
@@ -181,37 +314,23 @@ def get_next_window(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
     next_window_info = None
 
     for window in windows:
-        schedule = _parse_schedule(window.schedule)
-        if not schedule:
+        calendar = _calendar(window)
+        if not calendar:
             continue
 
-        day_of_week = schedule.get("day_of_week", [])
-        start_time_str = schedule.get("start_time", "00:00")
-
-        try:
-            start_h, start_m = map(int, start_time_str.split(":"))
-        except (ValueError, AttributeError):
-            continue
-
-        # Check next 7 days
-        for day_offset in range(8):
-            candidate = now + timedelta(days=day_offset)
-            candidate_dow = candidate.weekday()
-            if candidate_dow not in day_of_week:
+        today = _local_date(calendar.zone, now)
+        for day_offset in range(-1, _NEXT_WINDOW_HORIZON_DAYS + 1):
+            day = today + timedelta(days=day_offset)
+            starts = [start for start, _ in _occurrence(calendar, day) if start > now]
+            if not starts:
                 continue
 
-            candidate_start = candidate.replace(
-                hour=start_h, minute=start_m, second=0, microsecond=0
-            )
-            if candidate_start <= now:
-                continue
-
-            if next_start is None or candidate_start < next_start:
-                next_start = candidate_start
+            if next_start is None or starts[0] < next_start:
+                next_start = starts[0]
                 next_window_info = {
                     "window_id": window.id,
                     "window_name": window.name,
-                    "next_start": candidate_start.isoformat() + "Z",
+                    "next_start": next_start.isoformat() + "Z",
                 }
             break  # Found the next occurrence for this window
 
@@ -221,7 +340,10 @@ def get_next_window(db: Session, system_id: int) -> Optional[Dict[str, Any]]:
 def get_upcoming_windows(
     db: Session, days: int = 7, scope_system_ids: Optional[Set[int]] = None
 ) -> List[Dict[str, Any]]:
-    """Return all upcoming maintenance windows for the next N days.
+    """Return open and upcoming maintenance windows for the next N days.
+
+    ``days`` counts local start dates after today in each window's time zone; a
+    window still open from the previous local day is included.
 
     PRA-281: ``scope_system_ids`` (``None`` = tenant-wide admin) restricts the
     result to windows visible in the caller's fleet scope, and non-visible windows
@@ -237,18 +359,8 @@ def get_upcoming_windows(
             db, window, scope_system_ids
         ):
             continue
-        schedule = _parse_schedule(window.schedule)
-        if not schedule:
-            continue
-
-        day_of_week = schedule.get("day_of_week", [])
-        start_time_str = schedule.get("start_time", "00:00")
-        end_time_str = schedule.get("end_time", "00:00")
-
-        try:
-            start_h, start_m = map(int, start_time_str.split(":"))
-            end_h, end_m = map(int, end_time_str.split(":"))
-        except (ValueError, AttributeError):
+        calendar = _calendar(window)
+        if not calendar:
             continue
 
         # Resolve target name
@@ -260,34 +372,22 @@ def get_upcoming_windows(
             group = db.query(Group).filter(Group.id == window.target_id).first()
             target_name = group.name if group else f"Group #{window.target_id}"
 
-        for day_offset in range(days + 1):
-            candidate = now + timedelta(days=day_offset)
-            candidate_dow = candidate.weekday()
-            if candidate_dow not in day_of_week:
-                continue
+        today = _local_date(calendar.zone, now)
+        for day_offset in range(-1, days + 1):
+            for start, end in _occurrence(calendar, today + timedelta(days=day_offset)):
+                if end <= now:
+                    continue
 
-            start_dt = candidate.replace(
-                hour=start_h, minute=start_m, second=0, microsecond=0
-            )
-            end_dt = candidate.replace(
-                hour=end_h, minute=end_m, second=0, microsecond=0
-            )
-            if end_dt <= start_dt:
-                end_dt += timedelta(days=1)
-
-            if end_dt < now:
-                continue
-
-            upcoming.append(
-                {
-                    "window_id": window.id,
-                    "window_name": window.name,
-                    "target_type": window.target_type,
-                    "target_name": target_name,
-                    "start": start_dt.isoformat() + "Z",
-                    "end": end_dt.isoformat() + "Z",
-                }
-            )
+                upcoming.append(
+                    {
+                        "window_id": window.id,
+                        "window_name": window.name,
+                        "target_type": window.target_type,
+                        "target_name": target_name,
+                        "start": start.isoformat() + "Z",
+                        "end": end.isoformat() + "Z",
+                    }
+                )
 
     upcoming.sort(key=lambda x: x["start"])
     return upcoming
