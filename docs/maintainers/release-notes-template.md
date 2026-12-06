@@ -68,20 +68,21 @@ sha256sum -c checksums.txt
 
 - `release-index.json` is the machine-readable release record: source commit,
   image digests, SBOM files, agent artifact checksums, and the gates that ran.
-- A CycloneDX 1.6 SBOM for each image is attached to this release
-  (`sbom-backend-<X.Y.Z>.cdx.json`, `sbom-frontend-<X.Y.Z>.cdx.json`,
-  `sbom-openbao-<X.Y.Z>.cdx.json`),
-  generated from the published digests rather than from the tags. The agent's
+- Each image is an OCI index over `linux/amd64` and `linux/arm64`. Six CycloneDX
+  1.6 SBOMs, one per image and architecture, are attached to this release
+  (`sbom-<backend|frontend|openbao>-<amd64|arm64>-<X.Y.Z>.cdx.json`), generated
+  from the published platform digests rather than from the tags. The agent's
   per-architecture SBOMs are CycloneDX 1.5.
-- Build provenance and the SBOM are attested for each image with keyless GitHub
-  OIDC. There is no public key to distribute. Digests for backend, frontend and
-  openbao are in `release-index.json`:
+- Build provenance is attested for each index and each platform image; the SBOM
+  is attested on each platform image only. Keyless GitHub OIDC, no public key to
+  distribute. Digests are in `release-index.json` (schema
+  `praxis.release-index/2`):
 
   ```sh
-  for image in backend frontend openbao; do
-      gh attestation verify oci://ghcr.io/cytechlabs/praxis-${image}@sha256:<digest-of-${image}> \
-          --repo cytechlabs/praxis
-  done
+  gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<digest> \
+      --repo cytechlabs/praxis --predicate-type https://slsa.dev/provenance/v1
+  gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<platform-digest> \
+      --repo cytechlabs/praxis --predicate-type https://cyclonedx.org/bom
   ```
 
 - Trivy ran against all three production images at release time; no unaccepted

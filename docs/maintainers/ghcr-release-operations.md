@@ -195,11 +195,18 @@ The publish workflow has a non-publishing path. Run it from the Actions tab:
 - Run workflow, leave **dry_run** checked.
 
 It runs the full gate (backend migrations and tests, frontend lint and type
-check, release readiness), builds the three production images, archives them, runs
-the Trivy CRITICAL gate against those archives, generates the three SBOMs, and
+check, release readiness), builds the three production images for each platform, archives them, runs
+the Trivy CRITICAL gate against those archives, generates the six platform SBOMs, and
 assembles a validation release index. Nothing is pushed, no release is created,
-and no attestation is minted. The results are attached to the run as the
-`release-validation-<version>` artifact.
+and no attestation is minted. The build runs as two native legs (`linux/amd64`
+and `linux/arm64`), then a separate validation-index job. The results are
+attached to the run as three kinds of artifact: `release-validation-<version>`
+holds the validation `release-index.json` and `release-index.md` only;
+`release-validation-<version>-amd64` and `release-validation-<version>-arm64`
+hold each platform's three SBOMs (`sbom-<image>-<arch>-<version>.cdx.json`); and
+`release-scan-evidence-<version>-<arch>` holds that leg's scan evidence. Download
+the index and the SBOMs from their own artifacts. A run with the paid backend
+option uploads none of them and has no combined index; it is not publishable.
 
 A dry run from a branch describes the version in `package.json`. A dry run from
 a tag describes that tag. A dry run may describe an agent release that has not
@@ -208,16 +215,23 @@ been cut yet; a real publish may not.
 ### Build once, promote what was gated
 
 The images that reach GHCR are the images that passed the vulnerability gate.
-The read-only `build` job is the only job that runs a Dockerfile: it builds each
-image once, saves it to an archive, gates that archive, and uploads it. The
+The read-only `build` job (one native leg per platform) is the only job that runs a Dockerfile: it builds each
+image once per platform, saves it to an archive, gates that archive, and uploads it. The
 `publish` job loads those archives and pushes them unchanged.
 
 This matters because two builds of one commit are not guaranteed to be the same
 image. Base images and package repositories move, so a rebuild inside the
 publish job could ship bytes no scanner ever saw, while the release record
-claimed a passing gate. It also means the backend variant is decided once: if
-you asked for a paid-capable build, the paid image is the one that is scanned
-and the one that is promoted.
+claimed a passing gate. It also means the backend variant is decided once, in
+`verify`, and a release publishes the free backend only.
+
+A paid-capable build is a dry run only. The workflow refuses to publish one
+before it fetches anything, because the paid image holds private bytes and this
+repository, its Actions artifacts and its registry packages are public, and no
+private image staging is configured. A paid dry run uploads no archives, SBOMs or
+reports and has no combined validation index. How a paid image would be
+distributed privately is a separate decision that is not made here; until it
+is, the public release path above is the only supported one.
 
 ### Release the agent first
 
@@ -256,16 +270,18 @@ git push origin v<X.Y.Z>
 The workflow then:
 
 1. re-runs the verification gate against the tagged commit;
-2. builds, archives, and gates all three images once, under a read-only token;
+2. builds, archives, and gates all three images once per platform, under a read-only token;
 3. refuses to continue unless the repository is `cytechlabs/praxis`, the ref is
    a `vX.Y.Z` tag, no GitHub Release exists for it, and none of the image versions is
    already published;
 4. requires the matching `agent-v<X.Y.Z>` release, confirms that tag resolves to
    the same source commit, and downloads its checksum manifest;
-5. loads the gated archives and pushes them to GHCR without rebuilding;
-6. generates a CycloneDX SBOM from each **published digest**;
-7. attests build provenance and the SBOM for each image through GitHub OIDC; and
-8. creates the GitHub Release with the three SBOMs, `release-index.json`, and the
+5. loads the gated archives, pushes each platform image under its own tag, and
+   creates one OCI index per image from exactly the two gated digests;
+6. generates a CycloneDX SBOM from each **published platform digest**;
+7. attests build provenance for each index and platform image and the SBOM for
+   each platform image through GitHub OIDC; and
+8. creates the GitHub Release with the six SBOMs, `release-index.json`, and the
    generated index as the release body.
 
 Every existence check in step 3 fails closed. Only an authoritative not-found
@@ -302,7 +318,8 @@ docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-backend:<X.Y.Z>
 
 `imagetools inspect` prints the manifest digest without pulling the layers,
 which is the fastest way to answer "what is `latest` pointing at right now".
-Compare it against the digest in the release index.
+From 1.1.0 it lists the index digest and the digest of each platform image
+(`linux/amd64`, `linux/arm64`). Compare them against the release index.
 
 ### Pull by digest
 
@@ -324,7 +341,10 @@ gh attestation verify \
 ```
 
 This confirms the image was built by this repository's publish workflow from the
-commit it claims. Verification fails, correctly, if someone republishes the same
+commit it claims. From 1.1.0 an index digest carries provenance only; run the
+same command with the platform image digests, and with
+`--predicate-type https://cyclonedx.org/bom` for the SBOM attestation, which exists
+only on the six platform digests. Verification fails, correctly, if someone republishes the same
 tag from elsewhere.
 
 To inspect rather than just verify, or to check the signer identity explicitly:
@@ -346,26 +366,29 @@ package needs no credentials.
 
 ### Inspect the SBOM
 
-Each release attaches `sbom-backend-<X.Y.Z>.cdx.json`,
-`sbom-frontend-<X.Y.Z>.cdx.json` and `sbom-openbao-<X.Y.Z>.cdx.json`. They are CycloneDX 1.6 JSON generated from the
-published digests, not from the tags. The agent's own SBOMs are CycloneDX 1.5,
+From 1.1.0 each release attaches six platform SBOMs,
+`sbom-<backend|frontend|openbao>-<amd64|arm64>-<X.Y.Z>.cdx.json`. Releases
+before 1.1.0 (legacy) attach `sbom-backend-<X.Y.Z>.cdx.json` and
+`sbom-frontend-<X.Y.Z>.cdx.json` and index schema 1. They are CycloneDX 1.6 JSON
+generated from the published platform digests, not from the tags. The agent's own SBOMs are CycloneDX 1.5,
 because a different generator produces them; both are valid CycloneDX and the
 release index records each component's spec version.
 
 ```sh
 gh release download v<X.Y.Z> --pattern 'sbom-*.cdx.json'
 
-# What it is, and which image it describes.
+# What it is, and which platform image it describes. The same applies to the
+# other five files (frontend and openbao, amd64 and arm64).
 jq '{format: .bomFormat, spec: .specVersion, image: .metadata.component.name}' \
-    sbom-backend-<X.Y.Z>.cdx.json
+    sbom-backend-amd64-<X.Y.Z>.cdx.json
 
-# The image named above must be the digest you pulled.
-jq -r '.metadata.component.name' sbom-backend-<X.Y.Z>.cdx.json
+# The image named above must be the platform image digest you pulled.
+jq -r '.metadata.component.name' sbom-backend-amd64-<X.Y.Z>.cdx.json
 
 # Component count and a specific dependency.
-jq '.components | length' sbom-backend-<X.Y.Z>.cdx.json
+jq '.components | length' sbom-backend-amd64-<X.Y.Z>.cdx.json
 jq -r '.components[] | select(.name == "cryptography") | "\(.name) \(.version)"' \
-    sbom-backend-<X.Y.Z>.cdx.json
+    sbom-backend-amd64-<X.Y.Z>.cdx.json
 ```
 
 The SBOM attestation lets you check that the file came from the release rather
@@ -386,6 +409,10 @@ checksums, and the security gates that ran.
 gh release download v<X.Y.Z> --pattern release-index.json
 jq -r '.source.commit, (.components[] | "\(.name) \(.digest // "n/a")")' release-index.json
 ```
+
+Schema `praxis.release-index/2` (1.1.0 and later) gives each image the digest of
+its OCI index and a `platforms` list with a digest, SBOM and attestation list per
+architecture; older tags use schema 1.
 
 ## 8. Moving tags and rolling back
 

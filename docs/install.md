@@ -144,8 +144,15 @@ pinned PostgreSQL, Caddy and Prometheus images. PostgreSQL also serves as the
 helper for backup and restore, so there is no seventh image. List the set, do not
 assume it.
 
-**Stage on a connected host** of the same architecture as the target, in the
-release checkout with your `.env` in place and `PRAXIS_VERSION` pinned:
+**Stage on a connected host.** Each first-party image is published for `amd64`
+and `arm64`, and a tag resolves to the platform of the engine that pulls it. Do
+the whole staging on an engine whose architecture is the target's: either a
+connected host of the same architecture, or a disposable engine of that
+architecture with its own image store. Choose it before you pull, inspect or
+save anything, and do not pull a different architecture into an image store that
+already holds the same tags, because the second pull replaces what the tag meant.
+Work in the release checkout with your `.env` in place and `PRAXIS_VERSION`
+pinned:
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
@@ -154,15 +161,22 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
     --profile bundled --profile proxy pull
 
+# Each line must show the target's architecture, for example linux/arm64.
+for image in $(cat praxis-images.txt); do
+    docker image inspect --format '{{.RepoTags}} {{.Os}}/{{.Architecture}} {{.Id}}' "$image"
+done
+
 docker image save --output praxis-images.tar $(cat praxis-images.txt)
 sha256sum praxis-images.tar > praxis-images.tar.sha256
 ```
 
-Use the profiles you will run. [Verify the release artifacts](verify-release-artifacts.md)
-while you are still connected, and record each image ID. Check that every image
-exists for the architecture of the target host before you transfer anything.
-Transfer the archive, its checksum, and the same checkout and `.env`, protecting
-`.env` as the secret it is.
+Use the profiles you will run. Stop if any image shows another architecture, and
+repeat on the correct engine. Record each image ID, and
+[verify the release artifacts](verify-release-artifacts.md) for the platform
+digests you pulled while you are still connected. Transfer the archive, its
+checksum, and the same checkout and `.env`, protecting `.env` as the secret it
+is. After loading on the disconnected host, compare each image ID with the
+recorded one.
 
 **Load and start on the disconnected host:**
 
