@@ -50,7 +50,7 @@ def main() -> None:
     seen = {}
     for short, package in SHORT.items():
         reference = f"{args.registry}/{args.owner}/{package}:{args.version}-{args.arch}"
-        archive_sha, config_digest = builder._verify_platform_archive(
+        archive_sha, config_digest, daemon_ids = builder._verify_platform_archive(
             package,
             args.arch,
             reference,
@@ -63,6 +63,7 @@ def main() -> None:
             args.sbom_spec_version,
             args.arch,
             config_digest,
+            daemon_ids,
         )
         for label, value in (("archive", archive_sha), ("image config", config_digest)):
             if value in seen:

@@ -189,6 +189,7 @@ def _verify_image_sbom(
     spec_version: str,
     architecture: str = "",
     image_id: str = "",
+    daemon_ids: Tuple[str, ...] = (),
 ) -> None:
     """Check that one SBOM describes the exact image it is published beside.
 
@@ -258,11 +259,128 @@ def _verify_image_sbom(
             for prop in component.get("properties", [])
             if isinstance(prop, dict) and prop.get("name") == SBOM_IMAGE_ID
         ]
-        if recorded_ids != [image_id]:
+        if len(recorded_ids) != 1 or recorded_ids[0] not in (image_id, *daemon_ids):
             _fail(
                 f"{path.name} records image id(s) {recorded_ids!r}, expected the "
                 f"scanned image config {image_id!r}"
+                + (f" or its manifest {list(daemon_ids)!r}" if daemon_ids else "")
             )
+
+
+def _hash_member(tar: tarfile.TarFile, name: str) -> str:
+    """sha256 of one archive member, streamed."""
+    handle = tar.extractfile(name)
+    if handle is None:
+        raise KeyError(name)
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _verified_layers(
+    tar: tarfile.TarFile, entry: dict, archive_name: str
+) -> List[str]:
+    """The ordered layer digests of the selected image, from the layer bytes.
+
+    Every layer member that manifest.json names must exist and is hashed once,
+    streaming. A layer stored under `blobs/sha256/<hex>` must hash to its own
+    name, so a corrupt or truncated archive is refused whichever image id form
+    is later accepted. Classic (non-OCI) archives name layers by directory
+    (`<id>/layer.tar`); those cannot be checked against a name, but must exist,
+    and their hash is what an OCI manifest would be compared with."""
+    members = set(tar.getnames())
+    hashed: Dict[str, str] = {}
+    layers: List[str] = []
+    for layer in entry.get("Layers") or []:
+        if not isinstance(layer, str) or layer not in members:
+            _fail(f"{archive_name} is missing the layer {layer!r} its manifest names")
+        if layer not in hashed:
+            try:
+                hashed[layer] = _hash_member(tar, layer)
+            except (tarfile.TarError, KeyError, OSError) as error:
+                _fail(f"{archive_name} layer {layer!r} is unreadable: {error}")
+        parts = layer.split("/")
+        if len(parts) == 3 and parts[0] == "blobs" and parts[1] == "sha256":
+            if hashed[layer] != f"sha256:{parts[2]}":
+                _fail(
+                    f"{archive_name} layer {layer!r} hashes to {hashed[layer]}, "
+                    "not its own name"
+                )
+        layers.append(hashed[layer])
+    return layers
+
+
+def _archive_manifest_digests(
+    archive_path: Path, config_digest: str, reference: str, layers: List[str]
+) -> Tuple[str, ...]:
+    """Digests of the image manifest, inside the archive, of the tagged image.
+
+    The scanner records the local image id the Docker daemon reports. With the
+    classic image store that is the config digest; with the containerd image
+    store (the amd64 hosted runner) it is the digest of the image manifest.
+    Both are properties of the same bytes, so the manifest digest is accepted
+    only when it is the hash of a manifest blob in this very archive that
+    describes the image `reference` selects in manifest.json: the same config
+    AND the same ordered layer blobs, and, where the layout names the image,
+    that name. A manifest of another image, one with the same config but other
+    layers, one named for another tag, or one claimed without its blob, is not
+    in the result."""
+    found: List[str] = []
+    try:
+        with tarfile.open(archive_path) as tar:
+            names = set(tar.getnames())
+            entries = json.loads(tar.extractfile("manifest.json").read())
+            if not isinstance(entries, list):
+                return ()
+            selected = [e for e in entries if reference in (e.get("RepoTags") or [])]
+            if len(selected) != 1:
+                return ()
+
+            def blob(digest: str) -> bytes:
+                algo, _, hexdigest = digest.partition(":")
+                member = f"blobs/{algo}/{hexdigest}"
+                if algo != "sha256" or member not in names:
+                    return b""
+                data = tar.extractfile(member).read()
+                if hashlib.sha256(data).hexdigest() != hexdigest:
+                    return b""
+                return data
+
+            def named_for_another_image(annotations: dict) -> bool:
+                tag = reference.rpartition(":")[2]
+                image_name = annotations.get("io.containerd.image.name")
+                ref_name = annotations.get("org.opencontainers.image.ref.name")
+                if image_name is not None and image_name != reference:
+                    return True
+                return ref_name is not None and ref_name not in (reference, tag)
+
+            if "index.json" not in names:
+                return ()
+            pending = [json.loads(tar.extractfile("index.json").read())]
+            visited = 0
+            while pending and visited < 64:
+                visited += 1
+                node = pending.pop()
+                for entry in node.get("manifests") or []:
+                    if named_for_another_image(entry.get("annotations") or {}):
+                        continue
+                    digest = entry.get("digest", "")
+                    data = blob(digest)
+                    if not data:
+                        continue
+                    child = json.loads(data)
+                    if child.get("manifests"):
+                        pending.append(child)
+                        continue
+                    if (child.get("config") or {}).get("digest") != config_digest:
+                        continue
+                    if [l.get("digest") for l in child.get("layers") or []] != layers:
+                        continue
+                    found.append(digest)
+    except (tarfile.TarError, KeyError, AttributeError, ValueError, OSError):
+        return ()
+    return tuple(sorted(set(found)))
 
 
 def _verify_platform_archive(
@@ -271,13 +389,14 @@ def _verify_platform_archive(
     local_reference: str,
     record_path: Path,
     archive_path: Path,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, Tuple[str, ...]]:
     """Join one platform's producer record to the archive that was scanned.
 
     The build leg writes the record next to the archive. Nothing in it is
     trusted: the archive is hashed here, and its own manifest and config are
     read, so a record or SBOM carried over from another image, platform or
-    build disagrees with the bytes. Returns (archive sha256 hex, config digest)."""
+    build disagrees with the bytes. Returns (archive sha256 hex, config digest,
+    manifest digests the daemon may report for the tagged image)."""
     record = _load_json(record_path, "platform record")
     if record.get("schema") != PLATFORM_RECORD_SCHEMA:
         _fail(f"{record_path.name} schema is {record.get('schema')!r}")
@@ -318,6 +437,7 @@ def _verify_platform_archive(
                 _fail(f"{archive_path.name} does not hold exactly one image")
             entry = manifest[0]
             config_bytes = tar.extractfile(entry["Config"]).read()
+            layers = _verified_layers(tar, entry, archive_path.name)
     except (tarfile.TarError, KeyError, AttributeError, ValueError, OSError) as error:
         _fail(f"{archive_path.name} is not a readable image archive: {error}")
 
@@ -338,7 +458,20 @@ def _verify_platform_archive(
             f"{archive_path.name} is {config.get('os')}/{config.get('architecture')}, "
             f"expected {PLATFORM_OS}/{arch}"
         )
-    return archive_sha, config_digest
+    manifest_digests = _archive_manifest_digests(
+        archive_path, config_digest, local_reference, layers
+    )
+    daemon_id = record.get("docker_image_id")
+    if not isinstance(daemon_id, str) or daemon_id not in (
+        config_digest,
+        *manifest_digests,
+    ):
+        _fail(
+            f"{record_path.name} docker_image_id {daemon_id!r} is missing, or is "
+            f"neither the config nor the manifest of the tagged image in "
+            f"{archive_path.name}"
+        )
+    return archive_sha, config_digest, manifest_digests
 
 
 def _parse_agent_manifest(path: Path, version: str) -> List[dict]:
@@ -479,7 +612,7 @@ def _platform_components(
                 f"{expected_reference!r}"
             )
 
-        archive_sha, image_id = _verify_platform_archive(
+        archive_sha, image_id, daemon_ids = _verify_platform_archive(
             name,
             arch,
             f"{repository}:{args.version}-{arch}",
@@ -499,7 +632,12 @@ def _platform_components(
 
         sbom_path = maps["--platform-sbom"][key]
         _verify_image_sbom(
-            Path(sbom_path), reference, args.sbom_spec_version, arch, image_id
+            Path(sbom_path),
+            reference,
+            args.sbom_spec_version,
+            arch,
+            image_id,
+            daemon_ids,
         )
         platforms.append(
             {

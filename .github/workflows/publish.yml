@@ -980,13 +980,27 @@ jobs:
               docker load --input "images/release-images-${VERSION}-${arch}/${short}-${arch}.tar"
             done
             # Refuse to continue unless every archive carried the exact
-            # reference, platform and image id the gate accepted.
+            # reference, platform and image config the gate accepted. The
+            # config is read back out of the loaded image: the daemon's own
+            # image id is a config digest with the classic image store and a
+            # manifest digest with the containerd one, so it cannot be
+            # compared across runners.
             for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
               ref="${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"
-              got="$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$ref")"
-              want="linux/${arch} $(awk -v p="$package" '$1 == p {print $2}' "scan-evidence/image-ids-${arch}-${VERSION}.txt")"
-              if [ "$got" != "$want" ]; then
-                echo "$ref is '$got', the gate accepted '$want'" >&2
+              got="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")"
+              if [ "$got" != "linux/${arch}" ]; then
+                echo "$ref is '$got', expected linux/${arch}" >&2
+                exit 1
+              fi
+              short="${package#praxis-}"
+              want="$(jq -r .config_digest "scan-evidence/producer-${short}-${arch}-${VERSION}.json")"
+              resaved="$(mktemp)"
+              docker save "$ref" -o "$resaved"
+              config="$(tar -xOf "$resaved" manifest.json | jq -r '.[0].Config')"
+              have="sha256:$(tar -xOf "$resaved" "$config" | sha256sum | cut -d' ' -f1)"
+              rm -f "$resaved"
+              if [ "$have" != "$want" ]; then
+                echo "$ref loaded with config $have, the gate accepted $want" >&2
                 exit 1
               fi
             done

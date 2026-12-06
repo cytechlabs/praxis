@@ -213,7 +213,15 @@ def test_promoted_images_are_the_gated_references():
     assert publish.index("sha256sum --check --strict") < publish.index(
         "docker load --input"
     )
-    assert "{{.Os}}/{{.Architecture}} {{.Id}}" in publish
+    # The daemon image id is a config digest or a manifest digest depending on
+    # the image store, so the check reads the config back out of the image.
+    assert (
+        "{{.Id}}"
+        not in publish.split("docker load --input", 1)[1].split(
+            "Promote the platform images", 1
+        )[0]
+    )
+    assert "docker save" in publish and "config_digest" in publish
     assert "the gate accepted" in publish
     assert 'ref="${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"' in publish
 
@@ -647,6 +655,8 @@ def _archive(
         "archive": archive.name,
         "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "config_digest": config_digest,
+        # The classic image store reports the config digest as the image id.
+        "docker_image_id": config_digest,
     }
     path = tmp_path / f"producer-{short}-{arch}.json"
     path.write_text(json.dumps(record), encoding="utf-8")
@@ -2653,3 +2663,554 @@ def test_a_paid_run_disables_the_build_record_and_summary_for_every_build_step()
         assert "env:" not in block  # job-level setting applies unchanged
     # No other job builds, so no other job can upload a record.
     assert text.count("docker/build-push-action@") == 3
+
+
+# ----------------------------------------- containerd image store (amd64 runner)
+
+
+def _oci_archive(
+    tmp_path: Path,
+    package: str,
+    arch: str,
+    config_digest_override: str = "",
+    layers: tuple = (b"layer-one", b"layer-two"),
+    manifest_layers: tuple = None,
+    annotations: dict = None,
+    set_record_id: bool = True,
+) -> str:
+    """Rewrite a leg archive the way `docker save` writes it with the containerd
+    image store: manifest.json naming ordered layer blobs, plus an OCI layout
+    whose manifest points at the same config and layers. Returns the digest of
+    the image manifest, which is what that store reports as the image id.
+    `manifest_layers` lets the OCI manifest disagree with manifest.json."""
+    short = package.removeprefix("praxis-")
+    archive = tmp_path / "images" / f"{short}-{arch}.tar"
+    members = {}
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            members[member.name] = tar.extractfile(member).read()
+    config_digest = (
+        config_digest_override
+        or "sha256:" + hashlib.sha256(members["config.json"]).hexdigest()
+    )
+
+    def blob_name(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    for data in tuple(layers) + tuple(manifest_layers or ()):
+        members[f"blobs/sha256/{blob_name(data)}"] = data
+    saved = json.loads(members["manifest.json"])
+    saved[0]["Layers"] = [f"blobs/sha256/{blob_name(d)}" for d in layers]
+    members["manifest.json"] = json.dumps(saved).encode()
+    manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": config_digest, "size": 1},
+            "layers": [
+                {"digest": f"sha256:{blob_name(d)}", "size": len(d)}
+                for d in (layers if manifest_layers is None else manifest_layers)
+            ],
+        }
+    ).encode()
+    digest = blob_name(manifest)
+    members[f"blobs/sha256/{digest}"] = manifest
+    descriptor = {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": f"sha256:{digest}",
+        "size": len(manifest),
+    }
+    if annotations:
+        descriptor["annotations"] = annotations
+    members["index.json"] = json.dumps(
+        {"schemaVersion": 2, "manifests": [descriptor]}
+    ).encode()
+    with tarfile.open(archive, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    record_path = tmp_path / f"producer-{short}-{arch}-1.0.0.json"
+    if not record_path.exists():
+        record_path = tmp_path / f"producer-{short}-{arch}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if set_record_id:
+        record["docker_image_id"] = f"sha256:{digest}"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    return f"sha256:{digest}"
+
+
+def _set_sbom_image_id(tmp_path: Path, short: str, arch: str, value: str) -> None:
+    path = tmp_path / f"sbom-{short}-{arch}-1.0.0.cdx.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"][0]["value"] = value
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def test_a_containerd_store_sbom_id_is_the_archives_own_manifest_digest(tmp_path):
+    """Hosted run 47633209176 (amd64): the scanner read the daemon id, which the
+    containerd store reports as the manifest digest, not the config digest."""
+    _leg_inputs(tmp_path, "amd64")
+    manifest = _oci_archive(tmp_path, "praxis-backend", "amd64")
+    _set_sbom_image_id(tmp_path, "backend", "amd64", manifest)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_classic_store_sbom_id_is_still_the_config_digest(tmp_path):
+    _leg_inputs(tmp_path, "arm64")
+    _oci_archive(tmp_path, "praxis-backend", "arm64")
+    result = _run_verify(tmp_path, "arm64")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_manifest_of_another_image_is_not_accepted(tmp_path):
+    """The identity gate is unchanged for mismatched bytes: a manifest digest is
+    accepted only when its blob is in this archive and points at its config."""
+    _leg_inputs(tmp_path, "amd64")
+    _oci_archive(tmp_path, "praxis-backend", "amd64")
+    other = _oci_archive(tmp_path, "praxis-frontend", "amd64")
+    _set_sbom_image_id(tmp_path, "backend", "amd64", other)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def test_a_manifest_naming_a_different_config_is_not_accepted(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    forged = _oci_archive(
+        tmp_path,
+        "praxis-backend",
+        "amd64",
+        config_digest_override="sha256:" + "5" * 64,
+        set_record_id=False,
+    )
+    _set_sbom_image_id(tmp_path, "backend", "amd64", forged)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def test_an_unrelated_digest_is_still_refused_on_an_oci_archive(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    _oci_archive(tmp_path, "praxis-backend", "amd64")
+    _set_sbom_image_id(tmp_path, "backend", "amd64", "sha256:" + "9" * 64)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def test_a_record_with_a_foreign_daemon_id_is_refused(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    _oci_archive(tmp_path, "praxis-backend", "amd64")
+    path = tmp_path / "producer-backend-amd64-1.0.0.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["docker_image_id"] = "sha256:" + "8" * 64
+    path.write_text(json.dumps(record), encoding="utf-8")
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "docker_image_id" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_the_index_accepts_the_manifest_id_in_both_modes_and_records_the_config(
+    tmp_path, mode
+):
+    args = _args_for(mode, tmp_path)
+    manifest = _oci_archive(tmp_path, "praxis-backend", "amd64")
+    sbom = tmp_path / "sbom-backend-amd64.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"][0]["value"] = manifest
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode == 0, result.stderr
+    index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
+    backend = next(c for c in index["components"] if c["name"] == BACKEND_PACKAGE)
+    amd64 = next(p for p in backend["platforms"] if p["architecture"] == "amd64")
+    # The index still binds the config digest, never the daemon's manifest id.
+    assert amd64["image_id"] == _config(BACKEND_PACKAGE, "amd64")[1]
+    assert amd64["image_id"] != manifest
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_the_index_refuses_another_images_manifest_id_in_both_modes(tmp_path, mode):
+    args = _args_for(mode, tmp_path)
+    _oci_archive(tmp_path, "praxis-backend", "amd64")
+    other = _oci_archive(tmp_path, "praxis-frontend", "amd64")
+    sbom = tmp_path / "sbom-backend-amd64.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"][0]["value"] = other
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def _set_record_id(tmp_path: Path, short: str, arch: str, value) -> None:
+    path = tmp_path / f"producer-{short}-{arch}-1.0.0.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if value is ...:
+        record.pop("docker_image_id", None)
+    else:
+        record["docker_image_id"] = value
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("value", [..., None, "", 7])
+def test_a_record_without_a_usable_daemon_id_is_refused(tmp_path, value):
+    """The producer id is required: absent, null, empty or not a string."""
+    _leg_inputs(tmp_path, "arm64")
+    _set_record_id(tmp_path, "backend", "arm64", value)
+    result = _run_verify(tmp_path, "arm64")
+    assert result.returncode != 0
+    assert "docker_image_id" in result.stderr
+
+
+@pytest.mark.parametrize("store", ["classic", "containerd"])
+def test_both_valid_daemon_id_forms_are_accepted(tmp_path, store):
+    _leg_inputs(tmp_path, "amd64")
+    manifest = _oci_archive(tmp_path, "praxis-backend", "amd64", set_record_id=False)
+    value = _config("praxis-backend", "amd64")[1] if store == "classic" else manifest
+    _set_record_id(tmp_path, "backend", "amd64", value)
+    _set_sbom_image_id(tmp_path, "backend", "amd64", value)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode == 0, result.stderr
+
+
+def test_same_config_with_different_layers_is_not_the_tagged_image(tmp_path):
+    """A manifest naming the scanned config but other layer blobs does not
+    describe the tagged image in manifest.json."""
+    _leg_inputs(tmp_path, "amd64")
+    forged = _oci_archive(
+        tmp_path,
+        "praxis-backend",
+        "amd64",
+        manifest_layers=(b"layer-one", b"something-else"),
+    )
+    _set_record_id(tmp_path, "backend", "amd64", forged)
+    _set_sbom_image_id(tmp_path, "backend", "amd64", forged)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "docker_image_id" in result.stderr
+
+
+def test_same_layers_in_another_order_is_not_the_tagged_image(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    forged = _oci_archive(
+        tmp_path,
+        "praxis-backend",
+        "amd64",
+        manifest_layers=(b"layer-two", b"layer-one"),
+    )
+    _set_record_id(tmp_path, "backend", "amd64", forged)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "docker_image_id" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "annotations",
+    [
+        {"io.containerd.image.name": f"{REGISTRY}/{OWNER}/praxis-frontend:1.0.0-amd64"},
+        {"org.opencontainers.image.ref.name": "1.0.0-arm64"},
+    ],
+)
+def test_a_manifest_named_for_an_unrelated_tag_is_refused(tmp_path, annotations):
+    _leg_inputs(tmp_path, "amd64")
+    forged = _oci_archive(tmp_path, "praxis-backend", "amd64", annotations=annotations)
+    _set_record_id(tmp_path, "backend", "amd64", forged)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "docker_image_id" in result.stderr
+
+
+def test_a_manifest_named_for_the_tagged_image_is_accepted(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    reference = f"{REGISTRY}/{OWNER}/praxis-backend:1.0.0-amd64"
+    manifest = _oci_archive(
+        tmp_path,
+        "praxis-backend",
+        "amd64",
+        annotations={
+            "io.containerd.image.name": reference,
+            "org.opencontainers.image.ref.name": "1.0.0-amd64",
+        },
+    )
+    _set_sbom_image_id(tmp_path, "backend", "amd64", manifest)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_tagged_entry_must_be_the_one_selected_in_manifest_json(tmp_path):
+    """Two tags in the archive: the manifest is bound to the entry selected by
+    the build reference, never to another entry's layers."""
+    _leg_inputs(tmp_path, "amd64")
+    manifest = _oci_archive(tmp_path, "praxis-backend", "amd64")
+    archive = tmp_path / "images" / "backend-amd64.tar"
+    members = {}
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            members[member.name] = tar.extractfile(member).read()
+    saved = json.loads(members["manifest.json"])
+    saved[0]["RepoTags"] = [f"{REGISTRY}/{OWNER}/praxis-backend:other"]
+    members["manifest.json"] = json.dumps(saved).encode()
+    with tarfile.open(archive, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    record = tmp_path / "producer-backend-amd64-1.0.0.json"
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    record.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "is not tagged" in result.stderr
+    assert manifest
+
+
+# ------------------------------- the publish job's reload check, actually run
+
+STUB_DOCKER = r"""#!/usr/bin/env bash
+# Controlled stand-in for the docker CLI: no daemon, no registry.
+set -euo pipefail
+case "$1 $2" in
+  "load --input") echo "load $3" >> "$STUB_DIR/calls"; exit 0 ;;
+esac
+if [ "$1 $2" = "image inspect" ]; then
+  fmt="$4"; ref="$5"
+  case "$fmt" in
+    *Os*) echo "linux/${ref##*-}" ;;
+    # What the daemon calls the image id differs by store; the check under
+    # test must not depend on it.
+    *Id*) if [ "$STUB_STORE" = containerd ]; then echo "sha256:$(printf 'f%.0s' $(seq 1 64))"; else echo "sha256:$(printf 'e%.0s' $(seq 1 64))"; fi ;;
+  esac
+  exit 0
+fi
+if [ "$1" = save ]; then
+  ref="$2"; out="$4"; key="$(printf '%s' "$ref" | tr '/:' '__')"
+  work="$(mktemp -d)"
+  cp "$STUB_DIR/config-$key.json" "$work/cfg.json"
+  printf '[{"Config":"cfg.json","RepoTags":["%s"],"Layers":[]}]' "$ref" > "$work/manifest.json"
+  tar -C "$work" -cf "$out" manifest.json cfg.json
+  exit 0
+fi
+echo "unexpected docker call: $*" >&2
+exit 99
+"""
+
+
+def _reload_script() -> str:
+    block = _step_block("publish", "Load the gated images")
+    body = block.split("run: |\n", 1)[1]
+    return "\n".join(
+        line[10:] if line.startswith(" " * 10) else line for line in body.splitlines()
+    )
+
+
+def _run_reload(tmp_path: Path, store: str, tamper: str = ""):
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    docker = stub / "docker"
+    docker.write_text(STUB_DOCKER, encoding="utf-8")
+    docker.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    evidence = tmp_path / "scan-evidence"
+    evidence.mkdir()
+    for short, package in zip(SHORT_NAMES, PACKAGES):
+        for arch in ARCHES:
+            body, digest = _config(package, arch)
+            reference = f"{REGISTRY}/{OWNER}/{package}:1.0.0-{arch}"
+            key = re.sub(r"[/:]", "_", reference)
+            loaded = body if f"{package}/{arch}" != tamper else body + b" "
+            (state / f"config-{key}.json").write_bytes(loaded)
+            (evidence / f"producer-{short}-{arch}-1.0.0.json").write_text(
+                json.dumps({"config_digest": digest}), encoding="utf-8"
+            )
+    script = tmp_path / "reload.sh"
+    script.write_text(_reload_script(), encoding="utf-8")
+    env = {
+        "PATH": f"{stub}:/usr/bin:/bin",
+        "STUB_DIR": str(state),
+        "STUB_STORE": store,
+        "VERSION": "1.0.0",
+        "REGISTRY": REGISTRY,
+        "OWNER": OWNER,
+        "BACKEND_PACKAGE": "praxis-backend",
+        "FRONTEND_PACKAGE": "praxis-frontend",
+        "OPENBAO_PACKAGE": "praxis-openbao",
+    }
+    return (
+        subprocess.run(
+            ["bash", str(script)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        ),
+        state,
+    )
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq, as the runner has")
+@pytest.mark.parametrize("store", ["classic", "containerd"])
+def test_the_reload_check_passes_on_a_matching_config_whatever_the_store_id(
+    tmp_path, store
+):
+    result, state = _run_reload(tmp_path, store)
+    assert result.returncode == 0, result.stderr
+    calls = (state / "calls").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == len(ARCHES) * len(PACKAGES)
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq, as the runner has")
+@pytest.mark.parametrize("store", ["classic", "containerd"])
+@pytest.mark.parametrize("tamper", ["praxis-backend/amd64", "praxis-openbao/arm64"])
+def test_the_reload_check_refuses_a_mismatching_config_before_promotion(
+    tmp_path, store, tamper
+):
+    result, _ = _run_reload(tmp_path, store, tamper=tamper)
+    assert result.returncode != 0
+    assert "the gate accepted" in result.stderr
+    assert "unexpected docker call" not in result.stderr
+    # Nothing after the reload is reached: the step is what stops promotion.
+    publish = _job_block("publish")
+    assert publish.index("Load the gated images") < publish.index(
+        "Promote the platform images"
+    )
+
+
+# ----------------------------------------------- layer members are hashed, always
+
+
+def _rewrite_archive(tmp_path: Path, short: str, arch: str, mutate) -> None:
+    archive = tmp_path / "images" / f"{short}-{arch}.tar"
+    members = {}
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            members[member.name] = tar.extractfile(member).read()
+    mutate(members)
+    with tarfile.open(archive, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    record = tmp_path / f"producer-{short}-{arch}-1.0.0.json"
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    record.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _layer_name(data: bytes) -> str:
+    return f"blobs/sha256/{hashlib.sha256(data).hexdigest()}"
+
+
+def _id_form(tmp_path: Path, form: str) -> None:
+    """Record and SBOM carry either the config digest (classic store) or the
+    manifest digest (containerd store)."""
+    manifest = _oci_archive(tmp_path, "praxis-backend", "amd64")
+    value = _config("praxis-backend", "amd64")[1] if form == "config" else manifest
+    _set_record_id(tmp_path, "backend", "amd64", value)
+    _set_sbom_image_id(tmp_path, "backend", "amd64", value)
+
+
+@pytest.mark.parametrize("form", ["config", "manifest"])
+def test_a_missing_layer_member_is_refused_for_both_id_forms(tmp_path, form):
+    _leg_inputs(tmp_path, "amd64")
+    _id_form(tmp_path, form)
+    _rewrite_archive(
+        tmp_path, "backend", "amd64", lambda m: m.pop(_layer_name(b"layer-two"))
+    )
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "missing the layer" in result.stderr
+
+
+@pytest.mark.parametrize("form", ["config", "manifest"])
+def test_a_layer_whose_bytes_do_not_match_its_name_is_refused(tmp_path, form):
+    _leg_inputs(tmp_path, "amd64")
+    _id_form(tmp_path, form)
+
+    def corrupt(members):
+        members[_layer_name(b"layer-one")] = b"layer-one but different"
+
+    _rewrite_archive(tmp_path, "backend", "amd64", corrupt)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "not its own name" in result.stderr
+
+
+@pytest.mark.parametrize("form", ["config", "manifest"])
+def test_intact_layers_are_accepted_for_both_id_forms(tmp_path, form):
+    _leg_inputs(tmp_path, "amd64")
+    _id_form(tmp_path, form)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode == 0, result.stderr
+
+
+def _classic_archive(tmp_path: Path, layer_bytes: bytes, present: bool) -> None:
+    """A genuine classic docker save: layers under <id>/layer.tar, no OCI
+    layout, the config digest as the image id."""
+
+    def classic(members):
+        saved = json.loads(members["manifest.json"])
+        saved[0]["Layers"] = ["abc123/layer.tar"]
+        members["manifest.json"] = json.dumps(saved).encode()
+        if present:
+            members["abc123/layer.tar"] = layer_bytes
+
+    _rewrite_archive(tmp_path, "backend", "amd64", classic)
+
+
+def test_a_classic_non_oci_archive_still_verifies(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    _classic_archive(tmp_path, b"any layer bytes", present=True)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_classic_archive_missing_its_layer_is_refused(tmp_path):
+    _leg_inputs(tmp_path, "amd64")
+    _classic_archive(tmp_path, b"", present=False)
+    result = _run_verify(tmp_path, "amd64")
+    assert result.returncode != 0
+    assert "missing the layer" in result.stderr
+
+
+def test_each_layer_is_hashed_once_per_verification(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bri", BUILD_INDEX)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _leg_inputs(tmp_path, "amd64")
+    _oci_archive(tmp_path, "praxis-backend", "amd64")
+
+    def repeat(members):
+        saved = json.loads(members["manifest.json"])
+        saved[0]["Layers"] = saved[0]["Layers"] + [saved[0]["Layers"][0]]
+        members["manifest.json"] = json.dumps(saved).encode()
+
+    _rewrite_archive(tmp_path, "backend", "amd64", repeat)
+    seen = []
+    real = module._hash_member
+    module._hash_member = lambda tar, name: (seen.append(name), real(tar, name))[1]
+    try:
+        # A repeated layer in the list is still one member, hashed once; the
+        # OCI manifest then disagrees with the list, which is refused after.
+        with pytest.raises(SystemExit):
+            module._verify_platform_archive(
+                "praxis-backend",
+                "amd64",
+                f"{REGISTRY}/{OWNER}/praxis-backend:1.0.0-amd64",
+                tmp_path / "producer-backend-amd64-1.0.0.json",
+                tmp_path / "images" / "backend-amd64.tar",
+            )
+    finally:
+        module._hash_member = real
+    assert sorted(seen) == sorted(set(seen))
+    assert len(seen) == 2
