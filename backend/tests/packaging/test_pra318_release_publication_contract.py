@@ -3214,3 +3214,160 @@ def test_each_layer_is_hashed_once_per_verification(tmp_path):
         module._hash_member = real
     assert sorted(seen) == sorted(set(seen))
     assert len(seen) == 2
+
+
+# ------------------------------------------- job scheduling across the needs chain
+
+# What GitHub does with a job `if` that has no status function: it adds
+# success(), and success() is false when any transitive ancestor was skipped.
+# The optional paid-pin job is skipped on every public run and is an ancestor of
+# build, so a job that relied on the implicit check was skipped (run
+# 47663449460: both builds passed, validation index skipped).
+_STATUS_FUNCTIONS = ("success()", "failure()", "always()", "cancelled()")
+_NEEDS = {
+    "paid-pin": ["verify"],
+    "build": ["verify", "paid-pin"],
+    "validation-index": ["verify", "build"],
+    "publish": ["verify", "build", "validation-index"],
+}
+
+
+def _job_condition(job: str) -> str:
+    header = _job_block(job).split("    steps:", 1)[0]
+    match = re.search(r"^    if: (.*?)(?=^    [a-z-]+:|\Z)", header, re.M | re.S)
+    assert match, f"{job} has no if"
+    text = " ".join(match.group(1).replace(">-", " ").split())
+    return text.removeprefix("${{").removesuffix("}}").strip()
+
+
+def _ancestors(job: str) -> set:
+    found, pending = set(), list(_NEEDS[job])
+    while pending:
+        parent = pending.pop()
+        if parent not in found:
+            found.add(parent)
+            pending += _NEEDS.get(parent, [])
+    return found
+
+
+def _would_run(job: str, results: dict, outputs: dict, cancelled: bool = False) -> bool:
+    condition = _job_condition(job)
+    explicit = any(fn in condition for fn in _STATUS_FUNCTIONS)
+    if not explicit:
+        # Implicit success(): every transitive ancestor must have succeeded.
+        if cancelled or any(results[a] != "success" for a in _ancestors(job)):
+            return False
+    expression = condition.replace("!cancelled()", "(not _cancelled)")
+    expression = re.sub(r"needs\.([a-z-]+)\.result", r"_r['\1']", expression)
+    expression = re.sub(r"needs\.verify\.outputs\.(\w+)", r"_o['\1']", expression)
+    expression = expression.replace("github.repository", "_repo")
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    return bool(
+        eval(  # noqa: S307 - a fixed, reviewed expression from this repository
+            expression,
+            {"__builtins__": {}},
+            {
+                "_r": results,
+                "_o": outputs,
+                "_cancelled": cancelled,
+                "_repo": "cytechlabs/praxis",
+            },
+        )
+    )
+
+
+def _scenario(publish: str, paid: str, **results):
+    base = {
+        "verify": "success",
+        "paid-pin": "success" if paid == "1" else "skipped",
+        "build": "success",
+        "validation-index": "success",
+    }
+    base.update(results)
+    outputs = {"publish": publish, "praxis_ee": paid}
+    return {
+        job: _would_run(job, base, outputs, base.pop("_cancelled", False))
+        for job in ("build", "validation-index", "publish")
+    }
+
+
+def test_a_public_dry_run_builds_and_validates_but_does_not_publish():
+    ran = _scenario("false", "0")
+    assert ran == {"build": True, "validation-index": True, "publish": False}
+
+
+def test_a_public_tag_runs_the_whole_chain_despite_the_skipped_paid_pin():
+    ran = _scenario("true", "0")
+    assert ran == {"build": True, "validation-index": True, "publish": True}
+
+
+@pytest.mark.parametrize("outcome", ["failure", "cancelled", "skipped"])
+def test_a_failed_or_missing_build_stops_everything_downstream(outcome):
+    for publish in ("false", "true"):
+        ran = _scenario(publish, "0", build=outcome, **{"validation-index": "skipped"})
+        assert ran["validation-index"] is False and ran["publish"] is False
+
+
+def test_a_failed_validation_index_blocks_publication():
+    ran = _scenario("true", "0", **{"validation-index": "failure"})
+    assert ran["publish"] is False
+
+
+def test_a_failed_verify_stops_everything():
+    ran = _scenario("true", "0", verify="failure")
+    assert ran == {"build": False, "validation-index": False, "publish": False}
+
+
+def test_a_cancelled_run_schedules_nothing_new():
+    for publish in ("false", "true"):
+        results = {
+            "verify": "success",
+            "paid-pin": "skipped",
+            "build": "success",
+            "validation-index": "success",
+        }
+        outputs = {"publish": publish, "praxis_ee": "0"}
+        for job in ("build", "validation-index", "publish"):
+            assert _would_run(job, results, outputs, cancelled=True) is False
+
+
+def test_a_paid_dry_run_builds_privately_and_runs_nothing_downstream():
+    ran = _scenario("false", "1")
+    assert ran == {"build": True, "validation-index": False, "publish": False}
+
+
+def test_a_paid_publication_never_reaches_publish():
+    """verify refuses it; even if it were let through, publish would not run."""
+    ran = _scenario("true", "1")
+    assert ran["publish"] is False and ran["validation-index"] is False
+
+
+def test_the_old_implicit_condition_would_have_skipped_the_public_dry_run():
+    """The model reproduces the hosted failure for the pre-fix predicate."""
+    results = {
+        "verify": "success",
+        "paid-pin": "skipped",
+        "build": "success",
+        "validation-index": "success",
+    }
+    old = "needs.verify.outputs.praxis_ee != '1'"
+    assert not any(fn in old for fn in _STATUS_FUNCTIONS)
+    assert any(results[a] != "success" for a in _ancestors("validation-index"))
+
+
+def test_every_job_that_follows_the_optional_pin_uses_explicit_status_checks():
+    for job in ("build", "validation-index", "publish"):
+        condition = _job_condition(job)
+        assert "!cancelled()" in condition, job
+        assert "needs.verify.result == 'success'" in condition, job
+    assert "needs.build.result == 'success'" in _job_condition("validation-index")
+    publish = _job_condition("publish")
+    for requirement in (
+        "needs.build.result == 'success'",
+        "needs.validation-index.result == 'success'",
+        "needs.verify.outputs.publish == 'true'",
+        "needs.verify.outputs.praxis_ee != '1'",
+        "github.repository == 'cytechlabs/praxis'",
+    ):
+        assert requirement in publish
+    assert " || " not in publish

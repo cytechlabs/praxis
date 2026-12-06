@@ -744,7 +744,14 @@ jobs:
     # A paid run uploads no archives, SBOMs or reports (see the build job), so
     # there is nothing here to re-read. Each build leg has already verified
     # its own archives, records and SBOMs.
-    if: ${{ needs.verify.outputs.praxis_ee != '1' }}
+    #
+    # An explicit status check, not the implicit success(): that one also
+    # skips a job whose transitive ancestor was skipped, and the optional
+    # paid-pin job (an ancestor through build) is skipped on every public run.
+    if: >-
+      ${{ !cancelled() && needs.verify.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.verify.outputs.praxis_ee != '1' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -842,10 +849,17 @@ jobs:
   publish:
     name: Promote images + release
     needs: [verify, build, validation-index]
+    # Explicit status checks for the same reason as validation-index: the
+    # implicit success() would skip a tag release too, because the optional
+    # paid-pin ancestor is skipped. Publication still needs every upstream to
+    # have succeeded, a publishing run, and an unpaid image.
     if: >-
+      ${{ !cancelled() && needs.verify.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.validation-index.result == 'success' &&
       needs.verify.outputs.publish == 'true' &&
       needs.verify.outputs.praxis_ee != '1' &&
-      github.repository == 'cytechlabs/praxis'
+      github.repository == 'cytechlabs/praxis' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the GitHub Release + upload assets
