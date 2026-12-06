@@ -19,11 +19,14 @@ They cover three things:
   inputs to confirm it fails instead of publishing a plausible-looking record.
 """
 
+import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -45,6 +48,9 @@ OPENBAO_PACKAGE = "praxis-openbao"
 PACKAGES = (BACKEND_PACKAGE, FRONTEND_PACKAGE, OPENBAO_PACKAGE)
 SHORT_NAMES = ("backend", "frontend", "openbao")
 COMPOSE_PROD = REPO_ROOT / "docker-compose.prod.yml"
+
+ARCHES = ("amd64", "arm64")
+PLATFORM_DIGESTS = {"amd64": "sha256:" + "c" * 64, "arm64": "sha256:" + "d" * 64}
 
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
@@ -125,7 +131,7 @@ def test_publish_workflow_exposes_a_dry_run_that_defaults_to_true():
 def test_validation_jobs_hold_read_only_tokens():
     """Everything up to the publish decision runs without write access, so a
     fault in the build or scan path cannot reach the registry."""
-    for job in ("verify", "build"):
+    for job in ("verify", "paid-pin", "build", "validation-index"):
         assert _permissions(_job_block(job)) == ["contents: read"], job
 
 
@@ -148,7 +154,8 @@ def test_publish_job_runs_no_dockerfile_build():
     assert "Dockerfile" not in publish
     # It promotes what the gate accepted instead.
     assert "docker load --input" in publish
-    assert "scripts/promote-release-images.sh" in publish
+    assert "scripts/promote-release-images.sh platform" in publish
+    assert "scripts/promote-release-images.sh index" in publish
 
 
 def test_only_the_build_job_builds_images():
@@ -160,37 +167,55 @@ def test_only_the_build_job_builds_images():
 
 def test_gate_scans_the_archive_that_is_promoted():
     """Scanning the archive, rather than a daemon image that merely shares a
-    tag with it, is what makes the gate a statement about the promoted bytes."""
+    tag with it, is what makes the gate a statement about the promoted bytes.
+    Every platform is archived, scanned and promoted as its own archive."""
     build = _job_block("build")
     publish = _job_block("publish")
+    assert 'docker save --output "images/${short}-${ARCH}.tar"' in build
+    assert 'docker load --input "images/release-images-${VERSION}-${arch}/' in publish
     for name in SHORT_NAMES:
-        archive = f"images/{name}.tar"
-        assert f"docker save --output {archive}" in build, archive
+        archive = f"images/{name}-${{{{ matrix.arch }}}}.tar"
         assert f"input: {archive}" in build, archive
-        assert f"docker load --input {archive}" in publish, archive
         # Uploaded for the publish job to consume.
         assert f"\n            {archive}\n" in build, archive
-        # The archive is saved before the gate runs against it.
-        assert build.index(f"docker save --output {archive}") < build.index(
-            f"input: {archive}"
-        )
+    assert build.index("docker save --output") < build.index("input: images/")
     # Every gate blocks on the same posture.
     assert build.count("severity: CRITICAL") == len(SHORT_NAMES)
     assert build.count("exit-code: '1'") == len(SHORT_NAMES)
     # And they are the artifact the publish job consumes.
-    assert "release-images-${{ needs.verify.outputs.version }}" in build
-    assert "release-images-${{ needs.verify.outputs.version }}" in _job_block("publish")
+    artifact = "release-images-${{ needs.verify.outputs.version }}-${{ matrix.arch }}"
+    assert artifact in build
+    assert "release-images-${{ needs.verify.outputs.version }}-*" in publish
+
+
+def test_the_build_matrix_runs_each_platform_on_a_native_runner():
+    """A platform image built by emulation would be a different artifact from
+    the one the architecture's own toolchain produces, and the scan would
+    describe the emulated one."""
+    build = _job_block("build")
+    assert "runs-on: ${{ matrix.runner }}" in build
+    assert "- arch: amd64\n            runner: ubuntu-latest" in build
+    assert "- arch: arm64\n            runner: ubuntu-24.04-arm" in build
+    assert "fail-fast: false" in build
+    assert "qemu" not in _workflow_text().lower()
+    # Each build targets its own platform and the runner is checked against it.
+    assert build.count("platforms: linux/${{ matrix.arch }}") == len(PACKAGES)
+    assert "this runner is $native, the leg builds $ARCH" in build
+    assert "docker image inspect --format '{{.Os}}/{{.Architecture}}'" in build
 
 
 def test_promoted_images_are_the_gated_references():
-    """The archive has to carry the exact references the gate accepted, and the
-    publish job refuses to continue if it does not."""
+    """Every archive has to carry the exact reference, platform and image id
+    the gate accepted, and the publish job refuses to continue if it does not.
+    It also proves the downloaded archives are the scanned bytes first."""
     publish = _job_block("publish")
-    assert "docker image inspect" in publish
-    for package in ("BACKEND_PACKAGE", "FRONTEND_PACKAGE", "OPENBAO_PACKAGE"):
-        assert (
-            '${REGISTRY}/${OWNER}/${%s}:${VERSION}" >/dev/null' % package in publish
-        ), package
+    assert "sha256sum --check --strict" in publish
+    assert publish.index("sha256sum --check --strict") < publish.index(
+        "docker load --input"
+    )
+    assert "{{.Os}}/{{.Architecture}} {{.Id}}" in publish
+    assert "the gate accepted" in publish
+    assert 'ref="${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"' in publish
 
 
 def test_digests_sbom_and_attestations_derive_from_the_promotion():
@@ -198,15 +223,20 @@ def test_digests_sbom_and_attestations_derive_from_the_promotion():
     the promotion produced, not to a tag that could be repointed."""
     publish = _job_block("publish")
     for step in SHORT_NAMES:
-        digest = f"steps.promote.outputs.{step}_digest"
-        # SBOM scanned by digest.
+        for arch in ARCHES:
+            digest = f"steps.platforms.outputs.{step}_{arch}_digest"
+            # SBOM scanned by platform digest.
+            assert (
+                "image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.%s_PACKAGE }}@${{ %s }}"
+                % (step.upper(), digest)
+                in publish
+            ), (step, arch)
+            # Attested by platform digest.
+            assert "subject-digest: ${{ %s }}" % digest in publish, (step, arch)
+        # The index is attested and recorded by its own digest.
         assert (
-            "image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.%s_PACKAGE }}@${{ %s }}"
-            % (step.upper(), digest)
-            in publish
+            "subject-digest: ${{ steps.promote.outputs.%s_digest }}" % step in publish
         ), step
-        # Attested by digest.
-        assert "subject-digest: ${{ %s }}" % digest in publish, step
         # Recorded in the index by digest.
         assert "_DIGEST}" in publish
 
@@ -224,6 +254,8 @@ def test_backend_variant_is_decided_once_and_gated():
     assert "if: ${{ needs.verify.outputs.praxis_ee == '1' }}" in build
     # No variant decision survives in the publish job.
     assert "PRAXIS_EE" not in _job_block("publish")
+    # Each platform leg builds the same variant.
+    assert "PRAXIS_EE" not in _job_block("validation-index")
 
 
 def test_publish_job_holds_only_release_registry_and_attestation_permissions():
@@ -334,14 +366,15 @@ def test_release_artifacts_are_bound_to_the_verified_commit():
         assert "expected the verified commit" in body, job
 
 
-def test_paid_capability_token_is_referenced_once_where_the_image_is_built():
-    """The wheel is fetched in the job that builds the image that gets scanned
-    and promoted, and only when a paid build was requested. A second reference
-    anywhere would mean a second chance to build an unscanned variant."""
+def test_paid_capability_token_is_referenced_only_where_the_wheel_is_fetched():
+    """The wheel is fetched twice: once by the pin job that checks the paid
+    release, and by each leg that builds from it. Never by the publish job."""
     text = _workflow_text()
-    assert text.count("PRAXIS_EE_DEPLOY_TOKEN") == 1
+    assert text.count("PRAXIS_EE_DEPLOY_TOKEN") == 2
     assert "PRAXIS_EE_DEPLOY_TOKEN" in _job_block("build")
+    assert "PRAXIS_EE_DEPLOY_TOKEN" in _job_block("paid-pin")
     assert "PRAXIS_EE_DEPLOY_TOKEN" not in _job_block("publish")
+    assert "PRAXIS_EE" not in _job_block("validation-index")
 
 
 def test_paid_capability_wheel_is_fetched_only_when_requested():
@@ -353,6 +386,31 @@ def test_paid_capability_wheel_is_fetched_only_when_requested():
         "if: ${{ needs.verify.outputs.praxis_ee == '1' }}" in fetch.split("run:", 1)[0]
     )
     assert "deploy token is not configured" in build
+
+
+def test_paid_capability_wheel_is_selected_per_platform_by_the_helper():
+    """Each platform leg bundles the one wheel it can install, chosen by
+    ``scripts/select-paid-wheel.py`` (covered in test_pra471_paid_wheel_selection),
+    instead of whatever the paid release happens to contain."""
+    build = _job_block("build")
+    fetch = build.split("Fetch paid capability wheel", 1)[1].split("- name:", 1)[0]
+    assert "scripts/select-paid-wheel.py" in fetch
+    assert fetch.index("gh release download") < fetch.index("select-paid-wheel.py")
+
+
+def test_each_built_image_is_smoked_on_its_own_platform_before_archiving():
+    build = _job_block("build")
+    smoke = build.split("Smoke each built image on its own platform", 1)[1].split(
+        "- name:", 1
+    )[0]
+    for package in ("BACKEND_PACKAGE", "FRONTEND_PACKAGE", "OPENBAO_PACKAGE"):
+        assert f"${{{package}}}" in smoke, package
+    assert "platform.machine()" in smoke
+    assert "process.arch" in smoke
+    assert "bao version" in smoke
+    assert build.index("Smoke each built image on its own platform") < build.index(
+        "Archive the built images"
+    )
 
 
 def test_paid_capability_secret_is_never_a_build_argument():
@@ -386,15 +444,39 @@ def test_production_deployment_pulls_the_published_packages():
 
 
 def test_every_image_is_described_and_gated_in_a_dry_run():
-    """The read-only run must exercise the runtime exactly like the other
-    images: built, archived, scanned, described by an SBOM, and indexed."""
+    """The read-only run must exercise every image on every platform exactly
+    like a publication: built, archived, scanned, described by an SBOM, and
+    indexed, with no registry write."""
     build = _job_block("build")
+    index = _job_block("validation-index")
     for name in SHORT_NAMES:
         package = f"{name.upper()}_PACKAGE"
-        assert f"output: sbom-{name}-" in build, name
-        assert f'--image-ref "${{{package}}}=' in build, name
-        assert f'--image-sbom "${{{package}}}=sbom-{name}-' in build, name
+        assert f"output: sbom-{name}-${{{{ matrix.arch }}}}-" in build, name
+        assert f'--image-ref "${{{package}}}=' in index, name
+        for arch in ARCHES:
+            assert f'--platform-ref "${{{package}}}/{arch}=' in index, (name, arch)
+            assert (
+                f'--platform-sbom "${{{package}}}/{arch}=sbom-{name}-{arch}-' in index
+            ), (name, arch)
+            assert f'--platform-record "${{{package}}}/{arch}=' in index
+            assert f'--platform-archive "${{{package}}}/{arch}=' in index
     assert "file: ./vault/Dockerfile.openbao-runtime" in build
+    # Nothing in the read-only path can write to the registry.
+    for job in (build, index):
+        assert "docker push" not in job
+        assert "promote-release-images" not in job
+        assert "push: true" not in job
+    assert "--mode validate" in index
+
+
+def test_the_validation_index_reads_the_evidence_of_both_platform_legs():
+    index = _job_block("validation-index")
+    assert "needs: [verify, build]" in index
+    assert "release-validation-${{ needs.verify.outputs.version }}-*" in index
+    assert "release-scan-evidence-${{ needs.verify.outputs.version }}-*" in index
+    assert "merge-multiple: true" in index
+    # Publication waits for the index to validate.
+    assert "needs: [verify, build, validation-index]" in _job_block("publish")
 
 
 def test_publish_job_checks_promotes_and_releases_every_image():
@@ -403,14 +485,23 @@ def test_publish_job_checks_promotes_and_releases_every_image():
         'for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do'
         in publish
     )
-    assert publish.count("scripts/promote-release-images.sh") == len(PACKAGES)
+    # Each platform tag and the index tag are checked, and pushed once each.
+    assert (
+        'scripts/check-release-absence.sh image "${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"'
+        in publish
+    )
+    assert publish.count("scripts/promote-release-images.sh platform") == 1
+    assert publish.count("scripts/promote-release-images.sh index") == len(PACKAGES)
     released = publish.split("files: |", 1)[1]
+    assert 'echo "${short}_${arch}_digest=$digest"' in publish
     for name in SHORT_NAMES:
         package = f"{name.upper()}_PACKAGE"
         assert f'echo "{name}_digest=${name}_digest"' in publish, name
         assert f'--image-digest "${{{package}}}=' in publish, name
         assert f'--image-tags "${{{package}}}=' in publish, name
-        assert f"sbom-{name}-" in released, name
+        for arch in ARCHES:
+            assert f'--platform-digest "${{{package}}}/{arch}=' in publish, (name, arch)
+            assert f"sbom-{name}-{arch}-" in released, (name, arch)
 
 
 def test_moving_tags_are_limited_to_stable_releases():
@@ -426,21 +517,26 @@ def test_moving_tags_are_limited_to_stable_releases():
 
 def test_sboms_are_generated_from_the_published_digest():
     """A tag can be repointed between the push and the scan; a digest cannot.
-    The published SBOM has to describe the bytes that were pushed."""
+    The published SBOM has to describe the bytes that were pushed, per
+    platform."""
     publish = _job_block("publish")
     for step in SHORT_NAMES:
-        expected = (
-            "image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/"
-            "${{ env.%s_PACKAGE }}@${{ steps.promote.outputs.%s_digest }}"
-            % (step.upper(), step)
-        )
-        assert expected in publish, step
+        for arch in ARCHES:
+            expected = (
+                "image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/"
+                "${{ env.%s_PACKAGE }}@${{ steps.platforms.outputs.%s_%s_digest }}"
+                % (step.upper(), step, arch)
+            )
+            assert expected in publish, (step, arch)
 
 
 def test_publish_job_attests_provenance_and_sbom_for_every_image():
+    """Provenance covers each platform image and the index; the SBOM covers
+    each platform image, which is what each SBOM describes."""
     publish = _job_block("publish")
-    assert publish.count("actions/attest@") == 2 * len(PACKAGES)
-    assert publish.count("push-to-registry: true") == 2 * len(PACKAGES)
+    per_image = 3 + 2
+    assert publish.count("actions/attest@") == per_image * len(PACKAGES)
+    assert publish.count("push-to-registry: true") == per_image * len(PACKAGES)
 
 
 def test_attestations_use_one_maintained_action_in_both_modes():
@@ -452,18 +548,22 @@ def test_attestations_use_one_maintained_action_in_both_modes():
     assert "actions/attest-build-provenance@" not in text
 
     for step in SHORT_NAMES:
-        provenance = text.split(f"Attest {step} provenance", 1)[1].split("- name:", 1)[
-            0
-        ]
-        assert "actions/attest@" in provenance
-        assert "sbom-path" not in provenance, "provenance mode must not pass an SBOM"
-        assert (
-            "predicate" not in provenance
-        ), "provenance mode must not pass a predicate"
+        for label in [*ARCHES, "index"]:
+            provenance = text.split(f"Attest {step} {label} provenance", 1)[1].split(
+                "- name:", 1
+            )[0]
+            assert "actions/attest@" in provenance
+            assert (
+                "sbom-path" not in provenance
+            ), "provenance mode must not pass an SBOM"
+            assert (
+                "predicate" not in provenance
+            ), "provenance mode must not pass a predicate"
 
-        sbom = text.split(f"Attest {step} SBOM", 1)[1].split("- name:", 1)[0]
-        assert "actions/attest@" in sbom
-        assert f"sbom-path: sbom-{step}-" in sbom
+        for arch in ARCHES:
+            sbom = text.split(f"Attest {step} {arch} SBOM", 1)[1].split("- name:", 1)[0]
+            assert "actions/attest@" in sbom
+            assert f"sbom-path: sbom-{step}-{arch}-" in sbom
 
 
 def test_agent_release_is_consumed_not_rebuilt():
@@ -488,6 +588,10 @@ def test_readiness_check_requires_the_release_publication_surface():
     assert "scripts/check-release-absence.sh" in text
     assert "scripts/check-tag-commit.sh" in text
     assert "scripts/promote-release-images.sh" in text
+    # Every image the workflow builds has its Dockerfile checked.
+    assert "backend/Dockerfile.prod" in text
+    assert "frontend-next/Dockerfile.prod" in text
+    assert "vault/Dockerfile.openbao-runtime" in text
     assert ".github/workflows/publish.yml" in text
 
 
@@ -502,12 +606,62 @@ def test_publish_workflow_runs_the_readiness_check_before_building():
 # --------------------------------------------------------------- release index
 
 
-def _sbom(reference: str, spec_version: str = SPEC_VERSION) -> dict:
+def _config(package: str, arch: str) -> tuple:
+    """The image config bytes of a synthetic image and their digest."""
+    body = json.dumps({"os": "linux", "architecture": arch, "image": package})
+    return body.encode(), "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+
+
+def _archive(
+    tmp_path: Path,
+    package: str,
+    arch: str,
+    version: str = "1.0.0",
+    config_arch: str = "",
+    tag_package: str = "",
+) -> tuple:
+    """A docker-save style archive and its producer record, as the build leg
+    writes them. Returns (archive path, record path, record dict)."""
+    short = package.removeprefix("praxis-")
+    reference = f"{REGISTRY}/{OWNER}/{tag_package or package}:{version}-{arch}"
+    config, config_digest = _config(package, config_arch or arch)
+    if config_arch:
+        config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+    manifest = json.dumps(
+        [{"Config": "config.json", "RepoTags": [reference], "Layers": []}]
+    ).encode()
+    images = tmp_path / "images"
+    images.mkdir(exist_ok=True)
+    archive = images / f"{short}-{arch}.tar"
+    with tarfile.open(archive, "w") as tar:
+        for name, data in (("manifest.json", manifest), ("config.json", config)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    record = {
+        "schema": "praxis.platform-record/1",
+        "image": package,
+        "os": "linux",
+        "architecture": arch,
+        "reference": f"{REGISTRY}/{OWNER}/{package}:{version}-{arch}",
+        "archive": archive.name,
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "config_digest": config_digest,
+    }
+    path = tmp_path / f"producer-{short}-{arch}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return archive, path, record
+
+
+def _sbom(
+    reference: str, spec_version: str = SPEC_VERSION, arch: str = "amd64"
+) -> dict:
     """A CycloneDX document shaped like the scanner's image output."""
     repository, _, digest = reference.partition("@")
     purl = f"pkg:oci/{repository.rsplit('/', 1)[-1]}@{digest or 'sha256:0'}"
     if digest:
-        purl += f"?arch=amd64&repository_url={repository.replace('/', '%2F')}"
+        purl += f"?arch={arch}&repository_url={repository.replace('/', '%2F')}"
+    package = repository.rsplit("/", 1)[-1].split(":", 1)[0]
     return {
         "bomFormat": "CycloneDX",
         "specVersion": spec_version,
@@ -517,6 +671,13 @@ def _sbom(reference: str, spec_version: str = SPEC_VERSION) -> dict:
                 "type": "container",
                 "name": reference,
                 "purl": purl,
+                # The scanner records the config digest of the image it read.
+                "properties": [
+                    {
+                        "name": "aquasecurity:trivy:ImageID",
+                        "value": _config(package, arch)[1],
+                    }
+                ],
             }
         },
         "components": [],
@@ -578,12 +739,13 @@ def _publish_args(
         f"v{version}",
         "--commit",
         COMMIT,
-        "--attestations",
+        "--index-attestations",
+        "provenance",
+        "--platform-attestations",
         "provenance,sbom",
     ]
     for name, package in zip(SHORT_NAMES, PACKAGES):
         reference = f"{REGISTRY}/{OWNER}/{package}@{digest}"
-        sbom = _write_sbom(tmp_path, f"sbom-{name}.cdx.json", _sbom(reference))
         args += [
             "--image-ref",
             f"{package}={reference}",
@@ -591,9 +753,18 @@ def _publish_args(
             f"{package}={digest}",
             "--image-tags",
             f"{package}={version},latest",
-            "--image-sbom",
-            f"{package}={sbom}",
         ]
+        for arch in ARCHES:
+            platform_digest = PLATFORM_DIGESTS[arch]
+            platform_reference = f"{REGISTRY}/{OWNER}/{package}@{platform_digest}"
+            sbom = _write_sbom(
+                tmp_path,
+                f"sbom-{name}-{arch}.cdx.json",
+                _sbom(platform_reference, arch=arch),
+            )
+            args += _platform_flags(
+                tmp_path, package, arch, platform_reference, sbom, platform_digest
+            )
     if agent:
         base_version = version.split("-")[0]
         args += [
@@ -604,6 +775,32 @@ def _publish_args(
             "--agent-checksums",
             str(_agent_manifest(tmp_path, version=f"v{base_version}")),
         ]
+    return args
+
+
+def _platform_flags(
+    tmp_path: Path,
+    package: str,
+    arch: str,
+    reference: str,
+    sbom: Path,
+    digest: str = "",
+    version: str = "1.0.0",
+) -> list:
+    key = f"{package}/{arch}"
+    archive, record, _ = _archive(tmp_path, package, arch, version)
+    args = [
+        "--platform-ref",
+        f"{key}={reference}",
+        "--platform-sbom",
+        f"{key}={sbom}",
+        "--platform-record",
+        f"{key}={record}",
+        "--platform-archive",
+        f"{key}={archive}",
+    ]
+    if digest:
+        args += ["--platform-digest", f"{key}={digest}"]
     return args
 
 
@@ -641,12 +838,34 @@ def test_index_records_published_images_by_digest(tmp_path):
     for image in images.values():
         assert image["digest"] == DIGEST
         assert image["pull_by_digest"] == f"{image['repository']}@{DIGEST}"
-        assert image["attestations"] == ["provenance", "sbom"]
-        assert image["sbom"]["spec_version"] == SPEC_VERSION
+        # Provenance is attested on the index; the SBOM only on each platform
+        # image, so the record must not claim an index SBOM attestation.
+        assert image["attestations"] == ["provenance"]
+        assert "sbom" not in image, "the SBOM is described per platform"
+        platforms = {p["architecture"]: p for p in image["platforms"]}
+        assert set(platforms) == set(ARCHES)
+        for arch, platform in platforms.items():
+            assert platform["os"] == "linux"
+            assert platform["attestations"] == ["provenance", "sbom"]
+            assert platform["digest"] == PLATFORM_DIGESTS[arch]
+            assert platform["digest"] != image["digest"]
+            assert platform["pull_by_digest"] == (
+                f"{image['repository']}@{PLATFORM_DIGESTS[arch]}"
+            )
+            _, _, record = _archive(tmp_path, image["name"], arch)
+            assert platform["scanned_archive_sha256"] == record["archive_sha256"]
+            assert platform["image_id"] == record["config_digest"]
+            assert platform["sbom"]["spec_version"] == SPEC_VERSION
+            assert platform["sbom"]["file"] == (
+                f"sbom-{image['name'].removeprefix('praxis-')}-{arch}.cdx.json"
+            )
+    assert index["schema"] == "praxis.release-index/2"
 
     markdown = (tmp_path / "release-index.md").read_text(encoding="utf-8")
     assert DIGEST in markdown
     assert f"docker pull {REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{DIGEST}" in markdown
+    for arch in ARCHES:
+        assert f"`{BACKEND_PACKAGE}` linux/{arch}" in markdown
 
 
 def test_index_rejects_a_tag_that_disagrees_with_the_version(tmp_path):
@@ -681,7 +900,7 @@ def test_index_rejects_an_sbom_generated_from_a_different_image(tmp_path):
     like this release's, would be attached and attested as authoritative."""
     args = _publish_args(tmp_path)
     stale = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{OTHER_DIGEST}"
-    _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(stale))
+    _write_sbom(tmp_path, "sbom-backend-amd64.cdx.json", _sbom(stale))
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
     assert "expected the published image" in result.stderr
@@ -691,12 +910,13 @@ def test_index_rejects_an_sbom_whose_identifiers_disagree_with_its_name(tmp_path
     """A document can name the right image while its purl still points at the
     build it was actually generated from."""
     args = _publish_args(tmp_path)
-    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{DIGEST}"
+    digest = PLATFORM_DIGESTS["amd64"]
+    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{digest}"
     document = _sbom(reference)
     document["metadata"]["component"]["purl"] = document["metadata"]["component"][
         "purl"
-    ].replace(DIGEST, OTHER_DIGEST)
-    _write_sbom(tmp_path, "sbom-backend.cdx.json", document)
+    ].replace(digest, OTHER_DIGEST)
+    _write_sbom(tmp_path, "sbom-backend-amd64.cdx.json", document)
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
     assert "purl reports" in result.stderr
@@ -706,8 +926,10 @@ def test_index_rejects_an_sbom_at_the_wrong_spec_version(tmp_path):
     """The release record states a spec version. A generator change that moved
     it must fail the release rather than make the record wrong."""
     args = _publish_args(tmp_path)
-    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{DIGEST}"
-    _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference, spec_version="1.4"))
+    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{PLATFORM_DIGESTS['amd64']}"
+    _write_sbom(
+        tmp_path, "sbom-backend-amd64.cdx.json", _sbom(reference, spec_version="1.4")
+    )
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
     assert "specVersion" in result.stderr
@@ -715,7 +937,7 @@ def test_index_rejects_an_sbom_at_the_wrong_spec_version(tmp_path):
 
 def test_index_rejects_a_missing_sbom(tmp_path):
     args = _publish_args(tmp_path)
-    (tmp_path / "sbom-frontend.cdx.json").unlink()
+    (tmp_path / "sbom-frontend-arm64.cdx.json").unlink()
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
     assert "does not exist" in result.stderr
@@ -724,20 +946,20 @@ def test_index_rejects_a_missing_sbom(tmp_path):
 def test_index_rejects_an_image_with_no_sbom_at_all(tmp_path):
     args = _publish_args(tmp_path)
     index = args.index(
-        f"{FRONTEND_PACKAGE}=" + str(tmp_path / "sbom-frontend.cdx.json")
+        f"{FRONTEND_PACKAGE}/arm64=" + str(tmp_path / "sbom-frontend-arm64.cdx.json")
     )
     del args[index - 1 : index + 1]
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
-    assert "every published image ships an SBOM" in result.stderr
+    assert f"{FRONTEND_PACKAGE} has no --platform-sbom for linux/arm64" in result.stderr
 
 
 def _without_image(args: list, package: str) -> list:
     kept = list(args)
     for index in range(len(kept) - 1, 0, -1):
-        if kept[index].startswith(f"{package}=") and kept[index - 1].startswith(
-            "--image-"
-        ):
+        if kept[index].startswith((f"{package}=", f"{package}/")) and kept[
+            index - 1
+        ].startswith(("--image-", "--platform-")):
             del kept[index - 1 : index + 1]
     return kept
 
@@ -751,17 +973,18 @@ def test_index_rejects_a_release_that_omits_a_product_image(tmp_path, package):
 
 
 def _validation_images(tmp_path: Path, version: str = "1.0.0") -> list:
-    """``--image-ref`` and ``--image-sbom`` for every image of a dry run."""
+    """The image and platform flags for every image of a dry run."""
     args = []
     for name, package in zip(SHORT_NAMES, PACKAGES):
-        reference = f"{REGISTRY}/{OWNER}/{package}:{version}"
-        sbom = _write_sbom(tmp_path, f"sbom-{name}.cdx.json", _sbom(reference))
-        args += [
-            "--image-ref",
-            f"{package}={reference}",
-            "--image-sbom",
-            f"{package}={sbom}",
-        ]
+        args += ["--image-ref", f"{package}={REGISTRY}/{OWNER}/{package}:{version}"]
+        for arch in ARCHES:
+            reference = f"{REGISTRY}/{OWNER}/{package}:{version}-{arch}"
+            sbom = _write_sbom(
+                tmp_path,
+                f"sbom-{name}-{arch}.cdx.json",
+                _sbom(reference, arch=arch),
+            )
+            args += _platform_flags(tmp_path, package, arch, reference, sbom)
     return args
 
 
@@ -774,13 +997,42 @@ def test_index_rejects_tags_that_omit_the_release_version(tmp_path):
     assert "does not include the release version" in result.stderr
 
 
-def test_index_requires_attestations_when_publishing(tmp_path):
+@pytest.mark.parametrize("flag", ["--index-attestations", "--platform-attestations"])
+def test_index_requires_attestations_when_publishing(tmp_path, flag):
     args = _publish_args(tmp_path)
-    index = args.index("--attestations")
+    index = args.index(flag)
     del args[index : index + 2]
     result = _run_index(tmp_path, *args)
     assert result.returncode != 0
-    assert "attestations is required" in result.stderr
+    assert f"{flag} is required" in result.stderr
+
+
+def test_verification_guide_separates_index_and_platform_attestations(tmp_path):
+    """The guide must not tell a consumer to expect an SBOM attestation on the
+    index digest, because none is issued there."""
+    result = _run_index(tmp_path, *_publish_args(tmp_path))
+    assert result.returncode == 0, result.stderr
+    guide = (tmp_path / "release-index.md").read_text(encoding="utf-8")
+    section = guide.split("### Verifying an image", 1)[1].split("### Fleet agent", 1)[0]
+    provenance = "--predicate-type https://slsa.dev/provenance/v1"
+    cyclonedx = "--predicate-type https://cyclonedx.org/bom"
+    commands = re.findall(
+        r"gh attestation verify oci://(\S+) \\\n\s+--repo \S+ (--predicate-type \S+)",
+        section,
+    )
+    index_commands = {
+        (ref, flag) for ref, flag in commands if ref.endswith(f"@{DIGEST}")
+    }
+    # One provenance command per index digest, and never an SBOM one.
+    assert index_commands
+    assert {flag for _, flag in index_commands} == {provenance}
+    for arch in ARCHES:
+        digest = PLATFORM_DIGESTS[arch]
+        for package in PACKAGES:
+            ref = f"{REGISTRY}/{OWNER}/{package}@{digest}"
+            assert (ref, provenance) in commands, (package, arch)
+            assert (ref, cyclonedx) in commands, (package, arch)
+    assert "no SBOM of its own" in section
 
 
 def _validate(tmp_path: Path, images: list):
@@ -799,20 +1051,24 @@ def _validate(tmp_path: Path, images: list):
 
 
 def _swap_values(args: list, first: str, second: str) -> list:
-    """Exchange the reference and the SBOM recorded under two image names, so
+    """Exchange the references and SBOMs recorded under two image names, so
     each pair stays internally consistent: the SBOM still names its reference."""
     swapped = list(args)
-    for flag in ("--image-ref", "--image-sbom"):
-        positions = {
-            args[i + 1].split("=", 1)[0]: i + 1
-            for i in range(len(args) - 1)
-            if args[i] == flag
-        }
-        a, b = positions[first], positions[second]
-        value_a = args[a].split("=", 1)[1]
-        value_b = args[b].split("=", 1)[1]
-        swapped[a] = f"{first}={value_b}"
-        swapped[b] = f"{second}={value_a}"
+    suffixes = [""] + [f"/{arch}" for arch in ARCHES]
+    for flag in ("--image-ref", "--platform-ref", "--platform-sbom"):
+        for suffix in suffixes:
+            positions = {
+                args[i + 1].split("=", 1)[0]: i + 1
+                for i in range(len(args) - 1)
+                if args[i] == flag
+            }
+            if f"{first}{suffix}" not in positions:
+                continue
+            a, b = positions[f"{first}{suffix}"], positions[f"{second}{suffix}"]
+            value_a = args[a].split("=", 1)[1]
+            value_b = args[b].split("=", 1)[1]
+            swapped[a] = f"{first}{suffix}={value_b}"
+            swapped[b] = f"{second}{suffix}={value_a}"
     return swapped
 
 
@@ -858,26 +1114,16 @@ def test_validation_index_rejects_a_reference_that_is_not_the_exact_image(
     args = _validation_images(tmp_path)
     for i, value in enumerate(args):
         if value.startswith(f"{BACKEND_PACKAGE}=") and args[i - 1] == "--image-ref":
-            reference = mutate(value.split("=", 1)[1])
-            args[i] = f"{BACKEND_PACKAGE}={reference}"
-            sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference))
-            args[
-                args.index(f"{BACKEND_PACKAGE}={tmp_path / 'sbom-backend.cdx.json'}")
-            ] = f"{BACKEND_PACKAGE}={sbom}"
+            args[i] = f"{BACKEND_PACKAGE}={mutate(value.split('=', 1)[1])}"
     result = _validate(tmp_path, args)
     assert result.returncode != 0
     assert "expected" in result.stderr
 
 
 def test_validation_index_rejects_an_image_the_product_does_not_ship(tmp_path):
-    sbom = _write_sbom(
-        tmp_path, "sbom-extra.cdx.json", _sbom(f"{REGISTRY}/{OWNER}/praxis-extra:1.0.0")
-    )
     args = _validation_images(tmp_path) + [
         "--image-ref",
         f"praxis-extra={REGISTRY}/{OWNER}/praxis-extra:1.0.0",
-        "--image-sbom",
-        f"praxis-extra={sbom}",
     ]
     result = _validate(tmp_path, args)
     assert result.returncode != 0
@@ -913,20 +1159,23 @@ def test_published_index_rejects_a_reference_from_another_owner(tmp_path):
 
 def test_every_image_has_a_persistent_high_report_beside_the_critical_gate():
     """The gate blocks on CRITICAL; the report records HIGH and CRITICAL,
-    including unfixed findings, as a file, and never blocks."""
+    including unfixed findings, as a file, and never blocks. Each platform leg
+    produces its own."""
     build = _job_block("build")
+    arch = "${{ matrix.arch }}"
+    version = "${{ needs.verify.outputs.version }}"
     for name in SHORT_NAMES:
-        report = f"scan-evidence/trivy-report-{name}-${{{{ needs.verify.outputs.version }}}}.json"
+        report = f"scan-evidence/trivy-report-{name}-{arch}-{version}.json"
         start = build.index(f"output: {report}")
         step = build[build.rindex("      - name:", 0, start) : start + 400]
-        assert f"input: images/{name}.tar" in step
+        assert f"input: images/{name}-{arch}.tar" in step
         assert "format: json" in step
         assert "severity: HIGH,CRITICAL" in step
         assert "exit-code: '0'" in step
         assert "ignore-unfixed: false" in step
         # Written next to the gate's own output, and before the gate runs, so a
         # failing gate still leaves the report behind.
-        gate = f"output: scan-evidence/trivy-gate-{name}-${{{{ needs.verify.outputs.version }}}}.txt"
+        gate = f"output: scan-evidence/trivy-gate-{name}-{arch}-{version}.txt"
         assert gate in build, name
         assert start < build.index(gate)
     assert build.count("severity: HIGH,CRITICAL") == len(SHORT_NAMES)
@@ -936,15 +1185,17 @@ def test_scan_evidence_is_retained_in_every_mode_even_when_the_gate_fails():
     build = _job_block("build")
     upload = build.index("name: release-scan-evidence-")
     step = build[build.rindex("      - name:", 0, upload) : upload + 300]
-    assert "if: ${{ !cancelled() }}" in step
+    # Every public mode keeps it; a paid run keeps nothing public.
+    assert "!cancelled() && needs.verify.outputs.praxis_ee != '1'" in step
     assert "path: scan-evidence/" in step
     assert "if-no-files-found: error" in step
+    assert "-${{ matrix.arch }}" in step.split("path:", 1)[0]
     retention = re.search(r"retention-days: (\d+)", step)
     assert retention and int(retention.group(1)) >= 90
     # Not conditioned on publishing: a dry run keeps its evidence too.
     assert "needs.verify.outputs.publish" not in step
     # The archives, image ids and scanner version are recorded with it.
-    assert "sha256sum backend.tar frontend.tar openbao.tar" in build
+    assert 'sha256sum ./*-"${ARCH}".tar' in build
     assert "docker image inspect --format '{{.Id}}'" in build
     assert "scanner: trivy" in build
     # The upload follows every gate.
@@ -952,9 +1203,9 @@ def test_scan_evidence_is_retained_in_every_mode_even_when_the_gate_fails():
 
 
 def test_the_release_index_links_the_scan_evidence_in_both_modes():
-    for job in ("build", "publish"):
+    for job in ("validation-index", "publish"):
         assert (
-            "container scan evidence, HIGH and CRITICAL including unfixed"
+            "container scan evidence per platform, HIGH and CRITICAL including unfixed"
             in _job_block(job)
         )
 
@@ -984,6 +1235,11 @@ def test_validation_run_records_that_nothing_was_published(tmp_path):
         assert image["digest"] is None
         assert image["tags"] == []
         assert image["attestations"] == []
+        assert {p["architecture"] for p in image["platforms"]} == set(ARCHES)
+        for platform in image["platforms"]:
+            assert platform["digest"] is None
+            assert platform["pull_by_digest"] is None
+            assert platform["reference"].endswith(f"1.0.0-{platform['architecture']}")
 
     markdown = (tmp_path / "release-index.md").read_text(encoding="utf-8")
     assert "No image, tag, release, or attestation was" in markdown
@@ -1007,6 +1263,381 @@ def test_validation_run_refuses_to_claim_a_digest(tmp_path):
     )
     assert result.returncode != 0
     assert "nothing was" in result.stderr
+
+
+def test_validation_run_refuses_to_claim_a_platform_digest(tmp_path):
+    result = _validate(
+        tmp_path,
+        [
+            *_validation_images(tmp_path),
+            "--platform-digest",
+            f"{BACKEND_PACKAGE}/amd64={PLATFORM_DIGESTS['amd64']}",
+        ],
+    )
+    assert result.returncode != 0
+    assert "nothing was published" in result.stderr
+
+
+# --------------------------------------------------------- platform coverage
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+@pytest.mark.parametrize("package", PACKAGES)
+def test_index_rejects_an_image_missing_a_platform(tmp_path, package, arch):
+    """An index that lacks a platform describes a stack that cannot be
+    installed there."""
+    args = _publish_args(tmp_path)
+    for index in range(len(args) - 1, 0, -1):
+        if args[index].startswith(f"{package}/{arch}=") and args[index - 1].startswith(
+            "--platform-"
+        ):
+            del args[index - 1 : index + 1]
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert f"{package} has no" in result.stderr
+    assert f"linux/{arch}" in result.stderr
+    assert not (tmp_path / "release-index.json").exists()
+
+
+def test_index_rejects_an_unknown_platform(tmp_path):
+    args = _publish_args(tmp_path) + [
+        "--platform-ref",
+        f"{BACKEND_PACKAGE}/s390x={REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{DIGEST}",
+    ]
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "NAME/ARCH" in result.stderr
+
+
+def test_index_rejects_the_same_digest_recorded_for_both_platforms(tmp_path):
+    """Recording one platform image twice would describe a stack that has no
+    second architecture."""
+    args = _publish_args(tmp_path)
+    amd64 = PLATFORM_DIGESTS["amd64"]
+    arm64 = PLATFORM_DIGESTS["arm64"]
+    args = [
+        value.replace(arm64, amd64) if f"{BACKEND_PACKAGE}/arm64=" in value else value
+        for value in args
+    ]
+    # The SBOM names the reference it is recorded beside, so only the digest
+    # comparison can catch it.
+    _write_sbom(
+        tmp_path,
+        "sbom-backend-arm64.cdx.json",
+        _sbom(f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{amd64}", arch="arm64"),
+    )
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "same digest" in result.stderr
+
+
+def test_index_rejects_a_platform_digest_equal_to_the_index_digest(tmp_path):
+    args = _publish_args(tmp_path, digest=PLATFORM_DIGESTS["amd64"])
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "not a platform image" in result.stderr
+
+
+def test_validation_index_rejects_swapped_platforms(tmp_path):
+    """The amd64 reference and SBOM recorded as arm64 and the reverse: each
+    pair is self-consistent, and only the binding to the platform's own tag
+    catches it."""
+    args = _validation_images(tmp_path)
+    for flag in ("--platform-ref", "--platform-sbom"):
+        positions = {
+            args[i + 1].split("=", 1)[0]: i + 1
+            for i in range(len(args) - 1)
+            if args[i] == flag
+        }
+        a = positions[f"{BACKEND_PACKAGE}/amd64"]
+        b = positions[f"{BACKEND_PACKAGE}/arm64"]
+        args[a], args[b] = (
+            f"{BACKEND_PACKAGE}/amd64={args[b].split('=', 1)[1]}",
+            f"{BACKEND_PACKAGE}/arm64={args[a].split('=', 1)[1]}",
+        )
+    result = _validate(tmp_path, args)
+    assert result.returncode != 0
+    assert "expected" in result.stderr
+
+
+def test_index_rejects_an_sbom_of_the_other_architecture(tmp_path):
+    """An SBOM generated from the arm64 image must not be attached to amd64,
+    even when its primary component names the amd64 reference."""
+    args = _publish_args(tmp_path)
+    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{PLATFORM_DIGESTS['amd64']}"
+    _write_sbom(tmp_path, "sbom-backend-amd64.cdx.json", _sbom(reference, arch="arm64"))
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "describes architecture 'arm64'" in result.stderr
+
+
+# ------------------------------------------------- producer records, archives
+
+
+def _replace_flag_value(args: list, flag: str, key: str, value) -> list:
+    out = list(args)
+    for i, item in enumerate(out):
+        if item == flag and out[i + 1].startswith(f"{key}="):
+            out[i + 1] = f"{key}={value}"
+            return out
+    raise AssertionError((flag, key))
+
+
+def _args_for(mode: str, tmp_path: Path) -> list:
+    if mode == "publish":
+        return _publish_args(tmp_path)
+    return [
+        "--mode",
+        "validate",
+        "--version",
+        "1.0.0",
+        "--tag",
+        "v1.0.0",
+        "--commit",
+        COMMIT,
+        *_validation_images(tmp_path),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_both_modes_verify_every_archive_against_its_record(tmp_path, mode):
+    result = _run_index(tmp_path, *_args_for(mode, tmp_path))
+    assert result.returncode == 0, result.stderr
+    index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
+    hashes = [
+        p["scanned_archive_sha256"]
+        for c in index["components"]
+        if c["kind"] == "container-image"
+        for p in c["platforms"]
+    ]
+    assert len(hashes) == len(set(hashes)) == len(PACKAGES) * len(ARCHES)
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_a_tampered_archive_is_refused(tmp_path, mode):
+    """One flipped byte after the scan: the record's hash no longer matches."""
+    args = _args_for(mode, tmp_path)
+    archive = tmp_path / "images" / "backend-amd64.tar"
+    data = bytearray(archive.read_bytes())
+    data[-1] ^= 0xFF
+    archive.write_bytes(bytes(data))
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "hashes to" in result.stderr
+    assert not (tmp_path / "release-index.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_the_wrong_archive_for_a_platform_is_refused(tmp_path, mode):
+    """Another image's genuine archive, with its own matching hash, under
+    this image's record: the record names a different archive."""
+    args = _args_for(mode, tmp_path)
+    other = tmp_path / "images" / "frontend-amd64.tar"
+    args = _replace_flag_value(
+        args, "--platform-archive", f"{BACKEND_PACKAGE}/amd64", other
+    )
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "was supplied for" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_swapped_records_between_platforms_are_refused(tmp_path, mode):
+    args = _args_for(mode, tmp_path)
+    amd, arm = (
+        tmp_path / "producer-backend-amd64.json",
+        tmp_path / "producer-backend-arm64.json",
+    )
+    args = _replace_flag_value(
+        args, "--platform-record", f"{BACKEND_PACKAGE}/amd64", arm
+    )
+    args = _replace_flag_value(
+        args, "--platform-record", f"{BACKEND_PACKAGE}/arm64", amd
+    )
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "expected" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("config_digest", "sha256:" + "0" * 64, "image config is"),
+        ("archive_sha256", "0" * 64, "hashes to"),
+        ("architecture", "arm64", "architecture"),
+        ("image", "praxis-frontend", "image is"),
+        ("reference", "ghcr.io/cytechlabs/praxis-backend:9.9.9-amd64", "reference"),
+        ("schema", "praxis.platform-record/0", "schema"),
+        ("os", "windows", "os is"),
+    ],
+)
+def test_a_record_that_disagrees_with_the_archive_is_refused(
+    tmp_path, mode, field, value, message
+):
+    args = _args_for(mode, tmp_path)
+    record = tmp_path / "producer-backend-amd64.json"
+    data = json.loads(record.read_text(encoding="utf-8"))
+    data[field] = value
+    record.write_text(json.dumps(data), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_a_record_with_missing_architecture_evidence_is_refused(tmp_path, mode):
+    args = _args_for(mode, tmp_path)
+    record = tmp_path / "producer-backend-arm64.json"
+    data = json.loads(record.read_text(encoding="utf-8"))
+    del data["architecture"]
+    record.write_text(json.dumps(data), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "architecture" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_an_archive_whose_config_is_another_architecture_is_refused(tmp_path, mode):
+    """A record and archive that agree with each other but describe an arm64
+    image under the amd64 name."""
+    args = _args_for(mode, tmp_path)
+    _archive(tmp_path, BACKEND_PACKAGE, "amd64", config_arch="arm64")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "linux/arm64, expected linux/amd64" in result.stderr or (
+        "is linux/arm64" in result.stderr
+    )
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_an_archive_tagged_for_another_image_is_refused(tmp_path, mode):
+    args = _args_for(mode, tmp_path)
+    _archive(tmp_path, BACKEND_PACKAGE, "amd64", tag_package=FRONTEND_PACKAGE)
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "is not tagged" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_an_sbom_of_another_image_config_is_refused(tmp_path, mode):
+    """The SBOM names the right image but its ImageID is a different build's."""
+    args = _args_for(mode, tmp_path)
+    sbom = tmp_path / "sbom-backend-amd64.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"][0]["value"] = "sha256:" + "9" * 64
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_an_sbom_without_an_image_id_is_refused(tmp_path, mode):
+    args = _args_for(mode, tmp_path)
+    sbom = tmp_path / "sbom-openbao-arm64.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"] = []
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def test_a_published_sbom_without_architecture_evidence_is_refused(tmp_path):
+    args = _publish_args(tmp_path)
+    sbom = tmp_path / "sbom-backend-arm64.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    component = document["metadata"]["component"]
+    component["purl"] = component["purl"].replace("arch=arm64&", "")
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "records no architecture" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate"])
+def test_one_archive_recorded_under_two_names_is_refused(tmp_path, mode):
+    """The same genuine build supplied for two platforms, each with a record
+    that names it: the archives and configs may not repeat across the six."""
+    args = _args_for(mode, tmp_path)
+    shared = tmp_path / "images" / "backend-amd64.tar"
+    record = json.loads(
+        (tmp_path / "producer-backend-amd64.json").read_text(encoding="utf-8")
+    )
+    record["architecture"] = "arm64"
+    record["reference"] = record["reference"].replace("-amd64", "-arm64")
+    (tmp_path / "producer-backend-arm64.json").write_text(
+        json.dumps(record), encoding="utf-8"
+    )
+    args = _replace_flag_value(
+        args, "--platform-archive", f"{BACKEND_PACKAGE}/arm64", shared
+    )
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+
+
+def test_a_missing_record_or_archive_is_refused(tmp_path):
+    for flag in ("--platform-record", "--platform-archive"):
+        args = _publish_args(tmp_path)
+        index = args.index(flag)
+        del args[index : index + 2]
+        result = _run_index(tmp_path, *args)
+        assert result.returncode != 0
+        assert f"{flag}" in result.stderr
+
+
+def test_the_index_carries_its_schema_migration(tmp_path):
+    """A consumer of v1 can migrate from the index itself."""
+    result = _run_index(tmp_path, *_publish_args(tmp_path))
+    assert result.returncode == 0, result.stderr
+    index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
+    migration = index["schema_migration"]
+    assert index["schema"] == "praxis.release-index/2"
+    assert migration["from"] == "praxis.release-index/1"
+    image = migration["container-image"]
+    assert image["removed"] == {"sbom": "platforms[].sbom"}
+    assert set(image["added"]["platforms[]"]) >= {
+        "architecture",
+        "scanned_archive_sha256",
+        "image_id",
+        "sbom",
+        "attestations",
+    }
+    # Every field the migration says was kept is still on the image.
+    component = next(c for c in index["components"] if c["kind"] == "container-image")
+    for field in image["kept"]:
+        assert field in component, field
+
+
+def test_validation_mode_cannot_write_to_a_registry():
+    """Dry run and validation index: no login, no push, no write token, and the
+    index builder itself has no network client."""
+    for job in ("build", "validation-index"):
+        body = _job_block(job)
+        assert "docker/login-action" not in body, job
+        assert "docker push" not in body, job
+        assert "imagetools create" not in body, job
+        assert "packages: write" not in body, job
+        assert "actions/attest@" not in body, job
+        assert "gh release" not in body or job == "build", job
+    source = BUILD_INDEX.read_text(encoding="utf-8")
+    for module in ("socket", "urllib.request", "http.client", "requests", "subprocess"):
+        assert f"import {module}" not in source, module
+
+
+def test_index_records_each_platform_as_one_immutable_mapping(tmp_path):
+    """One index per image, mapping to the verified platform digests and the
+    evidence that scanned them."""
+    result = _run_index(tmp_path, *_publish_args(tmp_path))
+    assert result.returncode == 0, result.stderr
+    index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
+    images = [c for c in index["components"] if c["kind"] == "container-image"]
+    assert len(images) == len(PACKAGES)
+    for image in images:
+        assert image["digest"] and image["pull_by_digest"]
+        assert [p["architecture"] for p in image["platforms"]] == list(ARCHES)
+        assert len({p["digest"] for p in image["platforms"]}) == len(ARCHES)
 
 
 # ----------------------------------------------------------- agent integration
@@ -1122,7 +1753,7 @@ def test_index_publishes_no_local_paths(tmp_path):
         text = (tmp_path / name).read_text(encoding="utf-8")
         assert str(tmp_path) not in text, f"{name} leaks the working directory"
         assert "praxis-ee" not in text, f"{name} names a private artifact"
-        assert "sbom-backend.cdx.json" in text
+        assert "sbom-backend-amd64.cdx.json" in text
 
 
 def test_index_requires_report_links_rather_than_report_contents(tmp_path):
@@ -1359,15 +1990,32 @@ echo "b2d5eeeaba3a: Pushed"
 echo "${2##*:}: digest: sha256:cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe size: 2402\""""
 
 PUSHED_DIGEST = "sha256:" + "cafebabe" * 8
+INDEX_DIGEST = "sha256:" + "1234abcd" * 8
+AMD64_DIGEST = "sha256:" + "a1" * 32
+ARM64_DIGEST = "sha256:" + "b2" * 32
+REPOSITORY = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}"
 
 
 def _docker_stub(
     tmp_path: Path,
     repo_digests: str = f"ghcr.io/cytechlabs/praxis-backend@{PUSHED_DIGEST}",
     push_status: int = 0,
+    members: tuple = (("amd64", AMD64_DIGEST), ("arm64", ARM64_DIGEST)),
+    create_status: int = 0,
 ) -> Path:
-    """A `docker` that talks like the real one: chatty pushes, quiet inspects."""
+    """A `docker` that talks like the real one: chatty pushes, quiet inspects,
+    and an index the registry reads back."""
     log = tmp_path / "pushed.txt"
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+        "digest": INDEX_DIGEST,
+        "manifests": [
+            {"digest": digest, "platform": {"os": "linux", "architecture": arch}}
+            for arch, digest in members
+        ],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     _stub(
         tmp_path,
         "docker",
@@ -1380,6 +2028,14 @@ case "$1" in
     ;;
   tag) exit 0 ;;
   image) printf '%b\\n' "{repo_digests}"; exit 0 ;;
+  buildx)
+    # buildx imagetools create|inspect
+    case "$3" in
+      create) echo "create $*" >> {log}; exit {create_status} ;;
+      inspect)
+        cat {tmp_path}/manifest.json
+        exit 0 ;;
+    esac ;;
 esac
 exit 0
 """.strip(),
@@ -1400,17 +2056,28 @@ def _run_promote(stub_dir: Path, *args: str, isolated: bool = False):
     )
 
 
+def _promote_index(tmp_path: Path, stable: str = "true", major_minor: str = "1.0"):
+    return _run_promote(
+        tmp_path,
+        "index",
+        REPOSITORY,
+        "1.0.0",
+        stable,
+        major_minor,
+        AMD64_DIGEST,
+        ARM64_DIGEST,
+    )
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_promotion_reports_only_the_digest_on_stdout(tmp_path):
+def test_platform_promotion_reports_only_the_digest_on_stdout(tmp_path):
     """The regression this exists for: the caller captures stdout into a
     single-line workflow output. If push progress shares that channel, the
     digest variable silently becomes a transcript that still contains something
     digest-shaped, so asserting "a digest appears somewhere" would not catch
     it. The whole of stdout has to be the digest and nothing else."""
     _docker_stub(tmp_path)
-    result = _run_promote(
-        tmp_path, f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}", "1.0.0", "true", "1.0"
-    )
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", "amd64")
     assert result.returncode == 0, result.stderr
 
     assert re.fullmatch(
@@ -1422,34 +2089,32 @@ def test_promotion_reports_only_the_digest_on_stdout(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_promotion_pushes_moving_tags_only_for_a_stable_release(tmp_path):
+@pytest.mark.parametrize("arch", ARCHES)
+def test_platform_promotion_pushes_only_the_immutable_platform_tag(tmp_path, arch):
+    """A platform push must never take a tag a consumer pulls by default."""
     log = _docker_stub(tmp_path)
-    repository = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}"
-
-    result = _run_promote(tmp_path, repository, "1.0.0-rc.1", "false", "")
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", arch)
     assert result.returncode == 0, result.stderr
-    assert log.read_text(encoding="utf-8").split() == [f"{repository}:1.0.0-rc.1"]
+    assert log.read_text(encoding="utf-8").split() == [f"{REPOSITORY}:1.0.0-{arch}"]
 
-    log.unlink()
-    result = _run_promote(tmp_path, repository, "1.0.0", "true", "1.0")
-    assert result.returncode == 0, result.stderr
-    assert log.read_text(encoding="utf-8").split() == [
-        f"{repository}:1.0.0",
-        f"{repository}:1.0",
-        f"{repository}:latest",
-    ]
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_platform_promotion_refuses_an_unsupported_architecture(tmp_path):
+    _docker_stub(tmp_path)
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", "s390x")
+    assert result.returncode != 0
+    assert "unsupported architecture" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 def test_promotion_refuses_an_ambiguous_digest(tmp_path):
     """Two digests for one repository means the daemon holds a stale record;
     picking either one would put a guess in the release record."""
-    repository = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}"
     _docker_stub(
         tmp_path,
-        repo_digests=f"{repository}@{PUSHED_DIGEST}\\n{repository}@{DIGEST}",
+        repo_digests=f"{REPOSITORY}@{PUSHED_DIGEST}\\n{REPOSITORY}@{DIGEST}",
     )
-    result = _run_promote(tmp_path, repository, "1.0.0", "false", "")
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", "amd64")
     assert result.returncode != 0
     assert "exactly one digest" in result.stderr
 
@@ -1457,9 +2122,7 @@ def test_promotion_refuses_an_ambiguous_digest(tmp_path):
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 def test_promotion_refuses_when_no_digest_was_recorded(tmp_path):
     _docker_stub(tmp_path, repo_digests="")
-    result = _run_promote(
-        tmp_path, f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}", "1.0.0", "false", ""
-    )
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", "amd64")
     assert result.returncode != 0
     assert "exactly one digest" in result.stderr
 
@@ -1467,35 +2130,122 @@ def test_promotion_refuses_when_no_digest_was_recorded(tmp_path):
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 def test_promotion_fails_when_the_push_fails(tmp_path):
     _docker_stub(tmp_path, push_status=1)
-    result = _run_promote(
-        tmp_path, f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}", "1.0.0", "false", ""
-    )
+    result = _run_promote(tmp_path, "platform", REPOSITORY, "1.0.0", "arm64")
     assert result.returncode != 0
     assert not re.fullmatch(r"sha256:[0-9a-f]{64}", result.stdout.strip())
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_promotion_requires_a_major_minor_for_a_stable_release(tmp_path):
+def test_index_promotion_creates_the_index_from_exactly_the_two_digests(tmp_path):
+    log = _docker_stub(tmp_path)
+    result = _promote_index(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == INDEX_DIGEST
+    created = log.read_text(encoding="utf-8")
+    assert f"{REPOSITORY}@{AMD64_DIGEST}" in created
+    assert f"{REPOSITORY}@{ARM64_DIGEST}" in created
+    # No other source can become a member.
+    assert created.count("@sha256:") == 2
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_index_promotion_adds_moving_tags_only_for_a_stable_release(tmp_path):
+    log = _docker_stub(tmp_path)
+    result = _promote_index(tmp_path, stable="false", major_minor="")
+    assert result.returncode == 0, result.stderr
+    created = log.read_text(encoding="utf-8")
+    assert f"--tag {REPOSITORY}:1.0.0" in created
+    assert ":latest" not in created
+    assert f"{REPOSITORY}:1.0 " not in created
+
+    log.unlink()
+    result = _promote_index(tmp_path)
+    assert result.returncode == 0, result.stderr
+    created = log.read_text(encoding="utf-8")
+    assert f"--tag {REPOSITORY}:1.0.0" in created
+    assert f"--tag {REPOSITORY}:1.0 " in created
+    assert f"--tag {REPOSITORY}:latest" in created
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_index_promotion_requires_a_major_minor_for_a_stable_release(tmp_path):
     _docker_stub(tmp_path)
-    result = _run_promote(
-        tmp_path, f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}", "1.0.0", "true", ""
-    )
+    result = _promote_index(tmp_path, major_minor="")
     assert result.returncode != 0
     assert "major.minor" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_promotion_fails_closed_without_docker(tmp_path):
+@pytest.mark.parametrize(
+    "members",
+    [
+        (("amd64", AMD64_DIGEST),),
+        (("amd64", AMD64_DIGEST), ("arm64", ARM64_DIGEST), ("arm", DIGEST)),
+        (("amd64", AMD64_DIGEST), ("arm64", OTHER_DIGEST)),
+        (("amd64", ARM64_DIGEST), ("arm64", AMD64_DIGEST)),
+    ],
+    ids=["missing-platform", "extra-member", "foreign-digest", "swapped-platforms"],
+)
+def test_index_promotion_refuses_an_index_that_is_not_the_two_platforms(
+    tmp_path, members
+):
+    """What the registry stored is what is checked, not what was requested."""
+    _docker_stub(tmp_path, members=members)
+    result = _promote_index(tmp_path)
+    assert result.returncode != 0
+    assert "index members are" in result.stderr
+    assert not re.fullmatch(r"sha256:[0-9a-f]{64}", result.stdout.strip())
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_index_promotion_refuses_one_digest_recorded_for_both_platforms(tmp_path):
+    _docker_stub(tmp_path)
     result = _run_promote(
-        tmp_path,
-        f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}",
-        "1.0.0",
-        "false",
-        "",
-        isolated=True,
+        tmp_path, "index", REPOSITORY, "1.0.0", "false", "", AMD64_DIGEST, AMD64_DIGEST
     )
     assert result.returncode != 0
+    assert "identical" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_index_promotion_refuses_a_malformed_digest(tmp_path):
+    _docker_stub(tmp_path)
+    result = _run_promote(
+        tmp_path, "index", REPOSITORY, "1.0.0", "false", "", "latest", ARM64_DIGEST
+    )
+    assert result.returncode != 0
+    assert "not a sha256 digest" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_index_promotion_fails_when_creation_fails(tmp_path):
+    _docker_stub(tmp_path, create_status=1)
+    result = _promote_index(tmp_path)
+    assert result.returncode != 0
+    assert not re.fullmatch(r"sha256:[0-9a-f]{64}", result.stdout.strip())
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+@pytest.mark.parametrize("mode", ["platform", "index"])
+def test_promotion_fails_closed_without_docker(tmp_path, mode):
+    args = (
+        ("platform", REPOSITORY, "1.0.0", "amd64")
+        if mode == "platform"
+        else ("index", REPOSITORY, "1.0.0", "false", "", AMD64_DIGEST, ARM64_DIGEST)
+    )
+    result = _run_promote(tmp_path, *args, isolated=True)
+    assert result.returncode != 0
     assert "docker is not installed" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_promotion_has_no_single_image_mode(tmp_path):
+    """The old form pushed one local image and its moving tags. A platform
+    image under `latest` would be a single-architecture default."""
+    _docker_stub(tmp_path)
+    result = _run_promote(tmp_path, REPOSITORY, "1.0.0", "true", "1.0")
+    assert result.returncode != 0
+    assert "usage" in result.stderr
 
 
 # ---------------------------------------------------------- tag commit binding
@@ -1653,7 +2403,8 @@ def test_publish_workflow_uses_the_shared_absence_check(tmp_path):
     workflow from re-growing an untested `|| true`."""
     publish = _job_block("publish")
     assert "|| true" not in publish
-    assert publish.count("scripts/check-release-absence.sh") == 2
+    # The release, each image index tag, and each per-platform tag.
+    assert publish.count("scripts/check-release-absence.sh") == 3
 
 
 def test_runbook_documents_the_operator_surface():
@@ -1684,3 +2435,221 @@ def test_release_surface_stays_ascii(path):
     text = path.read_text(encoding="utf-8")
     offending = sorted({ch for ch in text if ord(ch) > 127})
     assert not offending, f"{path.name} contains non-ASCII characters {offending}"
+
+
+# ------------------------------------------------ paid dry run in a public repo
+
+
+def _step_block(job: str, name: str) -> str:
+    body = _job_block(job)
+    return body.split(f"- name: {name}", 1)[1].split("\n      - ", 1)[0]
+
+
+def _upload_steps(job: str) -> list:
+    body = _job_block(job)
+    return [
+        block
+        for block in re.split(r"\n      - ", body)
+        if "actions/upload-artifact@" in block
+    ]
+
+
+def test_a_paid_run_uploads_nothing_from_any_job():
+    """Paid bytes and paid metadata (SBOMs, reports, hashes naming the paid
+    component) stay in the build runner: this repository is public, so its
+    Actions artifacts are readable by anyone who can read it."""
+    steps = _upload_steps("build")
+    assert len(steps) == 3
+    for block in steps:
+        assert "needs.verify.outputs.praxis_ee != '1'" in block, block[:80]
+    assert "images/backend-${{ matrix.arch }}.tar" in "".join(steps)
+    # The summary reads counts out of the paid reports, so it is withheld too.
+    summary = _step_block("build", "Summarize scan evidence")
+    assert "needs.verify.outputs.praxis_ee != '1'" in summary
+    # Nothing downstream consumes what a paid run does not upload.
+    index = _job_block("validation-index")
+    assert "needs.verify.outputs.praxis_ee != '1'" in index.split("runs-on:", 1)[0]
+    publish = _job_block("publish").split("runs-on:", 1)[0]
+    assert "needs.verify.outputs.praxis_ee != '1'" in publish
+
+
+def test_paid_publication_is_refused_until_private_staging_exists():
+    """Handing a paid image to the publish job needs an artifact, which would be
+    public and would come before the publication boundary."""
+    verify = _job_block("verify")
+    refusal = verify.split("praxis_ee=1", 1)[1].split("else", 1)[0]
+    assert '[ "$publish" = "true" ]' in refusal
+    assert "no private image staging is configured" in refusal
+    assert "exit 1" in refusal
+
+
+def test_no_artifact_carries_the_private_wheel_or_its_staging_directory():
+    text = _workflow_text()
+    for block in re.findall(r"upload-artifact@.*?(?=\n      - |\n  [a-z])", text, re.S):
+        assert "ee-wheels" not in block
+        assert "ee-staging" not in block
+        assert ".whl" not in block
+    assert text.count("upload-artifact@") == 4
+
+
+def test_each_leg_verifies_its_own_archives_in_every_mode():
+    build = _job_block("build")
+    step = _step_block("build", "Verify the archives against their records and SBOMs")
+    assert "if:" not in step.split("run:", 1)[0]
+    assert "scripts/verify-platform-archives.py" in step
+    # After the SBOMs exist and before anything is uploaded for others.
+    assert build.index("- name: SBOM (openbao)") < build.index(
+        "Verify the archives against their records and SBOMs"
+    )
+    assert build.index(
+        "Verify the archives against their records and SBOMs"
+    ) < build.index("Upload the gated images")
+
+
+def test_a_paid_dry_run_says_what_it_withholds():
+    step = _step_block("build", "Say what a paid dry run withholds")
+    assert "needs.verify.outputs.praxis_ee == '1'" in step
+    assert "secrets." not in step
+
+
+def test_the_paid_token_is_not_echoed():
+    step = _step_block("build", "Fetch paid capability wheel")
+    assert 'echo "$GH_TOKEN' not in step and "echo $GH_TOKEN" not in step
+    assert "set -x" not in step
+
+
+VERIFY = REPO_ROOT / "scripts" / "verify-platform-archives.py"
+
+
+def _run_verify(tmp_path: Path, arch: str):
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(VERIFY),
+            "--registry",
+            REGISTRY,
+            "--owner",
+            OWNER,
+            "--version",
+            "1.0.0",
+            "--arch",
+            arch,
+            "--images",
+            str(tmp_path / "images"),
+            "--evidence",
+            str(tmp_path),
+            "--sboms",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def _leg_inputs(tmp_path: Path, arch: str) -> None:
+    for short, package in zip(SHORT_NAMES, PACKAGES):
+        _archive(tmp_path, package, arch)
+        # The leg's own producer record name and SBOM name.
+        (tmp_path / f"producer-{short}-{arch}.json").rename(
+            tmp_path / f"producer-{short}-{arch}-1.0.0.json"
+        )
+        reference = f"{REGISTRY}/{OWNER}/{package}:1.0.0-{arch}"
+        _write_sbom(
+            tmp_path, f"sbom-{short}-{arch}-1.0.0.cdx.json", _sbom(reference, arch=arch)
+        )
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_a_leg_verifies_its_archives_without_any_upload(tmp_path, arch):
+    _leg_inputs(tmp_path, arch)
+    result = _run_verify(tmp_path, arch)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("verified ") == len(PACKAGES)
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_a_leg_refuses_a_tampered_archive(tmp_path, arch):
+    _leg_inputs(tmp_path, arch)
+    archive = tmp_path / "images" / f"openbao-{arch}.tar"
+    data = bytearray(archive.read_bytes())
+    data[-1] ^= 0xFF
+    archive.write_bytes(bytes(data))
+    result = _run_verify(tmp_path, arch)
+    assert result.returncode != 0
+    assert "hashes to" in result.stderr
+
+
+def test_a_leg_refuses_an_sbom_of_another_image_config(tmp_path):
+    _leg_inputs(tmp_path, "arm64")
+    sbom = tmp_path / "sbom-backend-arm64-1.0.0.cdx.json"
+    document = json.loads(sbom.read_text(encoding="utf-8"))
+    document["metadata"]["component"]["properties"][0]["value"] = "sha256:" + "7" * 64
+    sbom.write_text(json.dumps(document), encoding="utf-8")
+    result = _run_verify(tmp_path, "arm64")
+    assert result.returncode != 0
+    assert "records image id" in result.stderr
+
+
+def test_the_paid_release_is_pinned_once_before_both_legs():
+    """One release tag and one expected version, held as secrets so they never
+    reach the public run page or logs, are checked for every architecture
+    before any leg starts. Each leg must reproduce the pinned wheel-set hash."""
+    pin = _job_block("paid-pin")
+    assert "secrets.PRAXIS_EE_RELEASE_TAG" in pin
+    assert "secrets.PRAXIS_EE_WHEEL_VERSION" in pin
+    assert "--check-all-arches" in pin
+    assert "--expected-version" in pin
+    assert "pin: ${{ steps.pin.outputs.pin }}" in pin
+    # Only a hash leaves the job.
+    assert 'echo "pin=$pin"' in pin
+    assert "needs.verify.outputs.praxis_ee == '1'" in pin.split("runs-on:", 1)[0]
+    build = _job_block("build")
+    assert "needs: [verify, paid-pin]" in build
+    fetch = _step_block("build", "Fetch paid capability wheel")
+    assert "PIN: ${{ needs.paid-pin.outputs.pin }}" in fetch
+    assert '[ "$seen" != "$PIN" ]' in fetch
+    assert '--expected-version "$PAID_VERSION"' in fetch
+    # The tag is the pinned one, not whatever is newest.
+    assert 'gh release download "$PAID_TAG"' in fetch
+    assert "latest" not in fetch
+
+
+def test_the_paid_path_keeps_names_and_versions_out_of_public_logs():
+    for block in (
+        _step_block("build", "Fetch paid capability wheel"),
+        _step_block("paid-pin", "Resolve and check the pinned release"),
+    ):
+        assert "--quiet" in block
+        assert not re.search(r"(^|\s)ls\s", block)
+        assert "set -x" not in block
+        assert ">/dev/null" in block
+        # The download's own output, which names assets, is discarded.
+        assert "--dir ee-staging >/dev/null 2>&1" in block
+    dockerfile = (REPO_ROOT / "backend" / "Dockerfile.prod").read_text(encoding="utf-8")
+    assert "pip install -q --no-cache-dir --no-index --no-deps" in dockerfile
+
+
+def test_a_paid_run_disables_the_build_record_and_summary_for_every_build_step():
+    """docker/build-push-action uploads a .dockerbuild record and writes a build
+    summary unless told not to; for a paid run both would be public."""
+    text = _workflow_text()
+    build = _job_block("build")
+    head = build.split("    steps:", 1)[0]
+    for name in ("DOCKER_BUILD_RECORD_UPLOAD", "DOCKER_BUILD_SUMMARY"):
+        line = re.search(rf"^\s+{name}: (.+)$", head, re.M)
+        assert line, name
+        assert "needs.verify.outputs.praxis_ee == '1' && 'false'" in line.group(1)
+        # Nothing re-enables it lower down.
+        assert build.count(f"{name}:") == 1
+    steps = re.split(r"\n      - ", build.split("    steps:", 1)[1])
+    builders = [x for x in steps if "docker/build-push-action@" in x]
+    assert len(builders) == 3  # backend, frontend, OpenBao runtime
+    for block in builders:
+        assert "push: false" in block
+        assert "load: true" in block
+        assert "env:" not in block  # job-level setting applies unchanged
+    # No other job builds, so no other job can upload a record.
+    assert text.count("docker/build-push-action@") == 3

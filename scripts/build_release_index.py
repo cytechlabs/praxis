@@ -15,18 +15,24 @@ refuses to describe an incomplete or mismatched set, and writes two files:
 
 Every input is checked before either file is written:
 
-- every container image the product ships is described, in both modes, and
-  each reference is that image's own registry, owner, name and version (or
-  published digest), so components cannot be swapped;
+- every container image the product ships is described, in both modes, for
+  every supported platform, and each reference is that image's own registry,
+  owner, name, version and platform (or published digest), so components and
+  platforms cannot be swapped;
 - version, tag, and commit agree and are well formed;
 - each published image resolves to an immutable ``sha256:`` digest;
-- each image SBOM is CycloneDX at the expected spec version, and its primary
-  component names the exact image reference that was scanned, so an SBOM
-  produced from some other build cannot be attached to this one; and
+- each platform image has its own SBOM, CycloneDX at the expected spec
+  version, whose primary component names the exact platform image reference
+  that was scanned and, when it carries one, the matching architecture, so an
+  SBOM produced from some other build or platform cannot be attached; and
+- when published, each image is one OCI index whose members are exactly the
+  verified platform digests, with the scanned archive hash and image config
+  digest recorded beside each; and
 - the agent checksum manifest lists every artifact expected for this version.
 
 A publish run additionally requires a digest, tag list, and attestations for
-every image, and the complete manifest of the matching agent release: the
+every image (provenance on the index, provenance and SBOM on each platform
+image, recorded at the level they were issued), and the complete manifest of the matching agent release: the
 record it produces is the whole-product release record, so a knowingly
 incomplete one is not publishable. A validation run may describe an agent
 release that has not been cut yet, and records that nothing was published
@@ -38,14 +44,54 @@ Exits non-zero with a specific message on the first failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
+import tarfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
-SCHEMA = "praxis.release-index/1"
+# Version 2 describes each container image as one OCI index over per-platform
+# images. Everything version 1 carried per image is kept (name, kind, registry,
+# repository, digest, tags, pull_by_digest, attestations) with `digest` now the
+# index digest; the single `sbom` object is replaced by one per platform under
+# `platforms`.
+SCHEMA = "praxis.release-index/2"
+# Machine readable v1 -> v2 mapping, carried in every index so a consumer can
+# migrate without reading this file. `image_id` is the image config digest.
+SCHEMA_MIGRATION = {
+    "from": "praxis.release-index/1",
+    "container-image": {
+        "kept": [
+            "name",
+            "kind",
+            "registry",
+            "repository",
+            "tags",
+            "pull_by_digest",
+        ],
+        "changed": {
+            "digest": "now the digest of the image index, not of one image",
+            "attestations": "now only those issued on the index (provenance)",
+        },
+        "removed": {"sbom": "platforms[].sbom"},
+        "added": {
+            "platforms[]": [
+                "os",
+                "architecture",
+                "reference",
+                "digest",
+                "pull_by_digest",
+                "scanned_archive_sha256",
+                "image_id",
+                "sbom",
+                "attestations",
+            ]
+        },
+    },
+}
 PRODUCT = "Praxis"
 
 VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z.-]+)?$")
@@ -60,6 +106,13 @@ GATE_STATUSES = ("passed", "skipped")
 # Every container image a release ships. A record that omits one would describe
 # a product that cannot be installed from it, so it is refused.
 PRODUCT_IMAGES = ("praxis-backend", "praxis-frontend", "praxis-openbao")
+
+# Every platform each image is shipped for. An index that lacks one describes a
+# stack that cannot be installed on that architecture, so it is refused.
+IMAGE_PLATFORMS = ("amd64", "arm64")
+PLATFORM_OS = "linux"
+SBOM_IMAGE_ID = "aquasecurity:trivy:ImageID"
+PLATFORM_RECORD_SCHEMA = "praxis.platform-record/1"
 
 # The agent is released under its own tag by its own workflow. This is the
 # artifact set that release publishes; the index consumes it rather than
@@ -130,7 +183,13 @@ def _load_json(path: Path, label: str) -> dict:
     return {}  # unreachable; _fail raises
 
 
-def _verify_image_sbom(path: Path, reference: str, spec_version: str) -> None:
+def _verify_image_sbom(
+    path: Path,
+    reference: str,
+    spec_version: str,
+    architecture: str = "",
+    image_id: str = "",
+) -> None:
     """Check that one SBOM describes the exact image it is published beside.
 
     The binding that matters is the primary component: a CycloneDX document
@@ -179,6 +238,107 @@ def _verify_image_sbom(path: Path, reference: str, spec_version: str) -> None:
                 f"{path.name} purl repository_url is "
                 f"{qualifiers.get('repository_url')!r}, expected {repository!r}"
             )
+    # A scanner that records the architecture must record this platform's, and
+    # an image scanned by digest must record one: that purl is the only place
+    # the document itself says which platform it describes.
+    recorded = _purl_qualifiers(component.get("purl") or "").get("arch")
+    if architecture and recorded and recorded != architecture:
+        _fail(
+            f"{path.name} describes architecture {recorded!r}, expected "
+            f"{architecture!r}"
+        )
+    if architecture and "@sha256:" in reference and not recorded:
+        _fail(f"{path.name} records no architecture for {reference!r}")
+
+    # The scanner records the config digest of the image it read. It has to be
+    # the config of the archive that was scanned, which carries the platform.
+    if image_id:
+        recorded_ids = [
+            prop.get("value")
+            for prop in component.get("properties", [])
+            if isinstance(prop, dict) and prop.get("name") == SBOM_IMAGE_ID
+        ]
+        if recorded_ids != [image_id]:
+            _fail(
+                f"{path.name} records image id(s) {recorded_ids!r}, expected the "
+                f"scanned image config {image_id!r}"
+            )
+
+
+def _verify_platform_archive(
+    name: str,
+    arch: str,
+    local_reference: str,
+    record_path: Path,
+    archive_path: Path,
+) -> Tuple[str, str]:
+    """Join one platform's producer record to the archive that was scanned.
+
+    The build leg writes the record next to the archive. Nothing in it is
+    trusted: the archive is hashed here, and its own manifest and config are
+    read, so a record or SBOM carried over from another image, platform or
+    build disagrees with the bytes. Returns (archive sha256 hex, config digest)."""
+    record = _load_json(record_path, "platform record")
+    if record.get("schema") != PLATFORM_RECORD_SCHEMA:
+        _fail(f"{record_path.name} schema is {record.get('schema')!r}")
+    for field, expected in (
+        ("image", name),
+        ("architecture", arch),
+        ("os", PLATFORM_OS),
+        ("reference", local_reference),
+    ):
+        if record.get(field) != expected:
+            _fail(
+                f"{record_path.name} {field} is {record.get(field)!r}, expected "
+                f"{expected!r} for {name}/{arch}"
+            )
+    if record.get("archive") != archive_path.name:
+        _fail(
+            f"{record_path.name} names archive {record.get('archive')!r}, but "
+            f"{archive_path.name!r} was supplied for {name}/{arch}"
+        )
+
+    if not archive_path.is_file():
+        _fail(f"archive {archive_path.name} for {name}/{arch} does not exist")
+    digest = hashlib.sha256()
+    with archive_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    archive_sha = digest.hexdigest()
+    if record.get("archive_sha256") != archive_sha:
+        _fail(
+            f"{archive_path.name} hashes to {archive_sha}, the record for "
+            f"{name}/{arch} says {record.get('archive_sha256')!r}"
+        )
+
+    try:
+        with tarfile.open(archive_path) as tar:
+            manifest = json.loads(tar.extractfile("manifest.json").read())
+            if not isinstance(manifest, list) or len(manifest) != 1:
+                _fail(f"{archive_path.name} does not hold exactly one image")
+            entry = manifest[0]
+            config_bytes = tar.extractfile(entry["Config"]).read()
+    except (tarfile.TarError, KeyError, AttributeError, ValueError, OSError) as error:
+        _fail(f"{archive_path.name} is not a readable image archive: {error}")
+
+    config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    if record.get("config_digest") != config_digest:
+        _fail(
+            f"{archive_path.name} image config is {config_digest}, the record for "
+            f"{name}/{arch} says {record.get('config_digest')!r}"
+        )
+    if local_reference not in (entry.get("RepoTags") or []):
+        _fail(f"{archive_path.name} is not tagged {local_reference!r}")
+    try:
+        config = json.loads(config_bytes)
+    except ValueError as error:
+        _fail(f"{archive_path.name} image config is not JSON: {error}")
+    if (config.get("os"), config.get("architecture")) != (PLATFORM_OS, arch):
+        _fail(
+            f"{archive_path.name} is {config.get('os')}/{config.get('architecture')}, "
+            f"expected {PLATFORM_OS}/{arch}"
+        )
+    return archive_sha, config_digest
 
 
 def _parse_agent_manifest(path: Path, version: str) -> List[dict]:
@@ -256,6 +416,114 @@ def _published_image_identity(
     return tags
 
 
+def _platform_pairs(values: List[str], flag: str) -> Dict[Tuple[str, str], str]:
+    """Collect ``NAME/ARCH=value`` pairs keyed by (image name, architecture)."""
+    collected: Dict[Tuple[str, str], str] = {}
+    for key, value in _collect_pairs(values, flag).items():
+        name, slash, arch = key.partition("/")
+        if not slash or not name or arch not in IMAGE_PLATFORMS:
+            _fail(
+                f"{flag} expects NAME/ARCH=value with ARCH one of "
+                f"{', '.join(IMAGE_PLATFORMS)}, got {key!r}"
+            )
+        collected[(name, arch)] = value
+    return collected
+
+
+def _platform_components(
+    name: str,
+    repository: str,
+    args: argparse.Namespace,
+    publishing: bool,
+    index_digest: Optional[str],
+    maps: Dict[str, Dict[Tuple[str, str], str]],
+    seen: Dict[str, Dict[str, str]],
+) -> List[dict]:
+    """Describe each platform image of one product image, refusing any gap."""
+    platforms: List[dict] = []
+    seen_digests: Dict[str, str] = {}
+    for arch in IMAGE_PLATFORMS:
+        key = (name, arch)
+        missing = [
+            flag for flag, mapping in maps.items() if key not in mapping
+        ]
+        if missing:
+            _fail(
+                f"{name} has no {', '.join(sorted(missing))} for {PLATFORM_OS}/{arch}; "
+                "every image is described for every supported platform"
+            )
+        reference = maps["--platform-ref"][key]
+        digest = maps.get("--platform-digest", {}).get(key)
+        if publishing:
+            if not digest or not DIGEST_RE.fullmatch(digest):
+                _fail(f"--platform-digest for {name}/{arch} is not a sha256 digest")
+            if digest == index_digest:
+                _fail(f"{name}/{arch} digest equals the index digest; it is not a platform image")
+            if digest in seen_digests:
+                _fail(
+                    f"{name}/{arch} and {name}/{seen_digests[digest]} carry the same "
+                    "digest; a platform image was recorded twice"
+                )
+            seen_digests[digest] = arch
+            expected_reference = f"{repository}@{digest}"
+        else:
+            if digest:
+                _fail(
+                    f"--platform-digest given for {name}/{arch} in a validation run; "
+                    "nothing was published"
+                )
+            expected_reference = f"{repository}:{args.version}-{arch}"
+        if reference != expected_reference:
+            _fail(
+                f"--platform-ref for {name}/{arch} is {reference!r}, expected "
+                f"{expected_reference!r}"
+            )
+
+        archive_sha, image_id = _verify_platform_archive(
+            name,
+            arch,
+            f"{repository}:{args.version}-{arch}",
+            Path(maps["--platform-record"][key]),
+            Path(maps["--platform-archive"][key]),
+        )
+        # Across every image and platform: two entries sharing bytes or a
+        # config means one build was recorded under two names.
+        for label, value in (("archive", archive_sha), ("image config", image_id)):
+            earlier = seen[label].get(value)
+            if earlier:
+                _fail(
+                    f"{name}/{arch} and {earlier} carry the same {label}; "
+                    "one platform image was recorded twice"
+                )
+            seen[label][value] = f"{name}/{arch}"
+
+        sbom_path = maps["--platform-sbom"][key]
+        _verify_image_sbom(
+            Path(sbom_path), reference, args.sbom_spec_version, arch, image_id
+        )
+        platforms.append(
+            {
+                "os": PLATFORM_OS,
+                "architecture": arch,
+                "reference": reference,
+                "digest": digest,
+                "pull_by_digest": f"{repository}@{digest}" if digest else None,
+                "scanned_archive_sha256": archive_sha,
+                "image_id": image_id,
+                "sbom": {
+                    "file": Path(sbom_path).name,
+                    "format": "CycloneDX",
+                    "spec_version": args.sbom_spec_version,
+                    "location": "release-asset" if publishing else "workflow-artifact",
+                },
+                "attestations": (
+                    sorted(args.platform_attestations) if publishing else []
+                ),
+            }
+        )
+    return platforms
+
+
 def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
     references = _collect_pairs(args.image_ref, "--image-ref")
     if not references:
@@ -263,10 +531,22 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
 
     digests = _collect_pairs(args.image_digest, "--image-digest")
     tag_lists = _collect_pairs(args.image_tags, "--image-tags")
-    sboms = _collect_pairs(args.image_sbom, "--image-sbom")
+    maps = {
+        "--platform-ref": _platform_pairs(args.platform_ref, "--platform-ref"),
+        "--platform-sbom": _platform_pairs(args.platform_sbom, "--platform-sbom"),
+        "--platform-record": _platform_pairs(args.platform_record, "--platform-record"),
+        "--platform-archive": _platform_pairs(
+            args.platform_archive, "--platform-archive"
+        ),
+    }
+    platform_digests = _platform_pairs(args.platform_digest, "--platform-digest")
 
-    for flag, given in (("--image-digest", digests), ("--image-tags", tag_lists), ("--image-sbom", sboms)):
+    for flag, given in (("--image-digest", digests), ("--image-tags", tag_lists)):
         unknown = sorted(set(given) - set(references))
+        if unknown:
+            _fail(f"{flag} names {unknown[0]!r}, which has no --image-ref")
+    for flag, mapping in {**maps, "--platform-digest": platform_digests}.items():
+        unknown = sorted({name for name, _ in mapping} - set(references))
         if unknown:
             _fail(f"{flag} names {unknown[0]!r}, which has no --image-ref")
 
@@ -285,15 +565,13 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
         )
 
     components: List[dict] = []
+    seen: Dict[str, Dict[str, str]] = {"archive": {}, "image config": {}}
     for name in sorted(references):
         if not PACKAGE_RE.fullmatch(name):
             _fail(f"{name!r} is not a valid package name")
 
         reference = references[name]
         repository = f"{args.registry}/{args.owner}/{name}"
-        sbom_path = sboms.get(name)
-        if not sbom_path:
-            _fail(f"no --image-sbom for {name}; every published image ships an SBOM")
 
         digest = digests.get(name)
         if publishing:
@@ -307,9 +585,8 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
             )
         else:
             # The reference must be this component's own registry, owner, name
-            # and version. Without it a swapped pair (one image's reference
-            # and its SBOM recorded under the other's name) is self-consistent
-            # and would be described as the wrong component.
+            # and version. Without it a swapped pair is self-consistent and
+            # would be described as the wrong component.
             expected_reference = f"{repository}:{args.version}"
             if reference != expected_reference:
                 _fail(
@@ -318,25 +595,33 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
                 )
             tags = []
 
-        _verify_image_sbom(Path(sbom_path), reference, args.sbom_spec_version)
+        merged = dict(maps)
+        if publishing:
+            merged["--platform-digest"] = platform_digests
+        else:
+            claimed = sorted(arch for (n, arch) in platform_digests if n == name)
+            if claimed:
+                _fail(
+                    f"--platform-digest given for {name}/{claimed[0]} in a validation "
+                    "run; nothing was published"
+                )
+        platforms = _platform_components(
+            name, repository, args, publishing, digest, merged, seen
+        )
 
-        component = {
-            "name": name,
-            "kind": "container-image",
-            "registry": args.registry,
-            "repository": repository,
-            "digest": digest,
-            "tags": tags,
-            "pull_by_digest": f"{repository}@{digest}" if digest else None,
-            "sbom": {
-                "file": Path(sbom_path).name,
-                "format": "CycloneDX",
-                "spec_version": args.sbom_spec_version,
-                "location": "release-asset" if publishing else "workflow-artifact",
-            },
-            "attestations": sorted(args.attestations) if publishing else [],
-        }
-        components.append(component)
+        components.append(
+            {
+                "name": name,
+                "kind": "container-image",
+                "registry": args.registry,
+                "repository": repository,
+                "digest": digest,
+                "tags": tags,
+                "pull_by_digest": f"{repository}@{digest}" if digest else None,
+                "platforms": platforms,
+                "attestations": sorted(args.index_attestations) if publishing else [],
+            }
+        )
     return components
 
 
@@ -438,8 +723,10 @@ def _build_index(args: argparse.Namespace) -> dict:
         _fail(f"--commit {args.commit!r} is not a full 40 character commit sha")
     if not REPOSITORY_RE.fullmatch(args.repository):
         _fail(f"--repository {args.repository!r} is not owner/name")
-    if publishing and not args.attestations:
-        _fail("--attestations is required when publishing")
+    if publishing and not args.index_attestations:
+        _fail("--index-attestations is required when publishing")
+    if publishing and not args.platform_attestations:
+        _fail("--platform-attestations is required when publishing")
 
     components = _image_components(args, publishing)
     agent = _agent_component(args, publishing)
@@ -448,6 +735,7 @@ def _build_index(args: argparse.Namespace) -> dict:
 
     index = {
         "schema": SCHEMA,
+        "schema_migration": SCHEMA_MIGRATION,
         "mode": args.mode,
         "product": PRODUCT,
         "version": args.version,
@@ -497,30 +785,58 @@ def _markdown_images(images: List[dict], mode: str, repository: str) -> List[str
         lines += [f"- `{image['repository']}` built, not pushed" for image in images]
         lines.append("")
 
-    lines += ["### Image SBOMs", ""]
+    lines += ["### Platform images and SBOMs", ""]
     for image in images:
-        sbom = image["sbom"]
-        lines.append(
-            f"- `{sbom['file']}` ({sbom['format']} {sbom['spec_version']}) "
-            f"for `{image['name']}`"
-        )
+        for platform in image["platforms"]:
+            sbom = platform["sbom"]
+            where = platform["pull_by_digest"] or platform["reference"]
+            lines.append(
+                f"- `{image['name']}` {platform['os']}/{platform['architecture']}: "
+                f"`{where}`, `{sbom['file']}` ({sbom['format']} {sbom['spec_version']})"
+            )
     lines.append("")
 
     if mode == "publish" and images[0]["attestations"]:
+        provenance = "https://slsa.dev/provenance/v1"
+        cyclonedx = "https://cyclonedx.org/bom"
+        index_kinds = ", ".join(images[0]["attestations"])
         lines += [
             "### Verifying an image",
             "",
+            "Attestations are issued to this repository's release workflow through",
+            "GitHub OIDC; there is no long lived signing key to distribute or rotate.",
+            "They sit at two levels, and each command below verifies one of them.",
+            "",
+            f"The image index (what a tag such as `{images[0]['tags'][0]}` resolves to) carries",
+            f"{index_kinds} only. It has no SBOM of its own; its SBOMs are the per",
+            "platform ones, attested on the platform image digests.",
+            "",
+            "Index provenance, for each image:",
+            "",
             "```sh",
-            f"gh attestation verify oci://{images[0]['pull_by_digest']} \\",
-            f"    --repo {repository}",
+        ]
+        for image in images:
+            lines += [
+                f"gh attestation verify oci://{image['pull_by_digest']} \\",
+                f"    --repo {repository} --predicate-type {provenance}",
+            ]
+        lines += [
             "```",
             "",
-            "The same command verifies each image above. It checks the build",
-            "provenance and the SBOM attestation, both issued to this repository's",
-            "release workflow through GitHub OIDC. There is no long lived signing",
-            "key to distribute or rotate.",
+            "Platform image provenance and SBOM, for each platform image listed above",
+            "(the digest is the one in its `docker pull` reference):",
             "",
+            "```sh",
         ]
+        for image in images:
+            for platform in image["platforms"]:
+                for kind, predicate in (("provenance", provenance), ("sbom", cyclonedx)):
+                    if kind in platform["attestations"]:
+                        lines += [
+                            f"gh attestation verify oci://{platform['pull_by_digest']} \\",
+                            f"    --repo {repository} --predicate-type {predicate}",
+                        ]
+        lines += ["```", ""]
     return lines
 
 
@@ -638,17 +954,23 @@ def main() -> int:
         metavar="NAME=tag[,tag]",
         help="tags a published image was pushed under",
     )
+    for flag, meta, text in (
+        ("--platform-ref", "NAME/ARCH=REFERENCE", "platform image that was built and scanned"),
+        ("--platform-digest", "NAME/ARCH=sha256:...", "digest of a published platform image"),
+        ("--platform-sbom", "NAME/ARCH=PATH", "CycloneDX SBOM generated from that platform image"),
+        ("--platform-record", "NAME/ARCH=PATH", "producer record written beside the scanned archive"),
+        ("--platform-archive", "NAME/ARCH=PATH", "the scanned image archive, verified byte for byte"),
+    ):
+        parser.add_argument(flag, action="append", default=[], metavar=meta, help=text)
     parser.add_argument(
-        "--image-sbom",
-        action="append",
-        default=[],
-        metavar="NAME=PATH",
-        help="CycloneDX SBOM generated from that image",
+        "--index-attestations",
+        default="",
+        help="comma separated attestation kinds issued for every image index",
     )
     parser.add_argument(
-        "--attestations",
+        "--platform-attestations",
         default="",
-        help="comma separated attestation kinds issued for every published image",
+        help="comma separated attestation kinds issued for every platform image",
     )
     parser.add_argument("--agent-tag", default="", help="agent release tag to reference")
     parser.add_argument("--agent-version", default="", help="agent release version, e.g. v1.0.0")
@@ -675,7 +997,12 @@ def main() -> int:
     parser.add_argument("--out-markdown", required=True, type=Path)
     args = parser.parse_args()
 
-    args.attestations = [part.strip() for part in args.attestations.split(",") if part.strip()]
+    for name in ("index_attestations", "platform_attestations"):
+        setattr(
+            args,
+            name,
+            [part.strip() for part in getattr(args, name).split(",") if part.strip()],
+        )
 
     index = _build_index(args)
 

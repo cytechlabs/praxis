@@ -1,10 +1,14 @@
 # Whole-product release pipeline.
 #
 # Builds the production backend, frontend, and bundled OpenBao runtime images
-# once, gates them, then promotes those exact image artifacts to GHCR as three
-# packages, generates a CycloneDX SBOM from each published digest, attests build
-# provenance and the SBOM with keyless GitHub OIDC, and attaches a generated
-# release index to the GitHub Release.
+# once per platform (linux/amd64 and linux/arm64), each on a native runner of
+# that architecture, gates every platform archive, then promotes those exact
+# archives to GHCR as three packages. Each package is an immutable per-platform
+# tag per architecture plus one OCI index, created from exactly the two gated
+# platform digests, under the version tag. A CycloneDX SBOM is generated from
+# each published platform digest, build provenance and the SBOM are attested
+# with keyless GitHub OIDC, and a generated release index is attached to the
+# GitHub Release.
 #
 # Two entry points:
 #
@@ -16,7 +20,8 @@
 # The images that reach the registry are the images that passed the
 # vulnerability gate. `build` produces them once, archives them, and holds a
 # read-only token; `publish` loads those archives and pushes them without
-# running a Dockerfile again. Rebuilding in the publish job would mean shipping
+# running a Dockerfile again. The archives it loads are checked against the
+# hashes the build recorded before scanning. Rebuilding in the publish job would mean shipping
 # bytes that no gate ever saw, because base images and package repositories can
 # move between two builds of one commit.
 #
@@ -172,6 +177,14 @@ jobs:
           # another.
           if [ "$PAID_BACKEND" = "true" ]; then
             praxis_ee=1
+            # The paid image holds private bytes. Handing it from the build job
+            # to the publish job needs an artifact, and this repository is
+            # public, so artifacts are readable by anyone who can read it.
+            # Until a private staging path exists, only a dry run is allowed.
+            if [ "$publish" = "true" ]; then
+              echo "a paid image cannot be published: no private image staging is configured" >&2
+              exit 1
+            fi
           else
             praxis_ee=0
           fi
@@ -230,16 +243,79 @@ jobs:
           npx eslint src
           npx tsc --noEmit
 
-  # The only job that runs a Dockerfile. It builds each image once, archives
-  # exactly those bytes, gates the archive, and describes it. The publish job
-  # promotes the archives unchanged, so nothing reaches the registry that this
-  # job did not scan.
-  build:
-    name: Build + gate (no publish)
+  # Pins the paid release exactly once, before either platform leg starts. The
+  # release tag and the distribution version it must carry are repository
+  # secrets (so they never appear in the public run page or logs); this job
+  # proves that release is complete for every architecture and at that one
+  # version, and publishes only a hash of its wheel set. Each leg downloads the
+  # same tag again and must reproduce the hash, so the two legs cannot see
+  # different bytes or versions.
+  paid-pin:
+    name: Pin the paid wheel release
     needs: verify
+    if: ${{ needs.verify.outputs.praxis_ee == '1' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      pin: ${{ steps.pin.outputs.pin }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Resolve and check the pinned release
+        id: pin
+        env:
+          GH_TOKEN: ${{ secrets.PRAXIS_EE_DEPLOY_TOKEN }}
+          PAID_TAG: ${{ secrets.PRAXIS_EE_RELEASE_TAG }}
+          PAID_VERSION: ${{ secrets.PRAXIS_EE_WHEEL_VERSION }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "${PAID_TAG:-}" ] || [ -z "${PAID_VERSION:-}" ]; then
+            echo "a paid-capable build needs its deploy token, release tag and wheel version configured" >&2
+            exit 1
+          fi
+          mkdir -p ee-staging
+          gh release download "$PAID_TAG" --repo "${{ env.OWNER }}/praxis-ee" \
+            --pattern 'praxis_ee-*.whl' --dir ee-staging >/dev/null 2>&1 \
+            || { echo "the pinned paid release could not be downloaded (details withheld)" >&2; exit 1; }
+          python3 scripts/select-paid-wheel.py --source ee-staging --python 3.14 \
+            --expected-version "$PAID_VERSION" --check-all-arches --quiet >/dev/null
+          pin="$(cd ee-staging && sha256sum -- *.whl | sort -k2 | sha256sum | cut -d' ' -f1)"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+
+  # The only job that runs a Dockerfile. It runs once per platform, each on a
+  # native runner of that architecture, builds each image once, archives
+  # exactly those bytes, gates the archive, and describes it. The publish job
+  # promotes the archives unchanged, so nothing reaches the registry that this
+  # job did not scan. A platform image is never produced by emulation.
+  build:
+    name: Build + gate (${{ matrix.arch }}, no publish)
+    needs: [verify, paid-pin]
+    if: >-
+      ${{ !cancelled() && needs.verify.result == 'success' &&
+      (needs.paid-pin.result == 'success' || needs.paid-pin.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    # The pinned build action otherwise uploads a .dockerbuild record (build
+    # inputs, logs, provenance detail) and writes a build summary as public
+    # artifacts. A paid build must not leave either in a public repository.
+    # Job level, so every build step in a paid run inherits it.
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: ${{ needs.verify.outputs.praxis_ee == '1' && 'false' || 'true' }}
+      DOCKER_BUILD_SUMMARY: ${{ needs.verify.outputs.praxis_ee == '1' && 'false' || 'true' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -255,6 +331,35 @@ jobs:
           actual="$(git rev-parse HEAD)"
           if [ "$actual" != "$EXPECTED" ]; then
             echo "checked out $actual, expected the verified commit $EXPECTED" >&2
+            exit 1
+          fi
+
+      # The runner has to be the architecture this leg claims to build, or the
+      # evidence would describe one platform under the other's name.
+      - name: Say what a paid dry run withholds
+        if: ${{ needs.verify.outputs.praxis_ee == '1' }}
+        run: |
+          {
+            echo "### Paid dry run"
+            echo
+            echo "Nothing from this run is uploaded: the backend image contains the"
+            echo "private capability wheel and this repository is public, so its"
+            echo "archives, SBOMs and scan reports stay in the build runner. They"
+            echo "were verified inside each build leg instead."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Confirm the runner architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) native=amd64 ;;
+            aarch64 | arm64) native=arm64 ;;
+            *) native=unknown ;;
+          esac
+          if [ "$native" != "$ARCH" ]; then
+            echo "this runner is $native, the leg builds $ARCH" >&2
             exit 1
           fi
 
@@ -275,22 +380,44 @@ jobs:
         if: ${{ needs.verify.outputs.praxis_ee == '1' }}
         env:
           GH_TOKEN: ${{ secrets.PRAXIS_EE_DEPLOY_TOKEN }}
+          PAID_TAG: ${{ secrets.PRAXIS_EE_RELEASE_TAG }}
+          PAID_VERSION: ${{ secrets.PRAXIS_EE_WHEEL_VERSION }}
+          PIN: ${{ needs.paid-pin.outputs.pin }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "a paid-capable build was requested but its deploy token is not configured" >&2
             exit 1
           fi
-          mkdir -p backend/ee-wheels
-          gh release download --repo "${{ env.OWNER }}/praxis-ee" \
-            --pattern 'praxis_ee-*.whl' --dir backend/ee-wheels
-          ls backend/ee-wheels/praxis_ee-*.whl
+          mkdir -p ee-staging
+          gh release download "$PAID_TAG" --repo "${{ env.OWNER }}/praxis-ee" \
+            --pattern 'praxis_ee-*.whl' --dir ee-staging >/dev/null 2>&1 \
+            || { echo "the pinned paid release could not be downloaded (details withheld)" >&2; exit 1; }
+
+          # Both legs must see exactly the wheel set the pin job checked.
+          seen="$(cd ee-staging && sha256sum -- *.whl | sort -k2 | sha256sum | cut -d' ' -f1)"
+          if [ "$seen" != "$PIN" ]; then
+            echo "the paid release changed between the pin and this leg" >&2
+            exit 1
+          fi
+
+          # The paid release may carry one wheel per architecture. Each
+          # platform leg bundles exactly the one its interpreter (the Python
+          # of backend/Dockerfile.prod) and architecture can install, chosen
+          # by packaging tag compatibility and checked against the wheel's own
+          # metadata and the pinned version. Names, versions and paths stay out
+          # of this public log.
+          python3 scripts/select-paid-wheel.py \
+            --source ee-staging --dest backend/ee-wheels \
+            --arch "${{ matrix.arch }}" --python 3.14 \
+            --expected-version "$PAID_VERSION" --quiet >/dev/null
 
       - name: Build backend
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: ./backend
           file: ./backend/Dockerfile.prod
+          platforms: linux/${{ matrix.arch }}
           push: false
           load: true
           build-args: |
@@ -299,20 +426,21 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.verify.outputs.commit }}
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
-          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}:${{ needs.verify.outputs.version }}
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
 
       - name: Build frontend
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: ./frontend-next
           file: ./frontend-next/Dockerfile.prod
+          platforms: linux/${{ matrix.arch }}
           push: false
           load: true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.verify.outputs.commit }}
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
-          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
 
       # The bundled secrets runtime. Its base is pinned by digest in the
       # Dockerfile; the packages added on top are whatever the base's Alpine
@@ -323,13 +451,54 @@ jobs:
         with:
           context: ./vault
           file: ./vault/Dockerfile.openbao-runtime
+          platforms: linux/${{ matrix.arch }}
           push: false
           load: true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.verify.outputs.commit }}
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
-          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
+
+      # Bind the loaded image to the platform it was meant to be. A build that
+      # silently produced another architecture would otherwise be scanned,
+      # described and promoted under the wrong name.
+      - name: Confirm each built image is the leg's platform
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
+            ref="${REGISTRY}/${OWNER}/${package}:${VERSION}-${ARCH}"
+            got="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")"
+            if [ "$got" != "linux/${ARCH}" ]; then
+              echo "$ref is $got, expected linux/${ARCH}" >&2
+              exit 1
+            fi
+          done
+
+      # Each image has to start on the platform it claims, before it is
+      # archived. This is a smoke check of the native binaries and extensions,
+      # not a substitute for the stack-level qualification.
+      - name: Smoke each built image on its own platform
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) machine=x86_64 ;;
+            arm64) machine=aarch64 ;;
+          esac
+          prefix="${REGISTRY}/${OWNER}/"
+          suffix=":${VERSION}-${ARCH}"
+          docker run --rm --entrypoint python "${prefix}${BACKEND_PACKAGE}${suffix}" -c \
+            "import platform, psutil, cryptography, pydantic_core, sqlalchemy, fastapi; assert platform.machine() == '${machine}', platform.machine()"
+          docker run --rm --entrypoint node "${prefix}${FRONTEND_PACKAGE}${suffix}" -e \
+            "const want = '${ARCH}' === 'amd64' ? 'x64' : 'arm64'; if (process.arch !== want) { console.error(process.arch); process.exit(1); }"
+          docker run --rm --entrypoint sh "${prefix}${OPENBAO_PACKAGE}${suffix}" -c \
+            "test \"\$(uname -m)\" = '${machine}' && bao version && jq --version && openssl version"
 
       # Archive first, then gate the archive. The tar is what the publish job
       # loads and pushes, so scanning it is the strongest available statement
@@ -337,40 +506,67 @@ jobs:
       - name: Archive the built images
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          mkdir -p images
-          docker save --output images/backend.tar \
-            "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}"
-          docker save --output images/frontend.tar \
-            "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}"
-          docker save --output images/openbao.tar \
-            "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}"
+          mkdir -p images scan-evidence
+          for pair in "backend:$BACKEND_PACKAGE" "frontend:$FRONTEND_PACKAGE" "openbao:$OPENBAO_PACKAGE"; do
+            short="${pair%%:*}"
+            package="${pair#*:}"
+            docker save --output "images/${short}-${ARCH}.tar" \
+              "${REGISTRY}/${OWNER}/${package}:${VERSION}-${ARCH}"
+          done
           ls -la images
 
+          # One producer record per image and platform, written beside the
+          # archive it describes. The index builder re-derives every field
+          # that can be derived (archive hash, config digest, platform) from
+          # the archive itself and refuses a record that disagrees.
+          for pair in "backend:$BACKEND_PACKAGE" "frontend:$FRONTEND_PACKAGE" "openbao:$OPENBAO_PACKAGE"; do
+            short="${pair%%:*}"
+            package="${pair#*:}"
+            archive="images/${short}-${ARCH}.tar"
+            reference="${REGISTRY}/${OWNER}/${package}:${VERSION}-${ARCH}"
+            config="$(tar -xOf "$archive" manifest.json | jq -r '.[0].Config')"
+            config_digest="sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d' ' -f1)"
+            jq -n \
+              --arg image "$package" --arg arch "$ARCH" --arg reference "$reference" \
+              --arg archive "${short}-${ARCH}.tar" \
+              --arg archive_sha256 "$(sha256sum "$archive" | cut -d' ' -f1)" \
+              --arg config_digest "$config_digest" \
+              --arg docker_image_id "$(docker image inspect --format '{{.Id}}' "$reference")" \
+              --arg runner_machine "$(uname -m)" --arg scanner "trivy ${TRIVY_VERSION}" \
+              '{schema: "praxis.platform-record/1", image: $image, os: "linux",
+                architecture: $arch, reference: $reference, archive: $archive,
+                archive_sha256: $archive_sha256, config_digest: $config_digest,
+                docker_image_id: $docker_image_id, runner_machine: $runner_machine,
+                scanner: $scanner}' \
+              > "scan-evidence/producer-${short}-${ARCH}-${VERSION}.json"
+          done
+
           # Evidence that ties every scan below to the exact bytes it covered.
-          mkdir -p scan-evidence
-          (cd images && sha256sum backend.tar frontend.tar openbao.tar) \
-            > "scan-evidence/archives-${VERSION}.sha256"
+          (cd images && sha256sum ./*-"${ARCH}".tar) \
+            > "scan-evidence/archives-${ARCH}-${VERSION}.sha256"
           for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
             printf '%s %s\n' "$package" \
-              "$(docker image inspect --format '{{.Id}}' "${REGISTRY}/${OWNER}/${package}:${VERSION}")"
-          done > "scan-evidence/image-ids-${VERSION}.txt"
-          echo "scanner: trivy ${TRIVY_VERSION}" > "scan-evidence/scanner-${VERSION}.txt"
-          cat "scan-evidence/archives-${VERSION}.sha256" "scan-evidence/image-ids-${VERSION}.txt"
+              "$(docker image inspect --format '{{.Id}}' "${REGISTRY}/${OWNER}/${package}:${VERSION}-${ARCH}")"
+          done > "scan-evidence/image-ids-${ARCH}-${VERSION}.txt"
+          echo "scanner: trivy ${TRIVY_VERSION}" > "scan-evidence/scanner-${ARCH}-${VERSION}.txt"
+          echo "runner: $(uname -m) ${RUNNER_OS:-} ${RUNNER_ARCH:-}" >> "scan-evidence/scanner-${ARCH}-${VERSION}.txt"
+          cat "scan-evidence/archives-${ARCH}-${VERSION}.sha256" "scan-evidence/image-ids-${ARCH}-${VERSION}.txt"
 
       # Persistent reporting beside the CRITICAL gate. Every HIGH and CRITICAL
-      # finding is recorded per image, unfixed ones included, and never fails
-      # the build: the gate below is what blocks. Dispositioning a finding is
-      # the maintainer's decision, so nothing here suppresses one.
+      # finding is recorded per platform image, unfixed ones included, and never
+      # fails the build: the gate below is what blocks. Dispositioning a finding
+      # is the maintainer's decision, so nothing here suppresses one.
 
       - name: Trivy report (backend archive) - HIGH and CRITICAL, including unfixed
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/backend.tar
+          input: images/backend-${{ matrix.arch }}.tar
           format: json
-          output: scan-evidence/trivy-report-backend-${{ needs.verify.outputs.version }}.json
+          output: scan-evidence/trivy-report-backend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.json
           severity: HIGH,CRITICAL
           exit-code: '0'
           ignore-unfixed: false
@@ -380,9 +576,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/frontend.tar
+          input: images/frontend-${{ matrix.arch }}.tar
           format: json
-          output: scan-evidence/trivy-report-frontend-${{ needs.verify.outputs.version }}.json
+          output: scan-evidence/trivy-report-frontend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.json
           severity: HIGH,CRITICAL
           exit-code: '0'
           ignore-unfixed: false
@@ -392,9 +588,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/openbao.tar
+          input: images/openbao-${{ matrix.arch }}.tar
           format: json
-          output: scan-evidence/trivy-report-openbao-${{ needs.verify.outputs.version }}.json
+          output: scan-evidence/trivy-report-openbao-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.json
           severity: HIGH,CRITICAL
           exit-code: '0'
           ignore-unfixed: false
@@ -404,9 +600,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/backend.tar
+          input: images/backend-${{ matrix.arch }}.tar
           format: table
-          output: scan-evidence/trivy-gate-backend-${{ needs.verify.outputs.version }}.txt
+          output: scan-evidence/trivy-gate-backend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.txt
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
@@ -416,9 +612,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/frontend.tar
+          input: images/frontend-${{ matrix.arch }}.tar
           format: table
-          output: scan-evidence/trivy-gate-frontend-${{ needs.verify.outputs.version }}.txt
+          output: scan-evidence/trivy-gate-frontend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.txt
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
@@ -428,20 +624,22 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          input: images/openbao.tar
+          input: images/openbao-${{ matrix.arch }}.tar
           format: table
-          output: scan-evidence/trivy-gate-openbao-${{ needs.verify.outputs.version }}.txt
+          output: scan-evidence/trivy-gate-openbao-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.txt
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
           vuln-type: os,library
 
       - name: Summarize scan evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.verify.outputs.praxis_ee != '1' }}
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           {
-            echo "### Container scan evidence (Trivy ${TRIVY_VERSION})"
+            echo "### Container scan evidence, linux/${ARCH} (Trivy ${TRIVY_VERSION})"
             echo
             echo "| Image | HIGH | CRITICAL | of which unfixed |"
             echo "| --- | --- | --- | --- |"
@@ -455,10 +653,10 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload scan evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.verify.outputs.praxis_ee != '1' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-scan-evidence-${{ needs.verify.outputs.version }}
+          name: release-scan-evidence-${{ needs.verify.outputs.version }}-${{ matrix.arch }}
           path: scan-evidence/
           if-no-files-found: error
           retention-days: 90
@@ -470,25 +668,109 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}:${{ needs.verify.outputs.version }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
           format: cyclonedx
-          output: sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-backend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
 
       - name: SBOM (frontend)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
           format: cyclonedx
-          output: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-frontend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
 
       - name: SBOM (openbao)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}-${{ matrix.arch }}
           format: cyclonedx
-          output: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-openbao-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
+
+      # Runs in every mode, including a paid dry run whose archives are not
+      # uploaded: the archive hashes, config digests, platform and SBOM image
+      # ids are proven here, in the job that holds the archives.
+      - name: Verify the archives against their records and SBOMs
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-platform-archives.py \
+            --registry "$REGISTRY" --owner "$OWNER" \
+            --version "$VERSION" --arch "$ARCH" \
+            --sbom-spec-version "$SBOM_SPEC_VERSION"
+
+      - name: Upload platform SBOMs
+        if: ${{ needs.verify.outputs.praxis_ee != '1' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-validation-${{ needs.verify.outputs.version }}-${{ matrix.arch }}
+          path: |
+            sbom-backend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-frontend-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-openbao-${{ matrix.arch }}-${{ needs.verify.outputs.version }}.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # The gated bytes themselves. The publish job promotes them, and the
+      # validation index job re-reads them in a clean job, so a dry run
+      # uploads them too (one day) and exercises the same verification.
+      #
+      # Never for a paid run: the paid backend image contains the private
+      # capability wheel, and this repository is public, so its Actions
+      # artifacts are readable by anyone who can read the repository. The
+      # transfer would also come before the publication boundary. Paid
+      # publication is refused in `verify` until private staging exists.
+      - name: Upload the gated images
+        if: ${{ needs.verify.outputs.praxis_ee != '1' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-images-${{ needs.verify.outputs.version }}-${{ matrix.arch }}
+          path: |
+            images/backend-${{ matrix.arch }}.tar
+            images/frontend-${{ matrix.arch }}.tar
+            images/openbao-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assembles the release index in validation form from both platform legs'
+  # evidence. It never writes: a dry run ends here, with the same index shape a
+  # publication produces except for registry digests.
+  validation-index:
+    name: Validation release index
+    needs: [verify, build]
+    # A paid run uploads no archives, SBOMs or reports (see the build job), so
+    # there is nothing here to re-read. Each build leg has already verified
+    # its own archives, records and SBOMs.
+    if: ${{ needs.verify.outputs.praxis_ee != '1' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-validation-${{ needs.verify.outputs.version }}-*
+          path: .
+          merge-multiple: true
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-scan-evidence-${{ needs.verify.outputs.version }}-*
+          path: scan-evidence
+          merge-multiple: true
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-images-${{ needs.verify.outputs.version }}-*
+          path: images
 
       - name: Assemble validation release index
         env:
@@ -510,17 +792,38 @@ jobs:
             --workflow '.github/workflows/publish.yml' \
             --run-id "${{ github.run_id }}" \
             --image-ref "${BACKEND_PACKAGE}=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}" \
-            --image-sbom "${BACKEND_PACKAGE}=sbom-backend-${VERSION}.cdx.json" \
+            --platform-ref "${BACKEND_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}-amd64" \
+            --platform-sbom "${BACKEND_PACKAGE}/amd64=sbom-backend-amd64-${VERSION}.cdx.json" \
+            --platform-record "${BACKEND_PACKAGE}/amd64=scan-evidence/producer-backend-amd64-${VERSION}.json" \
+            --platform-archive "${BACKEND_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/backend-amd64.tar" \
+            --platform-ref "${BACKEND_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}-arm64" \
+            --platform-sbom "${BACKEND_PACKAGE}/arm64=sbom-backend-arm64-${VERSION}.cdx.json" \
+            --platform-record "${BACKEND_PACKAGE}/arm64=scan-evidence/producer-backend-arm64-${VERSION}.json" \
+            --platform-archive "${BACKEND_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/backend-arm64.tar" \
             --image-ref "${FRONTEND_PACKAGE}=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}" \
-            --image-sbom "${FRONTEND_PACKAGE}=sbom-frontend-${VERSION}.cdx.json" \
+            --platform-ref "${FRONTEND_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}-amd64" \
+            --platform-sbom "${FRONTEND_PACKAGE}/amd64=sbom-frontend-amd64-${VERSION}.cdx.json" \
+            --platform-record "${FRONTEND_PACKAGE}/amd64=scan-evidence/producer-frontend-amd64-${VERSION}.json" \
+            --platform-archive "${FRONTEND_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/frontend-amd64.tar" \
+            --platform-ref "${FRONTEND_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}-arm64" \
+            --platform-sbom "${FRONTEND_PACKAGE}/arm64=sbom-frontend-arm64-${VERSION}.cdx.json" \
+            --platform-record "${FRONTEND_PACKAGE}/arm64=scan-evidence/producer-frontend-arm64-${VERSION}.json" \
+            --platform-archive "${FRONTEND_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/frontend-arm64.tar" \
             --image-ref "${OPENBAO_PACKAGE}=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}" \
-            --image-sbom "${OPENBAO_PACKAGE}=sbom-openbao-${VERSION}.cdx.json" \
+            --platform-ref "${OPENBAO_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}-amd64" \
+            --platform-sbom "${OPENBAO_PACKAGE}/amd64=sbom-openbao-amd64-${VERSION}.cdx.json" \
+            --platform-record "${OPENBAO_PACKAGE}/amd64=scan-evidence/producer-openbao-amd64-${VERSION}.json" \
+            --platform-archive "${OPENBAO_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/openbao-amd64.tar" \
+            --platform-ref "${OPENBAO_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}-arm64" \
+            --platform-sbom "${OPENBAO_PACKAGE}/arm64=sbom-openbao-arm64-${VERSION}.cdx.json" \
+            --platform-record "${OPENBAO_PACKAGE}/arm64=scan-evidence/producer-openbao-arm64-${VERSION}.json" \
+            --platform-archive "${OPENBAO_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/openbao-arm64.tar" \
             --agent-tag "agent-v${BASE_VERSION}" \
             --agent-version "v${BASE_VERSION}" \
             --gate 'source verification|passed|Backend migrations and tests plus frontend lint and type check ran against this commit.' \
             --gate 'release readiness|passed|Package metadata across the repository matches the release version.' \
-            --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived images.' \
-            --report "container scan evidence, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived linux/amd64 and linux/arm64 images.' \
+            --report "container scan evidence per platform, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --out-json release-index.json \
             --out-markdown release-index.md
           cat release-index.md
@@ -529,35 +832,19 @@ jobs:
         with:
           name: release-validation-${{ needs.verify.outputs.version }}
           path: |
-            sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
-            sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
-            sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
             release-index.json
             release-index.md
           if-no-files-found: error
           retention-days: 30
 
-      # The gated bytes themselves, carried to the publish job. Only uploaded
-      # for a run that will publish; a dry run has nothing to promote.
-      - name: Upload the gated images
-        if: ${{ needs.verify.outputs.publish == 'true' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-images-${{ needs.verify.outputs.version }}
-          path: |
-            images/backend.tar
-            images/frontend.tar
-            images/openbao.tar
-          if-no-files-found: error
-          retention-days: 1
-
   # Promotion only. This job never runs a Dockerfile: it loads the archives the
   # gate accepted and pushes them unchanged.
   publish:
     name: Promote images + release
-    needs: [verify, build]
+    needs: [verify, build, validation-index]
     if: >-
       needs.verify.outputs.publish == 'true' &&
+      needs.verify.outputs.praxis_ee != '1' &&
       github.repository == 'cytechlabs/praxis'
     runs-on: ubuntu-latest
     permissions:
@@ -614,7 +901,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Every check below fails closed: an authoritative not-found is the only
-      # answer that lets publication continue.
+      # answer that lets publication continue. The per-platform tags are as
+      # immutable as the index tag, so each is checked before anything is pushed.
       - name: Confirm nothing is being overwritten
         env:
           GH_TOKEN: ${{ github.token }}
@@ -625,6 +913,9 @@ jobs:
           scripts/check-release-absence.sh release "${{ github.repository }}" "$TAG"
           for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
             scripts/check-release-absence.sh image "${REGISTRY}/${OWNER}/${package}:${VERSION}"
+            for arch in amd64 arm64; do
+              scripts/check-release-absence.sh image "${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"
+            done
           done
 
       # The published index is the whole-product release record, so the agent
@@ -658,40 +949,94 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: release-images-${{ needs.verify.outputs.version }}
+          pattern: release-images-${{ needs.verify.outputs.version }}-*
           path: images
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-scan-evidence-${{ needs.verify.outputs.version }}-*
+          path: scan-evidence
+          merge-multiple: true
+
+      # The archives downloaded here have to be the archives that were scanned.
+      # Compare each against the hash the build leg recorded before the scan.
+      - name: Confirm the archives are the scanned bytes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            (cd "images/release-images-${VERSION}-${arch}" \
+              && sha256sum --check --strict "../../scan-evidence/archives-${arch}-${VERSION}.sha256")
+          done
 
       - name: Load the gated images
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          docker load --input images/backend.tar
-          docker load --input images/frontend.tar
-          docker load --input images/openbao.tar
-          # Refuse to continue unless the archives carried the exact references
-          # the gate accepted.
-          docker image inspect "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}" >/dev/null
-          docker image inspect "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}" >/dev/null
-          docker image inspect "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}" >/dev/null
+          for arch in amd64 arm64; do
+            for short in backend frontend openbao; do
+              docker load --input "images/release-images-${VERSION}-${arch}/${short}-${arch}.tar"
+            done
+            # Refuse to continue unless every archive carried the exact
+            # reference, platform and image id the gate accepted.
+            for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
+              ref="${REGISTRY}/${OWNER}/${package}:${VERSION}-${arch}"
+              got="$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$ref")"
+              want="linux/${arch} $(awk -v p="$package" '$1 == p {print $2}' "scan-evidence/image-ids-${arch}-${VERSION}.txt")"
+              if [ "$got" != "$want" ]; then
+                echo "$ref is '$got', the gate accepted '$want'" >&2
+                exit 1
+              fi
+            done
+          done
 
       # The promotion helper reserves its stdout for the validated digest and
       # sends push progress to stderr, so the captured value cannot pick up the
       # `digest: sha256:... size: ...` line docker prints when it finishes.
-      - name: Promote images to GHCR
+      - name: Promote the platform images to GHCR
+        id: platforms
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          for pair in "backend:$BACKEND_PACKAGE" "frontend:$FRONTEND_PACKAGE" "openbao:$OPENBAO_PACKAGE"; do
+            short="${pair%%:*}"
+            package="${pair#*:}"
+            for arch in amd64 arm64; do
+              digest="$(scripts/promote-release-images.sh platform \
+                "${REGISTRY}/${OWNER}/${package}" "$VERSION" "$arch")"
+              echo "${short}_${arch}_digest=$digest" >> "$GITHUB_OUTPUT"
+              echo "$short $arch $digest"
+            done
+          done
+
+      # One index per image, built from exactly the platform digests pushed
+      # above and read back from the registry before its digest is accepted.
+      - name: Create the image indexes
         id: promote
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           IS_STABLE: ${{ needs.verify.outputs.is_stable }}
           MAJOR_MINOR: ${{ needs.verify.outputs.major_minor }}
+          BACKEND_AMD64: ${{ steps.platforms.outputs.backend_amd64_digest }}
+          BACKEND_ARM64: ${{ steps.platforms.outputs.backend_arm64_digest }}
+          FRONTEND_AMD64: ${{ steps.platforms.outputs.frontend_amd64_digest }}
+          FRONTEND_ARM64: ${{ steps.platforms.outputs.frontend_arm64_digest }}
+          OPENBAO_AMD64: ${{ steps.platforms.outputs.openbao_amd64_digest }}
+          OPENBAO_ARM64: ${{ steps.platforms.outputs.openbao_arm64_digest }}
         run: |
           set -euo pipefail
-          backend_digest="$(scripts/promote-release-images.sh \
-            "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
-          frontend_digest="$(scripts/promote-release-images.sh \
-            "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
-          openbao_digest="$(scripts/promote-release-images.sh \
-            "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
+          backend_digest="$(scripts/promote-release-images.sh index \
+            "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR" \
+            "$BACKEND_AMD64" "$BACKEND_ARM64")"
+          frontend_digest="$(scripts/promote-release-images.sh index \
+            "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR" \
+            "$FRONTEND_AMD64" "$FRONTEND_ARM64")"
+          openbao_digest="$(scripts/promote-release-images.sh index \
+            "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR" \
+            "$OPENBAO_AMD64" "$OPENBAO_ARM64")"
           {
             echo "backend_digest=$backend_digest"
             echo "frontend_digest=$frontend_digest"
@@ -699,32 +1044,57 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "backend=$backend_digest frontend=$frontend_digest openbao=$openbao_digest"
 
-      # Generated from the digests that were just published, so each SBOM names
-      # exactly the bytes a consumer pulls. build_release_index.py rejects an
-      # SBOM whose primary component is any other image.
-      - name: SBOM (backend)
+      # Generated from the platform digests that were just published, so each
+      # SBOM names exactly the bytes a consumer pulls on that architecture.
+      # build_release_index.py rejects an SBOM whose primary component is any
+      # other image.
+      - name: SBOM (backend amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}@${{ steps.promote.outputs.backend_digest }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}@${{ steps.platforms.outputs.backend_amd64_digest }}
           format: cyclonedx
-          output: sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-backend-amd64-${{ needs.verify.outputs.version }}.cdx.json
 
-      - name: SBOM (frontend)
+      - name: SBOM (backend arm64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}@${{ steps.promote.outputs.frontend_digest }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}@${{ steps.platforms.outputs.backend_arm64_digest }}
           format: cyclonedx
-          output: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-backend-arm64-${{ needs.verify.outputs.version }}.cdx.json
 
-      - name: SBOM (openbao)
+      - name: SBOM (frontend amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}@${{ steps.promote.outputs.openbao_digest }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}@${{ steps.platforms.outputs.frontend_amd64_digest }}
           format: cyclonedx
-          output: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
+          output: sbom-frontend-amd64-${{ needs.verify.outputs.version }}.cdx.json
+
+      - name: SBOM (frontend arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}@${{ steps.platforms.outputs.frontend_arm64_digest }}
+          format: cyclonedx
+          output: sbom-frontend-arm64-${{ needs.verify.outputs.version }}.cdx.json
+
+      - name: SBOM (openbao amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}@${{ steps.platforms.outputs.openbao_amd64_digest }}
+          format: cyclonedx
+          output: sbom-openbao-amd64-${{ needs.verify.outputs.version }}.cdx.json
+
+      - name: SBOM (openbao arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}@${{ steps.platforms.outputs.openbao_arm64_digest }}
+          format: cyclonedx
+          output: sbom-openbao-arm64-${{ needs.verify.outputs.version }}.cdx.json
 
       # Keyless attestations: the signing identity is this workflow, proven
       # through GitHub OIDC and recorded in a public transparency log. There is
@@ -733,51 +1103,118 @@ jobs:
       #
       # One action covers both kinds. actions/attest selects its mode from the
       # inputs: with no sbom-path or predicate it generates SLSA build
-      # provenance, and with sbom-path it attests the SBOM. It supersedes the
-      # attest-build-provenance and attest-sbom wrappers.
-      - name: Attest backend provenance
+      # provenance, and with sbom-path it attests the SBOM. Provenance is issued
+      # for each platform image and for the index consumers pull by tag; the
+      # SBOM is per platform because that is what each SBOM describes.
+      - name: Attest backend amd64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.backend_amd64_digest }}
+          push-to-registry: true
+
+      - name: Attest backend arm64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.backend_arm64_digest }}
+          push-to-registry: true
+
+      - name: Attest backend index provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}
           subject-digest: ${{ steps.promote.outputs.backend_digest }}
           push-to-registry: true
 
-      - name: Attest frontend provenance
+      - name: Attest frontend amd64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.frontend_amd64_digest }}
+          push-to-registry: true
+
+      - name: Attest frontend arm64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.frontend_arm64_digest }}
+          push-to-registry: true
+
+      - name: Attest frontend index provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}
           subject-digest: ${{ steps.promote.outputs.frontend_digest }}
           push-to-registry: true
 
-      - name: Attest openbao provenance
+      - name: Attest openbao amd64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.openbao_amd64_digest }}
+          push-to-registry: true
+
+      - name: Attest openbao arm64 provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.openbao_arm64_digest }}
+          push-to-registry: true
+
+      - name: Attest openbao index provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
           subject-digest: ${{ steps.promote.outputs.openbao_digest }}
           push-to-registry: true
 
-      - name: Attest backend SBOM
+      - name: Attest backend amd64 SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}
-          subject-digest: ${{ steps.promote.outputs.backend_digest }}
-          sbom-path: sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
+          subject-digest: ${{ steps.platforms.outputs.backend_amd64_digest }}
+          sbom-path: sbom-backend-amd64-${{ needs.verify.outputs.version }}.cdx.json
           push-to-registry: true
 
-      - name: Attest frontend SBOM
+      - name: Attest backend arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.BACKEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.backend_arm64_digest }}
+          sbom-path: sbom-backend-arm64-${{ needs.verify.outputs.version }}.cdx.json
+          push-to-registry: true
+
+      - name: Attest frontend amd64 SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}
-          subject-digest: ${{ steps.promote.outputs.frontend_digest }}
-          sbom-path: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+          subject-digest: ${{ steps.platforms.outputs.frontend_amd64_digest }}
+          sbom-path: sbom-frontend-amd64-${{ needs.verify.outputs.version }}.cdx.json
           push-to-registry: true
 
-      - name: Attest openbao SBOM
+      - name: Attest frontend arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.frontend_arm64_digest }}
+          sbom-path: sbom-frontend-arm64-${{ needs.verify.outputs.version }}.cdx.json
+          push-to-registry: true
+
+      - name: Attest openbao amd64 SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
-          subject-digest: ${{ steps.promote.outputs.openbao_digest }}
-          sbom-path: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
+          subject-digest: ${{ steps.platforms.outputs.openbao_amd64_digest }}
+          sbom-path: sbom-openbao-amd64-${{ needs.verify.outputs.version }}.cdx.json
+          push-to-registry: true
+
+      - name: Attest openbao arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
+          subject-digest: ${{ steps.platforms.outputs.openbao_arm64_digest }}
+          sbom-path: sbom-openbao-arm64-${{ needs.verify.outputs.version }}.cdx.json
           push-to-registry: true
 
       - name: Assemble release index
@@ -787,8 +1224,14 @@ jobs:
           COMMIT: ${{ needs.verify.outputs.commit }}
           BASE_VERSION: ${{ needs.verify.outputs.base_version }}
           BACKEND_DIGEST: ${{ steps.promote.outputs.backend_digest }}
+          BACKEND_AMD64_DIGEST: ${{ steps.platforms.outputs.backend_amd64_digest }}
+          BACKEND_ARM64_DIGEST: ${{ steps.platforms.outputs.backend_arm64_digest }}
           FRONTEND_DIGEST: ${{ steps.promote.outputs.frontend_digest }}
+          FRONTEND_AMD64_DIGEST: ${{ steps.platforms.outputs.frontend_amd64_digest }}
+          FRONTEND_ARM64_DIGEST: ${{ steps.platforms.outputs.frontend_arm64_digest }}
           OPENBAO_DIGEST: ${{ steps.promote.outputs.openbao_digest }}
+          OPENBAO_AMD64_DIGEST: ${{ steps.platforms.outputs.openbao_amd64_digest }}
+          OPENBAO_ARM64_DIGEST: ${{ steps.platforms.outputs.openbao_arm64_digest }}
           IS_STABLE: ${{ needs.verify.outputs.is_stable }}
           MAJOR_MINOR: ${{ needs.verify.outputs.major_minor }}
           AGENT_MANIFEST: ${{ steps.agent.outputs.manifest }}
@@ -811,28 +1254,56 @@ jobs:
             --sbom-spec-version "$SBOM_SPEC_VERSION" \
             --workflow '.github/workflows/publish.yml' \
             --run-id "${{ github.run_id }}" \
-            --attestations 'provenance,sbom' \
+            --index-attestations 'provenance' \
+            --platform-attestations 'provenance,sbom' \
             --image-ref "${BACKEND_PACKAGE}=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}@${BACKEND_DIGEST}" \
             --image-digest "${BACKEND_PACKAGE}=${BACKEND_DIGEST}" \
             --image-tags "${BACKEND_PACKAGE}=${tags}" \
-            --image-sbom "${BACKEND_PACKAGE}=sbom-backend-${VERSION}.cdx.json" \
+            --platform-ref "${BACKEND_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}@${BACKEND_AMD64_DIGEST}" \
+            --platform-digest "${BACKEND_PACKAGE}/amd64=${BACKEND_AMD64_DIGEST}" \
+            --platform-sbom "${BACKEND_PACKAGE}/amd64=sbom-backend-amd64-${VERSION}.cdx.json" \
+            --platform-record "${BACKEND_PACKAGE}/amd64=scan-evidence/producer-backend-amd64-${VERSION}.json" \
+            --platform-archive "${BACKEND_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/backend-amd64.tar" \
+            --platform-ref "${BACKEND_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}@${BACKEND_ARM64_DIGEST}" \
+            --platform-digest "${BACKEND_PACKAGE}/arm64=${BACKEND_ARM64_DIGEST}" \
+            --platform-sbom "${BACKEND_PACKAGE}/arm64=sbom-backend-arm64-${VERSION}.cdx.json" \
+            --platform-record "${BACKEND_PACKAGE}/arm64=scan-evidence/producer-backend-arm64-${VERSION}.json" \
+            --platform-archive "${BACKEND_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/backend-arm64.tar" \
             --image-ref "${FRONTEND_PACKAGE}=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}@${FRONTEND_DIGEST}" \
             --image-digest "${FRONTEND_PACKAGE}=${FRONTEND_DIGEST}" \
             --image-tags "${FRONTEND_PACKAGE}=${tags}" \
-            --image-sbom "${FRONTEND_PACKAGE}=sbom-frontend-${VERSION}.cdx.json" \
+            --platform-ref "${FRONTEND_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}@${FRONTEND_AMD64_DIGEST}" \
+            --platform-digest "${FRONTEND_PACKAGE}/amd64=${FRONTEND_AMD64_DIGEST}" \
+            --platform-sbom "${FRONTEND_PACKAGE}/amd64=sbom-frontend-amd64-${VERSION}.cdx.json" \
+            --platform-record "${FRONTEND_PACKAGE}/amd64=scan-evidence/producer-frontend-amd64-${VERSION}.json" \
+            --platform-archive "${FRONTEND_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/frontend-amd64.tar" \
+            --platform-ref "${FRONTEND_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}@${FRONTEND_ARM64_DIGEST}" \
+            --platform-digest "${FRONTEND_PACKAGE}/arm64=${FRONTEND_ARM64_DIGEST}" \
+            --platform-sbom "${FRONTEND_PACKAGE}/arm64=sbom-frontend-arm64-${VERSION}.cdx.json" \
+            --platform-record "${FRONTEND_PACKAGE}/arm64=scan-evidence/producer-frontend-arm64-${VERSION}.json" \
+            --platform-archive "${FRONTEND_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/frontend-arm64.tar" \
             --image-ref "${OPENBAO_PACKAGE}=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}@${OPENBAO_DIGEST}" \
             --image-digest "${OPENBAO_PACKAGE}=${OPENBAO_DIGEST}" \
             --image-tags "${OPENBAO_PACKAGE}=${tags}" \
-            --image-sbom "${OPENBAO_PACKAGE}=sbom-openbao-${VERSION}.cdx.json" \
+            --platform-ref "${OPENBAO_PACKAGE}/amd64=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}@${OPENBAO_AMD64_DIGEST}" \
+            --platform-digest "${OPENBAO_PACKAGE}/amd64=${OPENBAO_AMD64_DIGEST}" \
+            --platform-sbom "${OPENBAO_PACKAGE}/amd64=sbom-openbao-amd64-${VERSION}.cdx.json" \
+            --platform-record "${OPENBAO_PACKAGE}/amd64=scan-evidence/producer-openbao-amd64-${VERSION}.json" \
+            --platform-archive "${OPENBAO_PACKAGE}/amd64=images/release-images-${VERSION}-amd64/openbao-amd64.tar" \
+            --platform-ref "${OPENBAO_PACKAGE}/arm64=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}@${OPENBAO_ARM64_DIGEST}" \
+            --platform-digest "${OPENBAO_PACKAGE}/arm64=${OPENBAO_ARM64_DIGEST}" \
+            --platform-sbom "${OPENBAO_PACKAGE}/arm64=sbom-openbao-arm64-${VERSION}.cdx.json" \
+            --platform-record "${OPENBAO_PACKAGE}/arm64=scan-evidence/producer-openbao-arm64-${VERSION}.json" \
+            --platform-archive "${OPENBAO_PACKAGE}/arm64=images/release-images-${VERSION}-arm64/openbao-arm64.tar" \
             --agent-tag "agent-v${BASE_VERSION}" \
             --agent-version "v${BASE_VERSION}" \
             --agent-checksums "$AGENT_MANIFEST" \
             --gate 'source verification|passed|Backend migrations and tests plus frontend lint and type check ran against this commit.' \
             --gate 'release readiness|passed|Package metadata across the repository matches the release version.' \
-            --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived images that were promoted.' \
-            --gate 'image sbom binding|passed|Each SBOM was generated from, and checked against, the published image digest.' \
+            --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived linux/amd64 and linux/arm64 images that were promoted.' \
+            --gate 'image sbom binding|passed|Each platform SBOM was generated from, and checked against, the published platform digest.' \
             --report "container scan and SBOM reports=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --report "container scan evidence, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --report "container scan evidence per platform, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --out-json release-index.json \
             --out-markdown release-index.md
           cat release-index.md
@@ -846,7 +1317,10 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
-            sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
-            sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-backend-amd64-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-backend-arm64-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-frontend-amd64-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-frontend-arm64-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-openbao-amd64-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-openbao-arm64-${{ needs.verify.outputs.version }}.cdx.json
             release-index.json

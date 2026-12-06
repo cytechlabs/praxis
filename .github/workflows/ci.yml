@@ -593,6 +593,25 @@ jobs:
       - name: Build OpenBao runtime image
         run: docker build -f vault/Dockerfile.openbao-runtime vault/
 
+  # The release publishes linux/arm64 images, so the same "does it build" smoke
+  # runs on a native arm64 runner. It is a separate job, not a matrix leg of the
+  # job above, so the existing check name and its branch protection entry stay
+  # exactly as they were.
+  docker-build-arm64:
+    name: Docker Build (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build backend image
+        run: docker build -f backend/Dockerfile.prod backend/
+
+      - name: Build frontend image
+        run: docker build -f frontend-next/Dockerfile.prod frontend-next/
+
+      - name: Build OpenBao runtime image
+        run: docker build -f vault/Dockerfile.openbao-runtime vault/
+
   security-scan:
     name: Container Security Scan
     runs-on: ubuntu-latest

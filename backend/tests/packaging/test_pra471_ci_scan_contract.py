@@ -96,3 +96,25 @@ def test_the_gate_and_the_report_scan_the_same_image():
     for name in IMAGES:
         build = scan.index(f"-t praxis-{name}:scan")
         assert build < scan.index(f"image-ref: praxis-{name}:scan")
+
+
+def test_every_image_also_builds_on_a_native_arm64_runner():
+    """The release ships linux/arm64, so a change that breaks that build has to
+    fail the pull request, on a native runner rather than emulation."""
+    arm = _job("docker-build-arm64")
+    assert "runs-on: ubuntu-24.04-arm" in arm
+    for dockerfile in (
+        "backend/Dockerfile.prod",
+        "frontend-next/Dockerfile.prod",
+        RUNTIME_DOCKERFILE,
+    ):
+        assert f"docker build -f {dockerfile} " in arm, dockerfile
+    assert "qemu" not in arm.lower()
+
+
+def test_the_existing_amd64_build_check_keeps_its_name():
+    """A matrix would have renamed the check and silently orphaned a required
+    status entry."""
+    amd = _job("docker-build")
+    assert "name: Docker Build\n" in amd
+    assert "matrix" not in amd

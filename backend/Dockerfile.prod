@@ -55,7 +55,7 @@ RUN pip install --no-deps .
 ARG PRAXIS_EE=0
 RUN if [ "$PRAXIS_EE" = "1" ]; then \
         echo "PRA-134: paid-capable build — installing praxis-ee from local wheels" && \
-        pip install --no-cache-dir --no-index --no-deps \
+        pip install -q --no-cache-dir --no-index --no-deps \
             --find-links=/build/ee-wheels praxis-ee ; \
     else \
         echo "OSS build — praxis-ee not bundled (free-capable)" ; \
