@@ -94,6 +94,7 @@ export const sidebar = [
       { slug: 'licensing' },
       { slug: 'verify-release-artifacts' },
       { slug: 'upgrade' },
+      { slug: 'upgrade-notes-1-1' },
       { slug: 'upgrade-notes-1-0' },
       { slug: 'uninstall' },
     ],

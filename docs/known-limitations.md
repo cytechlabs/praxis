@@ -5,7 +5,7 @@ description: What Praxis deliberately does not do, so you can plan complementary
 
 Praxis is deliberately scoped. This page states, plainly, what Praxis does *not*
 do so operators can plan complementary controls. None of these are defects; they
-are boundary decisions for the 1.0 product.
+are boundary decisions for the 1.1 product.
 
 ## Compliance is evidence, not attestation
 
@@ -21,7 +21,7 @@ the managed fleet.
 
 ## In-app audit events are retained indefinitely (no automatic pruning)
 
-Praxis does **not** automatically prune the in-app `audit_events` table in 1.0:
+Praxis does **not** automatically prune the in-app `audit_events` table in 1.1:
 events accumulate until you remove them, and there is no built-in retention
 window or scheduled purge. For time-bound or immutable retention, configure an
 external sink (syslog / HTTP / file) that meets your standard and manage that
@@ -33,7 +33,7 @@ at-least-once, so receivers should deduplicate on `event_uuid`. See
 
 ## Certificate revocation is status- and short-TTL-based (no CRL/OCSP)
 
-Praxis does not run a CRL or OCSP responder in 1.0. Revocation is enforced by
+Praxis does not run a CRL or OCSP responder in 1.1. Revocation is enforced by
 short certificate lifetimes plus authoritative status checks, not by a published
 revocation list:
 
@@ -48,7 +48,7 @@ revocation list:
   distribution point.
 
 If your environment requires CRL/OCSP-based revocation, treat it as a
-complementary control outside Praxis 1.0. See [Agent Protocol](agent-protocol.md).
+complementary control outside Praxis 1.1. See [Agent Protocol](agent-protocol.md).
 
 ## Not an endpoint DLP product
 
@@ -69,7 +69,7 @@ log live in PostgreSQL. See [Security Model](security-model.md) and
 
 ## Interactive browser sessions use SSH, not the agent
 
-The optional thin agent exposes a PTY primitive, but in 1.0 **browser interactive
+The optional thin agent exposes a PTY primitive, but in 1.1 **browser interactive
 terminal sessions always use SSH transport**, even when a host's transport
 preference is set to `agent`. This is deliberate: the agent runs as root with no
 per-user identity switching, while an SSH session carries the operator's Unix
@@ -86,6 +86,23 @@ source content (for example file-content and command-output checks) resolve to
 "review required" previews: documented operator intent, not an automated
 control. Treat remediation as governed change management, not a guarantee that
 every finding is auto-resolved. See [Remediation Workflow](remediation-workflow.md).
+
+## Maintenance windows do not hold every flow
+
+A patch plan that you build and start yourself, with no remediation work in it,
+is not held or refused because its maintenance window is closed. A scheduled
+update job skips hosts with no open window without queuing them, and a run with
+only skipped hosts is recorded as completed. A manual **Run now** ignores
+windows. These behaviours are not new in 1.1. Direct updates and patch
+remediation wait only for a window that is bound to their policy or plan; see
+[other work and windows](jobs-and-scheduling.md#other-work).
+
+## Recurring job schedules are read at startup
+
+A recurring job that is created or rescheduled while the backend is running, or
+that was paused at startup and resumed later, does not fire on its new schedule
+until the backend restarts. This is not new in 1.1. See
+[jobs and scheduling](jobs-and-scheduling.md).
 
 ## Direct updates have bounded coverage
 
@@ -133,6 +150,55 @@ patch policy, with these limits:
   what the host reports rather than sent again.
 - A security-only update needs advisory data. On a host with none, a package
   classified as a security update by the package manager alone is not selected.
+
+## Advisory coverage is limited to what publishers state
+
+[Advisory feeds](advisory-feeds.md) cover Debian, Ubuntu and Red Hat Enterprise
+Linux, and are off by default:
+
+- Rocky Linux, AlmaLinux and CentOS Stream are not matched to Red Hat
+  advisories.
+- Ubuntu kernel and live-patch notices, Red Hat layered products and extended
+  update streams, and RPM module stream fixes are not matched to a host.
+- A feed mirror that needs authentication is not supported.
+- CVE record and known-exploited sources are optional prioritization evidence.
+  They never decide that a host is affected or that a fix exists, and an online
+  CVE record refresh reaches back only about a month.
+
+A host without a finding is not thereby shown to be unaffected. See
+[what is not covered](advisory-feeds.md#what-is-not-covered).
+
+## Remediation rules apply package updates only
+
+[Patch remediation](patch-remediation.md) changes packages through patch plans.
+It does not change configuration or run commands, and acts only on confirmed
+findings. Under a policy with no maintenance window, automatic dispatch can run
+at any time that approval and the other rules allow. A window that is bound must
+be defined in UTC.
+
+## Third-party application support is limited to two products
+
+[Third-party repository updates](third-party-updates.md) cover APT and RPM
+packages. Application assessment exists for self-managed GitLab and the Grafana
+server only. Moving either to another release series is a guided upgrade that
+the operator performs, container, Helm, tarball and source installations are not
+observed, and each product has further
+[GitLab limits](third-party-updates.md#limits-of-the-gitlab-support) and
+[Grafana limits](third-party-updates.md#limits-of-the-grafana-support). The
+Grafana support ships the vendor signing key, whose current signing subkey
+expires in August 2027.
+
+## The bundled stack is not yet validated without internet access
+
+The bundled `vault` and `db_backup` services install operating system packages
+when they start. This limitation is present in 1.0.2. The requirement that 1.1.0
+run without internet access has no recorded validation yet. See
+[running without internet access](support-matrix.md#running-without-internet-access).
+
+## Mirrors cannot authenticate to an upstream
+
+Praxis holds no credential for a mirror upstream, and refuses an upstream URL
+that carries one. See [upstream URLs](mirrors-and-airgap.md#upstream-urls).
 
 ## Managed-host support has a defined boundary
 

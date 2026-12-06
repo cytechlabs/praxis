@@ -89,6 +89,22 @@ The event types are `feed.stale` and `feed.recovered`. Each operator can turn th
 
 ## Offline mode and manual import
 
+The shipped Compose files do not pass the two advisory feed settings named on
+this page from `.env` to the backend. Set them in a Compose override file, for
+example `docker-compose.feeds.yml`:
+
+```yaml
+services:
+  backend:
+    environment:
+      - ADVISORY_FEEDS_OFFLINE=1
+      # Only for a mirror of the publishers on a private address:
+      # - ADVISORY_FEED_ALLOW_PRIVATE_TARGETS=1
+```
+
+Add `-f docker-compose.feeds.yml` after the other `-f` options on every Compose
+command for the deployment, then recreate the backend.
+
 Set `ADVISORY_FEEDS_OFFLINE=1` on the backend to make no outbound advisory request at all. This setting belongs to advisory feeds only; it does not change any other outbound connection. Scheduled and manual refreshes then record a *skipped* run and an audit event, and **Sync now** answers with a clear message. Enabled feeds are still reported as stale while offline, so a feed left on in a disconnected install is not silently trusted, but no stale notice is sent for them.
 
 **Import advisories** keeps working with no network and accepts, per source:

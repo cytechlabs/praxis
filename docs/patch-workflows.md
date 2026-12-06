@@ -11,7 +11,7 @@ Praxis separates *inventory* (what is installed and updatable, covered in [packa
 
 - **Scope** - which packages the policy governs: security-only, or an explicit allow-list / deny-list of package names. This is the blast-radius control; a too-broad scope means a policy can move more packages than you intended.
 - **Rings** - an ordered list of host cohorts (e.g. `canary > early > broad`). Lower rings patch first so you catch a bad update on a few hosts before it reaches the fleet.
-- **Maintenance window binding** - patches only dispatch inside the bound window (see **Jobs & Scheduling > Maintenance Windows**). No window means nothing is time-boxed.
+- **Maintenance window binding** - holds [direct and bulk updates](packages.md#direct-and-bulk-updates) and [patch remediation](patch-remediation.md) work until the bound window is open. It does not hold other plans you build and start yourself, and with no window bound nothing here is restricted to one; see [other work and windows](jobs-and-scheduling.md#other-work).
 - **Reboot behavior** - whether a patch that requires a reboot triggers one, and whether that reboot is held for the maintenance window.
 - **Approval requirement** - whether producing/dispatching an update plan needs an approver.
 

@@ -38,7 +38,7 @@ Compose files change between releases, so a checkout that does not match the
 images can start a stack the release was never tested as:
 
 ```sh
-git checkout v1.0.2
+git checkout v1.1.0
 ```
 
 On the source path, stay on the branch you are working on.
@@ -61,7 +61,7 @@ At minimum, set:
 | `PUBLIC_BASE_URL` | The external URL browsers use, for example `https://praxis.example.com`. Redirect flows and single sign-on depend on it. |
 | `PRAXIS_DOMAIN` | The hostname Caddy answers on. |
 | `PRAXIS_TLS_MODE` | `internal`, `acme`, or `byo`. See TLS below. |
-| `PRAXIS_VERSION` | The release to run, for example `1.0.2`. Pin it; do not run `latest` in production. A source build overrides the image, so this only labels what you built. |
+| `PRAXIS_VERSION` | The release to run, for example `1.1.0`. Pin it; do not run `latest` in production. A source build overrides the image, so this only labels what you built. |
 
 Keep `.env` out of version control and readable only by the account that runs
 the stack. `ENVIRONMENT=production` enables the startup hardening checks; do not
@@ -123,9 +123,45 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 
 Every toolchain the build needs is inside the Dockerfiles, so the host needs
 nothing beyond Docker. It does need build-time network access to fetch
-dependencies, and it takes noticeably longer than a pull. A disconnected site
-should follow [airgap export and import](airgap.md) rather than build on the
-isolated host.
+dependencies, and it takes noticeably longer than a pull. Do not plan to build on
+an isolated host.
+
+## Disconnected hosts and staged images
+
+Running the bundled stack with no internet access is not yet validated. With the
+current Compose files, `vault` and `db_backup` install operating system packages
+each time they start, so the steps below are not sufficient on their own. Read
+[running without internet access](support-matrix.md#running-without-internet-access)
+for the current status before you plan such a deployment.
+
+The steps move the images that your Compose files name. On a connected host of
+the same architecture, in the release checkout with your `.env` in place:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy config --images | sort -u > praxis-images.txt
+
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy pull
+
+docker image save --output praxis-images.tar $(cat praxis-images.txt)
+sha256sum praxis-images.tar > praxis-images.tar.sha256
+```
+
+[Verify the release artifacts](verify-release-artifacts.md) while you are still
+connected. Transfer the archive, its checksum, and the same checkout and `.env`,
+protecting `.env` as the secret it is. On the disconnected host:
+
+```sh
+sha256sum -c praxis-images.tar.sha256
+docker image load --input praxis-images.tar
+
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy up -d --pull never --no-build
+```
+
+`--pull never` and `--no-build` stop Compose from fetching or building images.
+They do not stop a running container from downloading packages.
 
 ## Confirm it came up
 
@@ -134,7 +170,9 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
     --profile bundled --profile proxy ps
 ```
 
-Every service should report healthy. Then check the application answers:
+The services you expect for your deployment should be running, and those with a
+health check should report healthy. The proxy (`caddy`) and the `db_backup`
+sidecar have none. Then check the application answers:
 
 ```sh
 curl -fsS https://praxis.example.com/api/backend/health

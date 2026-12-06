@@ -1,4 +1,4 @@
-# 1.0 Release runbook and verification checklist
+# Release runbook and verification checklist
 
 This is the step-by-step runbook for cutting a Praxis release, written so that
 someone other than the implementer can follow it from a release candidate
@@ -7,8 +7,8 @@ automatically and which are **manual gates** an operator must run.
 
 The application and its container images share one version and are released
 under the `vX.Y.Z` tag. The fleet agent is released separately under the
-matching `agent-vX.Y.Z` tag. For 1.0 that is app tag **`v1.0.0`** and agent tag
-**`agent-v1.0.0`**.
+matching `agent-vX.Y.Z` tag. For 1.1.0 that is app tag **`v1.1.0`** and agent
+tag **`agent-v1.1.0`**.
 
 > Context: several release-verification paths (production overlay, end-to-end,
 > upgrade, backup/restore) are exercised only by manual scripts, not by blocking
@@ -75,8 +75,10 @@ Confirm the commit you intend to tag is release-ready.
 - [ ] CI is **green** on that commit (the same ref you will tag).
 - [ ] `CHANGELOG.md` has an entry for this version, grouped by capability area,
       with the known-limitations list current.
-- [ ] `docs/upgrade-notes-1-0.md` (or the version-specific upgrade notes) is
-      current for this release.
+- [ ] The version-specific upgrade notes (for 1.1,
+      `docs/upgrade-notes-1-1.md`) are current for this release.
+- [ ] The `CHANGELOG.md` heading no longer reads `unreleased`, and its security
+      findings section records the qualification result.
 - [ ] No unreviewed unrelated changes are in the working tree.
 
 ```sh
@@ -120,7 +122,10 @@ they are verification only.
    cleanly and the app boots. (`scripts/test-upgrade-smoke.sh`.)
    For a patch, test the immediately preceding supported patch (for example,
    `1.0.0 -> 1.0.1`). For a minor, test the newest supported patch in the prior
-   minor line (for example, `1.0.latest -> 1.1.0`).
+   minor line (for 1.1.0, `1.0.2 -> 1.1.0`). The committed upgrade-smoke
+   fixtures do not include a 1.0.2 schema, so a passing default run does not by
+   itself cover that path. When the bundled service pins change, also run
+   `scripts/test-service-upgrade-smoke.sh`.
 5. **Backup / restore**: exercise `scripts/backup.sh` and the documented
    restore procedure (see `backend/docs/database-backup-restore.md`); confirm a
    restored database boots the app. (`scripts/test-backup-restore-smoke.sh`.)
@@ -155,6 +160,15 @@ they are verification only.
    [docs/demo-walkthrough-operator.md](../demo-walkthrough-operator.md) and
    [docs/demo-walkthrough-auditor.md](../demo-walkthrough-auditor.md) for the full
    operator and auditor stories.
+9. **Disconnected bundled stack**: the released bundled stack must run with no
+   internet access. With the complete versioned image set staged on a connected
+   host and transferred, run an isolated host with no outbound access through
+   first install and start, restart, recreation, restore and validation, and
+   confirm that nothing is fetched. Until that run is accepted, operator
+   documentation must not describe the configuration as supported. Update
+   [running without internet access](../support-matrix.md#running-without-internet-access),
+   the install guide, known limitations and the changelog from the implemented
+   interface and the recorded result.
 
 ## 3. Version alignment
 
@@ -361,7 +375,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundle
 ## 10. Known limitations and upgrade notes review
 
 - [ ] `CHANGELOG.md` known-limitations section is accurate for what shipped.
-- [ ] `docs/upgrade-notes-1-0.md` matches the actual upgrade steps and rollback
+- [ ] `docs/upgrade-notes-1-1.md` matches the actual upgrade steps and rollback
       guidance.
 - [ ] The release notes (from `docs/maintainers/release-notes-template.md`) link the upgrade
       notes and carry the known-limitations summary.

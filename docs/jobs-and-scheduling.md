@@ -23,7 +23,9 @@ A **Job** is a defined unit of work that runs against one or more systems. Every
 3. **Target** - see below
 4. **Execution** - max parallel, timeout, dependencies on other jobs
 
-Toggle `is_recurring` off and the job becomes a one-shot queued for immediate run when you click **Save**.
+Toggle `is_recurring` off for a one-shot job. Saving it does not run it; start it with **Run now**, which ignores maintenance windows.
+
+> **Restart the backend after changing a recurring schedule.** The scheduler registers recurring jobs when the backend starts. A recurring job you create or reschedule afterwards does not fire on the new schedule until the next backend restart, even though a next run time is shown; a rescheduled job keeps its old timing until then. The same applies to a job that was paused when the backend started and is resumed later. After a restart, confirm the first run in **Job History**.
 
 Reboots queued by patch update plans are not jobs. A background worker sends and verifies them inside the policy's reboot window; see [reboot scheduling](patch-workflows.md#reboot-scheduling).
 
@@ -92,7 +94,7 @@ Use the status filter to triage failures across the fleet, and the date-range fi
 
 ## Maintenance windows
 
-`Automate > Maintenance Windows` defines time boundaries during which jobs for a target (system / group / all) are allowed to run. A window is a name + target + schedule + enabled flag. Jobs matching a target that has an active window are queued until the window opens.
+`Automate > Maintenance Windows` defines recurring time windows, read in UTC, for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.
 
 Use windows for:
 
@@ -100,7 +102,36 @@ Use windows for:
 - Edge nodes in specific timezones
 - Freeze periods (ship tag <-> no unattended changes)
 
-If a job fires outside its window, the scheduler logs the skip and the next attempt waits for the next window opening.
+### Scheduled jobs outside a window
+
+These rules apply to jobs defined under **Automate**. Patch plans, direct updates
+and patch remediation use windows differently; see [other work](#other-work).
+
+A scheduled run of an `update` or `security_update` job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment. This includes a host that no window applies to.
+
+- A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window.
+- A run in which no host failed is recorded as `completed` and raises `job_completed`, even if every host was skipped. The history entry says how many systems were skipped outside a maintenance window. Check it; a `job_failed` alert does not cover skipped hosts.
+- A job started by a dependency chain is checked in the same way.
+- `package_scan` and `audit` jobs run at any time.
+- **Run now** ignores maintenance windows for every job type.
+
+### Other work
+
+Patch work uses the window bound to its patch policy (or set on the plan), not
+every window that targets a host:
+
+| Work | With a window bound | With no window bound |
+|---|---|---|
+| [Direct and bulk updates](packages.md#direct-and-bulk-updates) | Accepted work waits while the window is closed and starts after it opens. | Not restricted to a window. |
+| Unattended [patch remediation](patch-remediation.md) | Dispatches only while the window is open. | Can dispatch at any time that approval and the other rules allow. |
+| A plan that carries remediation work and that you start yourself | Each host is rechecked and left pending while the window is closed. | Not restricted to a window. |
+| Any other patch plan you build and start yourself | The window is not checked when you start or dispatch the plan. Do both inside the window yourself. | Not restricted to a window. |
+
+For direct updates and remediation, windows are read in UTC, and a bound window
+that is missing, disabled or cannot be evaluated, including one that declares
+another time zone, is never treated as open. Reboots from patch plans are
+governed by the policy's separate reboot window; see
+[reboot scheduling](patch-workflows.md#reboot-scheduling).
 
 ## Notifications
 

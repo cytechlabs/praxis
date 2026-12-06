@@ -72,7 +72,7 @@ Scans are recorded in the operation trail: a single-host scan as `security_scan`
 
 ## Direct and bulk updates
 
-An update started from **Available Updates**, **Security Updates** or **Fleet Search**, or through the package API, runs as a [patch plan](patch-workflows.md) that Praxis generates for you. It follows the patch policy that applies to each host: the same scope rules, approvals, maintenance window, rollout waves and reboot lifecycle as a plan you build yourself. There is no separate path that skips them.
+An update started from **Available Updates**, **Security Updates** or **Fleet Search**, or through the package API, runs as a [patch plan](patch-workflows.md) that Praxis generates for you. It follows the patch policy that applies to each host: the same scope rules, approvals, rollout waves and reboot lifecycle as a plan you build yourself. It also waits for the policy's maintenance window when one is bound, which [not every plan you start yourself does](jobs-and-scheduling.md#other-work). There is no separate path that skips the policy.
 
 **Each host needs an effective patch policy.** Bind a policy to the host or one of its groups, or mark a policy as the fleet default, under `Update > Patch Policies`. A host with no policy, a disabled policy, or two policies in conflict is blocked with the reason, and nothing is sent to it. For immediate one-off updates, a fleet default policy with no approval requirement and no maintenance window does that; add approvals, windows and reboot behavior where a host needs them.
 

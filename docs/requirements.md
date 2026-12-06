@@ -18,7 +18,7 @@ a single Linux host.
 | Docker Engine | 24.0 or newer. |
 | Docker Compose | v2.24 or newer. The compose files use the `!override` merge tag, which older versions ignore silently. |
 | Disk | Dominated by whatever you keep, not by the application. Plan for the database and audit history, plus the full size of any package mirrors you sync. A single distribution mirror is commonly tens of gigabytes. |
-| Outbound network | Access to the container registry to pull images, to your package upstreams if you sync mirrors, and, only if you enable them, to the Debian, Ubuntu and Red Hat advisory publishers and the optional CISA known-exploited and CVE record sources (see [advisory feeds](advisory-feeds.md)). None is needed after install in a disconnected deployment. See [airgap export and import](airgap.md). |
+| Outbound network | Access to the container registry to pull images, to your package upstreams if you sync mirrors, and, only if you enable them, to the Debian, Ubuntu and Red Hat advisory publishers and the optional CISA known-exploited and CVE record sources (see [advisory feeds](advisory-feeds.md)). With the current Compose files the bundled stack also needs a package repository whenever `vault` or `db_backup` starts, so running it with no internet access is not yet validated. See [disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images). [Airgap export and import](airgap.md) moves mirrored package content only. |
 
 ### Sizing
 

@@ -10,6 +10,119 @@ released under the `vX.Y.Z` tag (images `ghcr.io/cytechlabs/praxis-backend` and
 `agent-vX.Y.Z` tag. See [docs/maintainers/release-checklist.md](docs/maintainers/release-checklist.md)
 for the release runbook.
 
+## 1.1.0 - unreleased
+
+A feature release. It keeps distribution advisories current from the
+publishers, ranks and remediates the resulting findings through patch policy,
+assesses trusted third-party repository updates, puts direct package updates and
+reboots on the governed patch lifecycle, and tightens mirror publication. The
+changes below are relative to 1.0.2.
+
+Read the [1.1 upgrade notes](docs/upgrade-notes-1-1.md) before upgrading: direct
+updates, reboots and mirrors behave differently.
+
+### Added
+
+- Optional advisory feeds for the Debian Security Tracker, Ubuntu USN OVAL and
+  Red Hat CSAF, with schedules, scope, freshness states, offline mode, manual
+  import and per-finding evidence. Feeds are off by default.
+- Optional CISA Known Exploited Vulnerabilities and CVE Record Format 5
+  sources, used as prioritization and upstream evidence, never as a vendor
+  verdict.
+- Patch priorities: ranked findings that separate confirmed from potentially
+  vulnerable, a fleet view of one CVE, and reasoned reviews with history.
+- Patch remediation by hand or by operator-enabled rule, using the host's patch
+  policy, approvals, windows, rings and reboot rules, and verified from fresh
+  host evidence.
+- CVE status change history, notifications, and notices when an advisory feed
+  goes stale or recovers.
+- Discovery of updates from third-party APT and RPM repositories, with
+  administrator-controlled repository trust and revalidation before dispatch.
+- Application assessment for self-managed GitLab and the Grafana server,
+  including package provenance, guided upgrade paths and on-request
+  verification of the running installation.
+- A reboot worker that sends and verifies approved reboots, with pause, resume,
+  cancel, skip, reschedule, reset and verification controls.
+
+### Changed
+
+- Direct and bulk package updates run as generated patch plans under the
+  effective patch policy. The update endpoints accept work and answer `202`
+  with an operation to follow; work no policy allows answers `409`.
+- A reboot whose need is unknown is not scheduled. Unsent reboots of plans
+  approved before the upgrade are held until the work is planned and approved
+  again.
+- A mirror upstream URL that carries credentials, a query string or a fragment
+  is refused, and an existing mirror with one is no longer synced.
+- Mirror publication builds each generation beside the served tree and switches
+  in one step, so the mirror root needs a file system that supports atomic
+  directory exchange. RPM mirrors with an unavailable upstream report `failed`.
+- Offline mirror imports are validated before activation, and delta imports are
+  assembled from the signed manifest only.
+- The fleet agent is built with Go 1.26.11.
+
+### Security
+
+- OIDC ID tokens are verified with PyJWT. Tokens must be signed with RS256 and
+  carry `exp`, `iss` and `aud`. `python-jose` and its `ecdsa` dependency are
+  removed, which retires the findings carried against them in 1.0.2.
+- Test and lint tooling, including Black and pylint, is no longer installed in
+  the backend production image, and the image build checks for it.
+- Mirror upstream credentials are redacted from the API, the interface and run
+  errors, and mirror trees that would publish them are refused. Rotate any
+  credential that was stored in an upstream URL.
+- The bundled services move to PostgreSQL 15.20, OpenBao 2.6.6 and Caddy
+  2.11.9.
+- Frontend and documentation build dependencies are refreshed, including Vite,
+  source-map-js, Zod, Astro and KaTeX.
+
+### Upgrade notes
+
+The documented upgrade path is `1.0.2` to `1.1.0`; upgrade older 1.0 releases to
+`1.0.2` first. The upgrade applies twelve database migrations. Rolling back
+means restoring the backup taken before the upgrade. See
+[docs/upgrade-notes-1-1.md](docs/upgrade-notes-1-1.md).
+
+### Security findings
+
+Scan results and any accepted findings for 1.1.0 are not recorded yet. This
+section is completed from release qualification.
+
+### Known limitations
+
+See [docs/known-limitations.md](docs/known-limitations.md) and the
+[Linux support matrix](docs/support-matrix.md).
+
+Limits of what is new in 1.1.0:
+
+- Advisory feeds do not match RHEL derivatives, Ubuntu kernel notices, RHEL
+  layered products or extended streams, or RPM module stream fixes.
+- Application assessment covers GitLab and the Grafana server only, and moving
+  to another release series is a guided upgrade.
+- Under a patch policy with no maintenance window, automatic remediation
+  dispatch can run at any time that approval and the other rules allow. A bound
+  window must be defined in UTC.
+- There is no force option for a reboot outside its approved window.
+- The shipped Compose files do not pass the advisory offline and private target
+  settings to the backend; set them in an override file.
+
+Limits already present in 1.0.2, now documented or corrected:
+
+- A maintenance window does not hold a patch plan you build and start yourself
+  unless it carries remediation work, which is new in 1.1.0.
+- A scheduled update job skips, rather than queues, hosts with no open window,
+  and a run with only skipped hosts is recorded as completed.
+- A recurring job created or rescheduled while the backend is running does not
+  fire on the new schedule until the backend restarts.
+- Airgap deltas cannot express removed files, and a completed import cannot be
+  replaced in place.
+- The bundled stack installs operating system packages when `vault` and
+  `db_backup` start. 1.1.0 is required to run without internet access, and no
+  validation of that is recorded yet.
+
+The single backend worker, single agent broker, SSH-only browser terminal and
+free edition host cap are unchanged from 1.0.
+
 ## 1.0.2 - maintenance release
 
 A maintenance release for the 1.0 line. It corrects host-facing defects found

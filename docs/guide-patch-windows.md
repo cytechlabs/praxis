@@ -1,10 +1,10 @@
 ---
 title: Run a patch window
-description: Set up recurring, time-boxed patching that dispatches inside an agreed maintenance window.
+description: Set up routine patching around an agreed maintenance window, and know which work the window holds.
 ---
 
-Routine patching should be boring: it happens on a schedule, inside a window
-someone agreed to, and it tells you when it did not work.
+Routine patching should be boring: it happens inside a window someone agreed
+to, and you can tell when it did not work.
 
 ## 1. Define the window
 
@@ -16,19 +16,34 @@ Define windows around the constraint that actually exists: a database host that
 may only be touched on Sunday early morning, an edge site in a different
 timezone, a change freeze before a release.
 
-Work that matches a target with an active window is held until the window
-opens. If a job fires outside its window, the scheduler records the skip and the
-next attempt waits for the next opening.
+Windows are read in UTC. What a window does depends on how the work starts:
+
+- A **patch plan you build and start yourself**, with no remediation work in it,
+  is not held or refused because its window is closed. Start and dispatch it
+  inside the window. A future scheduled start time on the plan does refuse an
+  early start.
+- A **plan carrying remediation work** that you start yourself rechecks each host
+  and leaves it pending while the bound window is closed.
+- A **direct or bulk update** under a policy with a window waits while it is
+  closed and starts after it opens. See
+  [direct and bulk updates](packages.md#direct-and-bulk-updates).
+- **Unattended patch remediation** under a policy with a window dispatches only
+  while it is open. With no window bound it can dispatch at any time. See
+  [patch remediation](patch-remediation.md).
+- A **scheduled `update` or `security_update` job** skips each host that has no
+  open window, and does not queue it. See
+  [scheduled jobs outside a window](jobs-and-scheduling.md#scheduled-jobs-outside-a-window).
+- A **reboot** from a patch plan is governed by the policy's reboot window.
 
 ## 2. Bind the window to a patch policy
 
 **Update > Patch Policies**. Bind the window to the policy that governs these
-hosts. A policy with no window binding is not time-boxed, whatever windows exist
-elsewhere.
+hosts. Direct updates and unattended remediation under a policy with no window
+binding are not time-boxed, whatever windows exist elsewhere.
 
 Set the reboot behaviour at the same time. The useful combination for routine
-patching is to allow reboots but hold them for the window, so a patch that needs
-a restart does not bounce a host in the middle of the day.
+patching is to allow reboots and bind a reboot window, so a patch that needs a
+restart does not bounce a host in the middle of the day.
 
 ## 3. Order the rings
 
@@ -73,17 +88,23 @@ cleanly:
 
 ## 6. Make failures reach you
 
-Subscribe an alert configuration to `job_failed` so a failed window does not
-wait for someone to open the interface on Monday. See
+If you also run scheduled jobs, subscribe an alert configuration to
+`job_failed`. That event comes from jobs, not from patch plan executions, and a
+run whose hosts were only skipped does not raise it. Check the plan page and the
+job history after each window. See
 [monitoring and alerts](monitoring-and-alerts.md).
 
 ## Common mistakes
 
-- **A window bound to nothing.** Windows do not apply themselves. The binding
-  lives on the patch policy.
+- **A window bound to nothing.** For patch work, the binding lives on the patch
+  policy. Scheduled jobs instead use the enabled windows that target the host.
+- **Expecting every hand-started plan to wait.** The window does not hold a plan
+  that carries no remediation work.
 - **A single ring.** One ring is not staging; it is the whole fleet at once.
-- **A window too short for the fleet.** If waves do not finish, the remainder
-  waits for the next opening. Either widen the window or raise the parallelism.
+- **A window too short for the fleet.** A direct update or remediation work
+  leaves unstarted hosts pending for a later opening. Another plan that you
+  dispatch yourself is not stopped when the window closes. Either widen the
+  window or raise the parallelism.
 - **A reboot behaviour with no reboot window.** Nothing is scheduled or sent, so
   hosts keep running the old kernel until someone reboots them.
 

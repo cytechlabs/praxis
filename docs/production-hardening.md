@@ -343,7 +343,9 @@ snapshot() {
 
 Rollback depends on a cold copy of the volumes these three services write. Save
 this as `praxis-volume-snapshot.sh` beside your Compose files. It needs `bash`
-and the Docker CLI.
+and the Docker CLI. Its helper containers use `postgres:15.20-alpine`, the
+bundled `db` image of this release. On a host without registry access, load that
+image before you take the snapshot.
 
 ```bash
 #!/usr/bin/env bash
@@ -361,7 +363,7 @@ set -euo pipefail
 read -r -a compose_args <<<"${PRAXIS_COMPOSE_ARGS:-}"
 compose() { docker compose "${compose_args[@]}" "$@"; }
 
-helper=alpine:3.19.9
+helper=postgres:15.20-alpine
 state=idle running='' incomplete='' preserved='' new_snapshot='' project=''
 keys=()
 live=()
@@ -636,10 +638,11 @@ compose up -d --no-deps vault
 compose up -d --no-deps caddy
 ```
 
-After upgrading, confirm that `compose ps` reports the services healthy, that
-`compose exec vault bao status` shows an unsealed server, that you can sign in
-through the proxy over HTTPS, and that an existing credential secret can be
-revealed.
+After upgrading, confirm that `compose ps` shows the services you expect
+running, and those with a health check healthy (`caddy` and `db_backup` have
+none). Then confirm that `compose exec vault bao status` shows an unsealed
+server, that you can sign in through the proxy over HTTPS, and that an existing
+credential secret can be revealed.
 
 ### PostgreSQL 15.18 to 15.20
 
@@ -1072,11 +1075,13 @@ docker compose ps vault       # State: Up (healthy)
 
 # 2. Take a fresh dump + copy the vault_data AND vault_recovery volumes
 #    off-host BEFORE rotation. If rekey fails partway, you restore from
-#    these (vault_recovery holds the current unseal keys).
+#    these (vault_recovery holds the current unseal keys). The copies run
+#    from postgres:15.20-alpine; on a host without registry access, load
+#    that image first.
 docker compose exec db_backup /scripts/backup.sh
-docker run --rm -v praxis_vault_data:/data -v "$PWD":/out alpine \
+docker run --rm -v praxis_vault_data:/data -v "$PWD":/out postgres:15.20-alpine \
     tar czf /out/vault_data-pre-rekey-$(date -u +%Y%m%dT%H%M%SZ).tgz -C /data .
-docker run --rm -v praxis_vault_recovery:/data -v "$PWD":/out alpine \
+docker run --rm -v praxis_vault_recovery:/data -v "$PWD":/out postgres:15.20-alpine \
     tar czf /out/vault_recovery-pre-rekey-$(date -u +%Y%m%dT%H%M%SZ).tgz -C /data .
 
 # 3. Start a rekey ceremony. Defaults are 5 shares with threshold 3

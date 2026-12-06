@@ -3,11 +3,14 @@ title: Airgap export and import
 description: Export a signed content bundle on a connected control plane and verify and import it on a disconnected one.
 ---
 
-End-to-end disconnected workflow. Praxis itself runs in airgapped
-environments by exporting a signed content bundle on a connected
-control plane, transporting the tar physically (USB, optical, NFS),
-and importing it on the disconnected control plane as
+End-to-end disconnected content workflow: export a signed content bundle
+on a connected control plane, transport the tar physically (USB,
+optical, NFS), and import it on the disconnected control plane as
 `source_mode='imported_offline'` mirrors that don't sync upstream.
+
+This moves mirrored package content. It does not install or run the
+disconnected control plane; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
 
 ## At a glance
 
@@ -168,7 +171,7 @@ USB drive (or whatever your transport is). On the airgap side,
 mount the drive at a path under `PRAXIS_AIRGAP_IMPORT_STAGING`
 (default `/data/praxis/airgap-import-staging`).
 
-## Pinned snapshots and historical bytes (1.0 policy)
+## Pinned snapshots and historical bytes
 
 Praxis stores mirror **bytes live-only**: there is no per-run historical
 byte store. This is a deliberate, bounded policy, not a gap to work around:
@@ -266,7 +269,7 @@ resolution; an escaping symlink is refused with
 | `bundle_descriptor_unreadable` | The tar is corrupt / non-tar / EIO. `context.reason ∈ tar_corrupt | tar_io_error`. |
 | `bundle_signature_invalid` | No active trust pin matches the bundle's signature. Pin the right key, or check the operator copied the correct `exporter-pub.asc`. |
 | `unsupported_bundle_version` | Bundle is from a future schema version this Praxis doesn't recognize. Upgrade the airgap side. |
-| `bundle_already_imported` | Bundle ID already imported (`context.existing_status='ok'`). Pass `force: true` to retry a `failed` row, or wipe the row to reuse the slug for a re-import. |
+| `bundle_already_imported` | Bundle ID already imported (`context.existing_status='ok'`). Pass `force: true` to retry a `failed` row. A completed import cannot be replaced. |
 | `bundle_already_imported` + `context.reason='import_in_progress'` | Another import for the same bundle is already running. Wait for it to finish. |
 | `parent_bundle_missing` | (Delta only.) Parent bundle hasn't been imported here. Import it first. |
 | `slug_collision` | Imported-prefixed slug collides with an existing mirror/channel/profile. The collision context lists every conflict. |
@@ -323,10 +326,12 @@ curl -sS -X POST ... -d '{"path": "/.../delta.tar"}' \
 
 ### Delta limitations (v1)
 
+These limits also apply to 1.0.
+
 * **No deletions.** A file present in the parent but absent from
   the current export is refused at export time
-  (`DeltaDeletionsUnsupported`). v1.1 will add a `removed_paths`
-  schema field; for now, restore the file or re-export full.
+  (`DeltaDeletionsUnsupported`). The delta format cannot express a
+  removal. Restore the file or export a new full bundle.
 * **Cross-instance parents not supported.** The connected side
   builds deltas only against parents it itself built (so the
   parent's `bundle_descriptor_path` is on disk). To delta against
@@ -505,12 +510,10 @@ ends).
 
 A previous import landed the prefixed slugs and they're still
 present (possibly soft-deleted, which still collides per the
-unique-slug constraint). Either soft-delete-then-physically-remove the
-existing rows in a follow-up cleanup, or re-export with a
-different `bundle_id` (Praxis assigns these as UUIDs, so re-running
-the export on the connected side produces a fresh ID). v1
-intentionally does not auto-undelete imported entities to avoid
-accidental data churn.
+unique-slug constraint). Run the export again on the connected side
+and import the new bundle: each export gets a new `bundle_id`, and
+the imported slugs are derived from it. Praxis does not undelete or
+replace previously imported entities.
 
 ### Force-reuse of a `failed` import row
 
@@ -525,8 +528,8 @@ Refusals on force:
 
 | `context.reason` | Meaning |
 |---|---|
-| `force_refused_on_completed_import` | Existing row is already `status='ok'`; v1 doesn't cascade-replace imported entities. Soft-delete then re-import, or wait for the v1.1 cascade-replace path. |
-| `force_reuse_kind_mismatch` | Existing row is `kind='full'` but the new tar is `kind='delta'` (or vice versa). Force-reuse must point at the same lineage. Wipe the row to start fresh. |
+| `force_refused_on_completed_import` | Existing row is already `status='ok'`. Replacing a completed import in place is not supported. To bring in newer content, export a new bundle and import it. |
+| `force_reuse_kind_mismatch` | Existing row is `kind='full'` but the new tar is `kind='delta'` (or vice versa). Force-reuse must point at the same lineage. Export a new bundle instead. |
 | `force_reuse_parent_bundle_id_mismatch` | Same idea for delta lineage. |
 
 ### `delta_parent_scope_mismatch` after a recent profile edit
