@@ -21,7 +21,7 @@ from ...services.access_authorization_service import (
     scope_query_by_system,
     scoped_system_ids,
 )
-from ...services.job_service import JobService
+from ...services.job_service import JobService, count_host_results, recorded_failures
 
 router = APIRouter(redirect_slashes=False)
 
@@ -296,6 +296,13 @@ async def export_jobs(
 
     rows = []
     for j in jobs:
+        # Stored history is read as-is; a legacy busy host is reported once, as
+        # skipped, instead of also as a failure.
+        try:
+            entries = json.loads(j.result) if j.result else None
+        except (json.JSONDecodeError, TypeError):
+            entries = None
+        skipped = count_host_results(entries, "skipped")
         rows.append(
             {
                 "id": j.id,
@@ -305,8 +312,9 @@ async def export_jobs(
                 "status": j.status,
                 "systems_targeted": j.systems_targeted,
                 "systems_completed": j.systems_completed,
-                "systems_failed": j.systems_failed,
+                "systems_failed": recorded_failures(j.systems_failed, entries),
                 "error_message": j.error_message or "",
+                "systems_skipped": "" if skipped is None else skipped,
             }
         )
 
@@ -326,6 +334,7 @@ async def export_jobs(
             "systems_completed",
             "systems_failed",
             "error_message",
+            "systems_skipped",
         ]
     )
     for r in rows:
@@ -340,6 +349,7 @@ async def export_jobs(
                 r["systems_completed"],
                 r["systems_failed"],
                 r["error_message"],
+                r["systems_skipped"],
             ]
         )
     return _csv_response(output, "jobs-export.csv")

@@ -35,6 +35,9 @@ describe('eventVariant — job events', () => {
   it('job_completed -> success', () => {
     expect(eventVariant({ type: 'job_completed', severity: 'info' })).toBe('success');
   });
+  it('job_completed with warning severity (run skipped) -> warning', () => {
+    expect(eventVariant({ type: 'job_completed', severity: 'warning' })).toBe('warning');
+  });
   it('job_failed -> danger', () => {
     expect(eventVariant({ type: 'job_failed', severity: 'error' })).toBe('danger');
   });

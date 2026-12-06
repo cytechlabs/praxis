@@ -77,6 +77,85 @@ def job_type_respects_maintenance_window(job_type: str) -> bool:
     return job_type not in _READ_REFRESH_JOB_TYPES
 
 
+# Marker a pre-upgrade run stored, as a "skipped" host, when it was cancelled
+# before the host started. Runs now record that host as "cancelled".
+LEGACY_CANCEL_MARKER = "Cancelled before execution"
+
+
+def host_outcome(entry: Any) -> Optional[str]:
+    """Normalized outcome of one per-system result entry: ``skipped`` (busy or
+    outside a window), ``cancelled`` (not started because the run was cancelled)
+    or the recorded status. Reads results stored before the upgrade, which
+    recorded a cancelled-before-start host as ``skipped`` with an exact marker."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("result"), dict):
+        return None
+    result = entry["result"]
+    status = result.get("status")
+    if status == "skipped" and result.get("message") == LEGACY_CANCEL_MARKER:
+        return "cancelled"
+    if status in ("maintenance_skipped", "already_running"):
+        # ``already_running`` is how a pre-upgrade run recorded a busy host.
+        return "skipped"
+    return status
+
+
+def count_host_results(entries: Any, outcome: str) -> Optional[int]:
+    """How many per-system result entries ended in ``outcome`` (see
+    ``host_outcome``).
+
+    ``None`` when the run recorded no per-system results (still in flight, or
+    abandoned), because the count is then unknown rather than zero.
+    """
+    if not isinstance(entries, list):
+        return None
+    return sum(1 for entry in entries if host_outcome(entry) == outcome)
+
+
+def recorded_failures(failed: Optional[int], entries: Any) -> Optional[int]:
+    """Failed hosts for a run, without hosts it only counted as failed because
+    they were busy.
+
+    A pre-upgrade run counted an ``already_running`` host in its failed total;
+    that host was not acted on, so it is reported as skipped and not here too.
+    The stored column is left as recorded.
+    """
+    if failed is None or not isinstance(entries, list):
+        return failed
+    legacy_busy = sum(
+        1
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("result"), dict)
+        and entry["result"].get("status") == "already_running"
+    )
+    return max(failed - legacy_busy, 0)
+
+
+def history_status_for_chaining(history: JobHistory) -> str:
+    """The status a dependent job's chain condition is judged against.
+
+    A run recorded as ``completed`` before skipped runs had their own status may
+    have acted on no host at all. When its stored counts show zero successful
+    hosts it is ``skipped``, so it cannot launch an ``on_success`` child. When
+    the counts are absent the recorded status stands.
+    """
+    if history.status == "completed" and history.systems_completed == 0:
+        return "skipped"
+    return history.status
+
+
+def _skip_summary(busy: int, outside_window: int, not_run: int) -> List[str]:
+    """Operator wording for the hosts a run did not act on, by reason."""
+    parts = []
+    if busy:
+        parts.append(f"{busy} systems skipped (busy)")
+    if outside_window:
+        parts.append(f"{outside_window} systems skipped (outside maintenance window)")
+    if not_run:
+        parts.append(f"{not_run} systems not run (cancelled)")
+    return parts
+
+
 class JobService:
     """Service for managing scheduled jobs."""
 
@@ -355,17 +434,20 @@ class JobService:
 
     def _history_to_dict(self, history: JobHistory) -> Dict[str, Any]:
         """Convert a JobHistory model to a dictionary."""
+        entries = json.loads(history.result) if history.result else None
         result = {
             "id": history.id,
             "job_id": history.job_id,
             "start_time": _utc_iso(history.start_time),
             "end_time": _utc_iso(history.end_time),
             "status": history.status,
-            "result": (json.loads(history.result) if history.result else None),
+            "result": entries,
             "error_message": history.error_message,
             "systems_targeted": history.systems_targeted,
             "systems_completed": history.systems_completed,
-            "systems_failed": history.systems_failed,
+            "systems_failed": recorded_failures(history.systems_failed, entries),
+            "systems_skipped": count_host_results(entries, "skipped"),
+            "systems_cancelled": count_host_results(entries, "cancelled"),
             "created_at": _utc_iso(history.created_at),
         }
         # Include job details if relationship is loaded
@@ -836,6 +918,7 @@ class JobService:
         failed = 0
         skipped = 0
         maintenance_skipped = 0
+        not_run = 0
         cancelled = False
         results = []
 
@@ -865,7 +948,7 @@ class JobService:
                     "system_id": system_id,
                     "hostname": hostname,
                     "result": {
-                        "status": "skipped",
+                        "status": "cancelled",
                         "message": "Cancelled before execution",
                     },
                 }
@@ -936,6 +1019,10 @@ class JobService:
                     package_filter,
                     history_id=history.id,
                 )
+                # Another package operation holds the host, so nothing was done
+                # to it: that is a busy skip, not a failure of this run.
+                if result.get("status") == "already_running":
+                    result = {**result, "status": "skipped"}
                 return {
                     "system_id": system_id,
                     "hostname": hostname,
@@ -973,6 +1060,8 @@ class JobService:
                     maintenance_skipped += 1
                 elif status == "skipped":
                     skipped += 1
+                elif status == "cancelled":
+                    not_run += 1
                 else:
                     failed += 1
 
@@ -991,33 +1080,31 @@ class JobService:
         history.systems_failed = failed
         history.result = json.dumps(results)
 
+        # A run is only "completed" when at least one host action succeeded and
+        # none failed. With nothing attempted successfully or unsuccessfully
+        # (every host skipped, or no target at all) it is "skipped", which
+        # satisfies neither the on_success nor the on_failure chain condition.
         if cancelled:
             history.status = "cancelled"
-            history.error_message = "Cancelled by user"
+        elif failed:
+            history.status = "failed"
+        elif completed:
+            history.status = "completed"
         else:
-            history.status = "completed" if failed == 0 else "failed"
+            history.status = "skipped"
 
-        if not cancelled:
-            if failed > 0 and completed == 0:
-                history.error_message = f"All {failed} systems failed"
-            elif failed > 0:
-                history.error_message = f"{failed} of {len(systems)} systems failed"
-
-        if skipped > 0:
-            skip_msg = f"{skipped} systems skipped (busy)"
-            if history.error_message:
-                history.error_message += f"; {skip_msg}"
-            else:
-                history.error_message = skip_msg
-
-        if maintenance_skipped > 0:
-            mw_msg = (
-                f"{maintenance_skipped} systems skipped" " (outside maintenance window)"
-            )
-            if history.error_message:
-                history.error_message += f"; {mw_msg}"
-            else:
-                history.error_message = mw_msg
+        notes = []
+        if cancelled:
+            notes.append("Cancelled by user")
+        elif failed == len(systems) and failed:
+            notes.append(f"All {failed} systems failed")
+        elif failed:
+            notes.append(f"{failed} of {len(systems)} systems failed")
+        elif not systems:
+            notes.append("No active systems matched the job target")
+        skip_notes = _skip_summary(skipped, maintenance_skipped, not_run)
+        notes.extend(skip_notes)
+        history.error_message = "; ".join(notes) or None
 
         # Update job
         if cancelled:
@@ -1041,15 +1128,28 @@ class JobService:
             notif_type = "job_completed"
             notif_title = f"Job '{job.name}' completed"
             notif_message = (
-                f"All {completed} systems completed successfully"
-                if failed == 0
-                else f"{completed} systems completed, {failed} failed"
+                "; ".join(
+                    [f"{completed} of {len(systems)} systems completed successfully"]
+                    + skip_notes
+                )
+                if skip_notes
+                else f"All {completed} systems completed successfully"
             )
             notif_severity = "info"
+        elif history.status == "skipped":
+            # Delivered as job_completed (the run finished) so existing alert
+            # subscriptions and preferences still apply; title and severity
+            # state that no host was acted on.
+            notif_type = "job_completed"
+            notif_title = f"Job '{job.name}' skipped"
+            notif_message = "; ".join(["No systems were run"] + notes)
+            notif_severity = "warning"
         else:
             notif_type = "job_failed"
             notif_title = f"Job '{job.name}' failed"
-            notif_message = f"{completed} systems completed, {failed} failed"
+            notif_message = "; ".join(
+                [f"{completed} systems completed, {failed} failed"] + skip_notes
+            )
             notif_severity = "error"
 
         create_notification(
@@ -1066,6 +1166,7 @@ class JobService:
         if not cancelled:
             self._trigger_dependent_jobs(job.id, history.status, user_id)
 
+        outcome = history.status if history.status in ("cancelled", "skipped") else None
         logger.info(
             "Job %d finished: %d succeeded, %d failed, %d skipped, "
             "%d maintenance-skipped%s",
@@ -1080,13 +1181,14 @@ class JobService:
         return {
             "status": "success",
             "message": (
-                f"Job '{job.name}' {'cancelled' if cancelled else 'completed'}: "
+                f"Job '{job.name}' {outcome or 'completed'}: "
                 f"{completed} succeeded, {failed} failed, {skipped} skipped"
                 + (
                     f", {maintenance_skipped} outside maintenance window"
                     if maintenance_skipped > 0
                     else ""
                 )
+                + (f", {not_run} not run (cancelled)" if not_run else "")
             ),
             "history": self._history_to_dict(history),
         }

@@ -48,6 +48,8 @@ export interface DashboardRecentJob {
   status: string;
   systems_completed: number;
   systems_failed: number;
+  /** Hosts not acted on; absent on older responses, null without recorded results. */
+  systems_skipped?: number | null;
   started_at: string | null;
   ended_at: string | null;
 }

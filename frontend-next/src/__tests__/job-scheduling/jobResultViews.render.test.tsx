@@ -89,12 +89,63 @@ describe('job history result column', () => {
     // Column order: name, type, status, systems, started, duration, result, error.
     const withResults = await screen.findByTitle('run-with-results');
     expect((withResults.parentElement as HTMLElement).children[6].textContent).toBe(
-      '2 systems updated'
+      '1 of 2 systems updated, 1 failed'
     );
     expect(rowFor('run-without-results').children[6].textContent).toBe('-');
 
     // The summary is also the cell tooltip for the populated row only.
-    expect(screen.getByTitle('2 systems updated')).toBeTruthy();
+    expect(screen.getByTitle('1 of 2 systems updated, 1 failed')).toBeTruthy();
+  });
+});
+
+describe('job history skipped runs', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFailed.mockResolvedValue({ total: 0, limit: 25, offset: 0, history: [] });
+  });
+  afterEach(cleanup);
+
+  it('shows a skipped run with its skipped count, warning error text and a filter', async () => {
+    const skippedResult: JobResultEntry[] = [
+      { system_id: 4, hostname: 'web-01.test', result: { status: 'maintenance_skipped' } },
+    ];
+    mockHistory.mockResolvedValue({
+      total: 3,
+      limit: 25,
+      offset: 0,
+      history: [
+        historyItem({
+          id: 1,
+          job_name: 'skipped-run',
+          status: 'skipped',
+          systems_targeted: 1,
+          systems_completed: 0,
+          systems_failed: 0,
+          systems_skipped: 1,
+          result: skippedResult,
+          error_message: '1 systems skipped (outside maintenance window)',
+        }),
+        historyItem({ id: 2, job_name: 'failed-run', status: 'failed', error_message: '1 of 2 systems failed' }),
+        // Legacy response: no skip counts at all.
+        historyItem({ id: 3, job_name: 'legacy-run', status: 'completed', systems_failed: 0, result: null }),
+      ],
+    });
+
+    render(<JobHistory />);
+
+    await screen.findByTitle('skipped-run');
+    const row = rowFor('skipped-run');
+    expect(row.children[2].textContent).toContain('Skipped');
+    expect(row.children[3].textContent).toBe('0/1 completed(1 skipped)');
+    expect(row.children[6].textContent).toBe('0 of 1 systems updated, 1 skipped');
+    expect(row.children[7].querySelector('span')?.className).toContain('text-warning');
+
+    // Unsuccessful and legacy rows are presented as before.
+    expect(rowFor('failed-run').children[3].textContent).toBe('1/2 completed(1 failed)');
+    expect(rowFor('failed-run').children[7].querySelector('span')?.className).toContain('text-red-400');
+    expect(rowFor('legacy-run').children[3].textContent).toBe('1/2 completed');
+
+    expect(screen.getByText('Skipped', { selector: 'option' })).toBeTruthy();
   });
 });
 

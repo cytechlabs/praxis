@@ -4,6 +4,7 @@ Fleet health service - PRA-112, PRA-103.
 Provides connectivity health checks and fleet dashboard aggregation.
 """
 
+import json
 import logging
 import threading
 from datetime import datetime, timedelta
@@ -21,6 +22,7 @@ from ..db.models import (
     System,
     SystemMetadata,
 )
+from .job_service import count_host_results, recorded_failures
 from .notification_service import create_notification
 from .security_scan_status_service import build_security_posture
 from .ssh_service import SSHService, is_host_cooling_down
@@ -36,6 +38,14 @@ UNREACHABLE_THRESHOLD = 2
 # 1.0 topology is a single backend worker, so a process-local lock is sufficient; a
 # non-blocking acquire returns an ``already_running`` result instead of queuing.
 _fleet_sweep_lock = threading.Lock()
+
+
+def _decoded_results(raw: Optional[str]) -> Any:
+    """A run's stored per-system results, or None when absent or unreadable."""
+    try:
+        return json.loads(raw) if raw else None
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 def _scope(query, column, system_ids: Optional[Set[int]]):
@@ -480,7 +490,9 @@ class HealthService:
         recent_q = (
             self.db.query(JobHistory)
             .options(joinedload(JobHistory.job))
-            .filter(JobHistory.status.in_(["completed", "failed", "cancelled"]))
+            .filter(
+                JobHistory.status.in_(["completed", "failed", "cancelled", "skipped"])
+            )
             .order_by(JobHistory.start_time.desc())
         )
         recent_history = (recent_q.limit(10) if system_ids is None else recent_q).all()
@@ -498,7 +510,12 @@ class HealthService:
                     "job_name": job.name,
                     "status": h.status,
                     "systems_completed": h.systems_completed,
-                    "systems_failed": h.systems_failed,
+                    "systems_failed": recorded_failures(
+                        h.systems_failed, _decoded_results(h.result)
+                    ),
+                    "systems_skipped": count_host_results(
+                        _decoded_results(h.result), "skipped"
+                    ),
                     "started_at": (
                         h.start_time.isoformat() + "Z" if h.start_time else None
                     ),
