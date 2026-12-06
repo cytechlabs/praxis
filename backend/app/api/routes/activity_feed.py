@@ -28,6 +28,7 @@ from ...db.models import (
 from ...db.session import get_db
 from ...services import operator_notice_service
 from ...services.access_authorization_service import scoped_system_ids
+from ...services.job_service import count_host_results, recorded_failures
 
 router = APIRouter(redirect_slashes=False)
 
@@ -175,24 +176,30 @@ def _job_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
     q = feed.db.query(JobHistory)
     if feed.system_id is not None or feed.user_id is not None:
         q = q.filter(False)  # jobs don't have direct system/user FK
-    return [
-        _item(
-            f"job-{j.id}",
-            "job",
-            event_type=j.status,
-            description=f"Job #{j.job_id} {j.status} ({j.systems_targeted} targeted, {j.systems_completed} completed)",
-            timestamp=j.start_time,
-            details={
-                "job_id": j.job_id,
-                "status": j.status,
-                "systems_targeted": j.systems_targeted,
-                "systems_completed": j.systems_completed,
-                "systems_failed": j.systems_failed,
-                "error_message": j.error_message,
-            },
+    items = []
+    for j in feed.newest(q, JobHistory.start_time):
+        # Stored history is read as-is; a legacy busy host is reported once, as
+        # skipped, instead of also as a failure.
+        entries = _safe_json(j.result)
+        items.append(
+            _item(
+                f"job-{j.id}",
+                "job",
+                event_type=j.status,
+                description=f"Job #{j.job_id} {j.status} ({j.systems_targeted} targeted, {j.systems_completed} completed)",
+                timestamp=j.start_time,
+                details={
+                    "job_id": j.job_id,
+                    "status": j.status,
+                    "systems_targeted": j.systems_targeted,
+                    "systems_completed": j.systems_completed,
+                    "systems_failed": recorded_failures(j.systems_failed, entries),
+                    "systems_skipped": count_host_results(entries, "skipped"),
+                    "error_message": j.error_message,
+                },
+            )
         )
-        for j in feed.newest(q, JobHistory.start_time)
-    ]
+    return items
 
 
 def _package_items(feed: _FeedQuery) -> List[Dict[str, Any]]:

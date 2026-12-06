@@ -17,10 +17,12 @@ somewhere other than the host.
 
 ### 1. Read the release notes for every version you are crossing
 
-Skipping releases is supported, but the notes for the versions you skip still
-apply. Look for schema changes, configuration that has changed shape, and
-anything that says it is one-way. For 1.0 specifically, see
-[upgrade notes for 1.0](upgrade-notes-1-0.md).
+The documented path to `1.1.0` starts at `1.0.2`. From `1.0.0`, `1.0.1`, a
+prerelease or a local development build, first upgrade to `1.0.2` with the
+[upgrade notes for 1.0](upgrade-notes-1-0.md) and confirm that deployment is
+healthy. Then follow the [upgrade notes for 1.1](upgrade-notes-1-1.md). Read
+both sets of notes before you start, and look for schema changes, configuration
+that has changed shape, and anything that says it is one-way.
 
 ### 2. Record the current state
 
@@ -61,7 +63,11 @@ a sealed state into a fleet-wide outage. Confirm health under
 
 ## The upgrade
 
-Pin the new version, pull, and bring the stack up. Watch the backend log
+With the backups taken, install or merge the Compose files of the matching tag,
+pin the new version, pull, and bring the stack up with `up -d`, in the order
+given in [upgrade](upgrade.md#upgrade-the-control-plane). Pulling alone
+leaves the old containers running, so do not run commands inside the backend
+until the new version is confirmed. Watch the backend log
 through the migration rather than checking back later; a migration failure is
 much easier to act on while you still have the console.
 
@@ -69,7 +75,8 @@ much easier to act on while you still have the console.
 
 Work down this list before declaring it done:
 
-1. Every service reports healthy.
+1. The expected services are running, those with a health check report healthy,
+   and the health endpoint reports the new version; see [confirm the upgrade](upgrade.md#confirm-the-upgrade).
 2. Sign in. Single sign-on too, if you use it, because redirect configuration is
    a common casualty.
 3. **Settings > License** shows the expected edition and host count.

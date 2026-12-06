@@ -1046,7 +1046,7 @@ class SchedulerService:
     def _execute_job_body(self, job_id: int):
         """Inner body of ``_execute_job`` — runs only after the
         cross-worker claim has been acquired."""
-        from .job_service import JobService
+        from .job_service import JobService, history_status_for_chaining
 
         logger.info("Cron trigger fired for job %d", job_id)
 
@@ -1082,7 +1082,7 @@ class SchedulerService:
                         job.depends_on_job_id,
                     )
                     return
-                dep_status = dep_history.status
+                dep_status = history_status_for_chaining(dep_history)
                 should_run = (
                     condition == "on_complete"
                     or (condition == "on_success" and dep_status == "completed")

@@ -33,6 +33,9 @@ own documentation offline.
   signed channels and content profiles, and air-gapped export and import.
 - **Patch lifecycle** - patch policies and rollout rings modeled separately from
   update plans and executions, with approvals, reboot control, and rollback.
+  Direct and bulk updates follow the same policies.
+- **Advisories and prioritization** - optional publisher advisory feeds, ranked
+  host findings with their evidence, and governed CVE remediation.
 - **Compliance and remediation** - compliance policies, per-host evidence, and a
   governed, approval-gated remediation workflow.
 - **Operational reporting** - package reports, fleet operations history,
@@ -81,7 +84,7 @@ Praxis runs as a Docker Compose stack on a single Linux host. Check
 [requirements](docs/requirements.md) first; most failed installs are a missing
 prerequisite.
 
-For an existing deployment on 1.0.0 or 1.0.1, follow the [1.0.2 upgrade notes](docs/upgrade-notes-1-0.md).
+For an existing deployment, follow the [1.1 upgrade notes](docs/upgrade-notes-1-1.md).
 
 The images are published to a container registry; the Compose files and the
 environment template come from this repository:
@@ -92,7 +95,7 @@ cd praxis
 
 # The release you intend to run. Checking the tag out keeps the
 # Compose files in step with the images it will pull.
-export PRAXIS_VERSION=1.0.2
+export PRAXIS_VERSION=1.1.0
 git checkout "v$PRAXIS_VERSION"
 
 cp .env.example .env
@@ -226,7 +229,7 @@ core under Apache 2.0.
 
 The free edition is a complete, self-hostable control plane for up to **15
 managed hosts**, with unlimited users, single sign-on, and the full fleet,
-patch, content, and compliance surfaces. What ships free in 1.0 is intended to
+patch, content, and compliance surfaces. What ships free is intended to
 stay free. A paid licence lifts the host cap and unlocks a set of governance
 controls; paid API actions return HTTP 402 without the entitlement, and the
 interface shows those controls as locked.

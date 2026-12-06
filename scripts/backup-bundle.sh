@@ -98,8 +98,9 @@ if [[ -z "${PRAXIS_BACKUP_PASSPHRASE:-}" ]]; then
 fi
 docker info >/dev/null 2>&1 || { echo "ERR: docker daemon not reachable" >&2; exit 1; }
 
-# The alpine tag matches db_backup so we don't pull an extra image.
-HELPER_IMAGE="alpine:3.19.9"
+# The tag matches db and db_backup, so a host that runs the bundled stack already
+# has it and no extra image is pulled.
+HELPER_IMAGE="postgres:15.20-alpine"
 
 # Resolve the REAL docker volume name for a compose logical volume via labels —
 # robust against compose's project-name sanitization.
@@ -163,7 +164,7 @@ snapshot_volume() {
         exit 1
     fi
     echo "==> [vol] snapshotting ${logical}"
-    docker run --rm -v "${volname}:/src:ro" "${HELPER_IMAGE}" \
+    docker run --rm --pull never --network none -v "${volname}:/src:ro" "${HELPER_IMAGE}" \
         tar czf - -C /src . > "${outfile}"
     [[ -s "${outfile}" ]] || { echo "ERR: empty snapshot for ${logical}" >&2; exit 1; }
 }

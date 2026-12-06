@@ -589,6 +589,29 @@ jobs:
       - name: Build frontend image
         run: docker build -f frontend-next/Dockerfile.prod frontend-next/
 
+      # The secrets runtime is a release image too: the vault service builds it.
+      - name: Build OpenBao runtime image
+        run: docker build -f vault/Dockerfile.openbao-runtime vault/
+
+  # The release publishes linux/arm64 images, so the same "does it build" smoke
+  # runs on a native arm64 runner. It is a separate job, not a matrix leg of the
+  # job above, so the existing check name and its branch protection entry stay
+  # exactly as they were.
+  docker-build-arm64:
+    name: Docker Build (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build backend image
+        run: docker build -f backend/Dockerfile.prod backend/
+
+      - name: Build frontend image
+        run: docker build -f frontend-next/Dockerfile.prod frontend-next/
+
+      - name: Build OpenBao runtime image
+        run: docker build -f vault/Dockerfile.openbao-runtime vault/
+
   security-scan:
     name: Container Security Scan
     runs-on: ubuntu-latest
@@ -602,6 +625,9 @@ jobs:
 
       - name: Build frontend prod image
         run: docker build -f frontend-next/Dockerfile.prod -t praxis-frontend:scan frontend-next/
+
+      - name: Build OpenBao runtime image
+        run: docker build -f vault/Dockerfile.openbao-runtime -t praxis-openbao:scan vault/
 
       # PRA-121: Fail the pipeline on any CRITICAL CVE. HIGH is reported
       # via the SARIF upload below but not gated so we don't block on
@@ -624,6 +650,55 @@ jobs:
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
+          vuln-type: os,library
+
+      - name: Trivy gate (OpenBao runtime) - fail on CRITICAL
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-openbao:scan
+          format: table
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+
+      # Retained HIGH findings: every HIGH and CRITICAL finding per image,
+      # unfixed ones included, kept as a file and never blocking. The gates
+      # above are what block; these run even when one fails.
+      - name: Trivy report (backend) - HIGH and CRITICAL, including unfixed
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-backend:scan
+          format: json
+          output: trivy-high-backend.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
+
+      - name: Trivy report (frontend) - HIGH and CRITICAL, including unfixed
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-frontend:scan
+          format: json
+          output: trivy-high-frontend.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
+
+      - name: Trivy report (OpenBao runtime) - HIGH and CRITICAL, including unfixed
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-openbao:scan
+          format: json
+          output: trivy-high-openbao.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
           vuln-type: os,library
 
       # Full SARIF reports saved as build artifacts (download to inspect).
@@ -650,6 +725,16 @@ jobs:
           severity: CRITICAL,HIGH,MEDIUM
           ignore-unfixed: true
 
+      - name: Trivy SARIF (OpenBao runtime)
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-openbao:scan
+          format: sarif
+          output: trivy-openbao.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+
       # CycloneDX SBOM for each image, archived as a build artifact. On
       # tag push, publish.yml regenerates these and attaches them to the
       # GitHub Release.
@@ -667,6 +752,13 @@ jobs:
           format: cyclonedx
           output: sbom-frontend.cdx.json
 
+      - name: SBOM (OpenBao runtime, CycloneDX)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: praxis-openbao:scan
+          format: cyclonedx
+          output: sbom-openbao.cdx.json
+
       - name: Upload SBOMs + SARIF as artifacts
         if: always()
         uses: actions/upload-artifact@v7.0.1
@@ -675,8 +767,13 @@ jobs:
           path: |
             sbom-backend.cdx.json
             sbom-frontend.cdx.json
+            sbom-openbao.cdx.json
             trivy-backend.sarif
             trivy-frontend.sarif
+            trivy-openbao.sarif
+            trivy-high-backend.json
+            trivy-high-frontend.json
+            trivy-high-openbao.json
           retention-days: 30
 
   # PRA-317: repo/filesystem dependency scan — the source-level counterpart to

@@ -525,7 +525,12 @@ const FleetDashboardPage = () => {
                       <div className="text-content truncate">{j.job_name}</div>
                       <div className="text-xs text-content-subtle">{j.ended_at ? formatTimestamp(j.ended_at) : '-'}</div>
                     </div>
-                    <Badge variant={statusToBadgeVariant(j.status)}>{j.status}</Badge>
+                    <div className="flex items-center gap-2">
+                      {(j.systems_skipped ?? 0) > 0 && (
+                        <span className="text-xs text-content-muted">{j.systems_skipped} skipped</span>
+                      )}
+                      <Badge variant={statusToBadgeVariant(j.status)}>{j.status}</Badge>
+                    </div>
                   </Link>
                 ))}
               </div>

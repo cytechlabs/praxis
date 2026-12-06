@@ -29,7 +29,8 @@ Pick or create a patch policy in **Update > Patch Policies** with:
 
 - a **scope** narrowed to the package or to security-only, not everything;
 - **rings** ordered so a small cohort goes first;
-- a **maintenance window** if this can wait for one, and none if it cannot;
+- a **maintenance window**, knowing
+  [which work it holds](jobs-and-scheduling.md#other-work);
 - **reboot behaviour** set deliberately;
 - **approval** required if your change process needs a second pair of eyes.
 
@@ -55,9 +56,11 @@ between. Approvals can require more than one approver.
 Dispatch wave one. Watch per-host state. Later waves proceed only once the
 earlier ones are healthy.
 
-For a genuine emergency where waiting for a window is worse than the risk of
-patching now, dispatch without a window binding. Make that an explicit choice
-rather than a policy you forgot to configure. Note that Praxis sends a reboot
+For a genuine emergency, a plan you build from the policy and start yourself,
+with no remediation work in it, is not held by the policy's maintenance window.
+You do not need to remove or change the window. Whether to dispatch outside it is
+your decision; record it through your change process. Direct updates and plans
+that carry remediation work do wait for a bound window. Praxis sends a reboot
 only inside a reboot window and has no force option: a policy with no reboot
 window leaves the restart to your own change process.
 

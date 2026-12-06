@@ -68,6 +68,11 @@ function typeKeywordVariant(type: string): BadgeVariant | null {
 export function eventVariant(event: EventLike): BadgeVariant {
   const type = (event.type ?? '').toLowerCase().trim();
   if (type) {
+    // A job that finished without acting on any host is reported as
+    // job_completed with warning severity; it is not a success.
+    if (type === 'job_completed' && (event.severity ?? '').toLowerCase().trim() === 'warning') {
+      return 'warning';
+    }
     if (DANGER_TYPES.has(type)) return 'danger';
     if (WARNING_TYPES.has(type)) return 'warning';
     if (SUCCESS_TYPES.has(type)) return 'success';

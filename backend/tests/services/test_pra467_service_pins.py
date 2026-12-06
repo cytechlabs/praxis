@@ -23,6 +23,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 COMPOSE = REPO / "docker-compose.yml"
 COMPOSE_PROD = REPO / "docker-compose.prod.yml"
+RUNTIME = REPO / "vault" / "Dockerfile.openbao-runtime"
 HARDENING = REPO / "docs" / "production-hardening.md"
 VAULT_DOC = REPO / "backend" / "docs" / "vault-integration.md"
 BAO_SMOKE = REPO / "scripts" / "test-openbao-upgrade-smoke.sh"
@@ -35,6 +36,10 @@ if not COMPOSE.exists() or not COMPOSE_PROD.exists():  # pragma: no cover - layo
 
 POSTGRES = "postgres:15.20-alpine"
 OPENBAO = "openbao/openbao:2.6.6"
+OPENBAO_BASE = (
+    f"{OPENBAO}@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d"
+)
+RELEASED_RUNTIME = "ghcr.io/cytechlabs/praxis-openbao:${PRAXIS_VERSION:-latest}"
 CADDY = "caddy:2.11.9-alpine"
 
 
@@ -71,10 +76,11 @@ def _default(script: Path, variable: str) -> str:
     "path, service, expected",
     [
         (COMPOSE, "db", POSTGRES),
-        (COMPOSE, "vault", OPENBAO),
+        (COMPOSE, "db_backup", POSTGRES),
+        (COMPOSE_PROD, "vault", RELEASED_RUNTIME),
         (COMPOSE_PROD, "caddy", CADDY),
     ],
-    ids=["postgres", "openbao", "caddy"],
+    ids=["postgres", "backup", "openbao-release", "caddy"],
 )
 def test_bundled_service_pin(path: Path, service: str, expected: str):
     """Each service runs exactly the qualified image."""
@@ -82,9 +88,22 @@ def test_bundled_service_pin(path: Path, service: str, expected: str):
 
 
 def test_production_overlay_does_not_override_data_tier_images():
-    """The base file is the only place the data-tier images are chosen."""
-    for service in ("db", "vault"):
+    """The base file is the only place the database images are chosen."""
+    for service in ("db", "db_backup"):
         assert "image:" not in _service_block(COMPOSE_PROD, service)
+
+
+def test_secrets_runtime_has_one_pinned_official_base():
+    """The shipped OpenBao release is decided by the runtime Dockerfile alone."""
+    assert re.findall(r"^FROM\s+(\S+)", RUNTIME.read_text(), re.MULTILINE) == [
+        OPENBAO_BASE
+    ]
+    for path in (COMPOSE, COMPOSE_PROD):
+        block = _service_block(path, "vault")
+        assert "      context: ./vault\n" in block, path.name
+        assert "      dockerfile: Dockerfile.openbao-runtime\n" in block, path.name
+    # A local image name in the base file would make a pull ask a registry for it.
+    assert not re.search(r"^    image:", _service_block(COMPOSE, "vault"), re.MULTILINE)
 
 
 def test_existing_volume_constraints():
@@ -92,8 +111,9 @@ def test_existing_volume_constraints():
     db = _service_block(COMPOSE, "db")
     assert _image(COMPOSE, "db").startswith("postgres:15.")
     assert "postgres_data:/var/lib/postgresql/data" in db
-    # The backup sidecar dumps with a client of the server's major version.
-    assert "postgresql15-client" in _service_block(COMPOSE, "db_backup")
+    # The backup sidecar dumps and restores with the server image's own client.
+    assert _image(COMPOSE, "db_backup") == _image(COMPOSE, "db")
+    assert "backup_data:/backups" in _service_block(COMPOSE, "db_backup")
     vault = _service_block(COMPOSE, "vault")
     assert "vault_data:/vault/data" in vault
     assert "vault_recovery:/vault/recovery" in vault
@@ -123,22 +143,6 @@ def test_openbao_smoke_targets_the_pin_from_an_earlier_one():
     """The smoke defaults to the shipped runtime and upgrades into it."""
     assert _default(BAO_SMOKE, "OPENBAO_IMAGE") == OPENBAO
     assert _default(BAO_SMOKE, "PREVIOUS_OPENBAO_IMAGE") != OPENBAO
-
-
-@pytest.mark.parametrize(
-    "path, pattern, expected",
-    [
-        (COMPOSE, r"^ +image: (postgres:[^ \n]+)$", POSTGRES),
-        (COMPOSE, r"^ +image: (openbao/openbao:[^ \n]+)$", OPENBAO),
-        (COMPOSE_PROD, r"^ +image: (caddy:[^ \n]+)$", CADDY),
-    ],
-    ids=["postgres", "openbao", "caddy"],
-)
-def test_service_smoke_reads_exactly_one_target(
-    path: Path, pattern: str, expected: str
-):
-    """The service smoke derives its targets from the Compose files."""
-    assert re.findall(pattern, path.read_text(), re.MULTILINE) == [expected]
 
 
 @pytest.mark.parametrize("script", [BAO_SMOKE, SERVICE_SMOKE], ids=lambda p: p.name)
@@ -262,6 +266,7 @@ def test_openbao_smoke_stages_tracked_scripts_and_removes_anonymous_volumes(tmp_
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(BAO_SMOKE, repo / "scripts" / BAO_SMOKE.name)
     shutil.copytree(REPO / "vault" / "config", repo / "vault" / "config")
+    shutil.copy(RUNTIME, repo / "vault" / RUNTIME.name)
     scripts = repo / "vault" / "scripts"
     scripts.mkdir()
     for name in ("startup.sh", "init-vault.sh", "broker-tls.sh", "vault-status.sh"):
@@ -294,6 +299,176 @@ esac""",
     assert f"anonymous volume inventoried: {anonymous}" in result.stdout
     assert removed.exists()
     assert "cleanup complete" in result.stdout
+
+
+def _smoke_targets(tmp_path: Path, edits=(), runtime=None):
+    """Run the service smoke against a copy of the Compose files with ``edits``.
+
+    Each edit is ``(file name, service, old, new)`` and is applied inside that
+    service's block only. The stand-in ``docker`` fails on its first call, which
+    comes after the targets have been resolved.
+    """
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(SERVICE_SMOKE, repo / "scripts" / SERVICE_SMOKE.name)
+    for source in (COMPOSE, COMPOSE_PROD):
+        shutil.copy(source, repo / source.name)
+    (repo / "vault").mkdir()
+    (repo / "vault" / RUNTIME.name).write_text(
+        RUNTIME.read_text() if runtime is None else runtime
+    )
+    for name, service, old, new in edits:
+        path = repo / name
+        block = _service_block(path, service)
+        assert block.count(old) == 1, (service, old)
+        path.write_text(path.read_text().replace(block, block.replace(old, new)))
+    fake = _fake_docker(tmp_path / "bin", "exit 1")
+    result = _run(repo / "scripts" / SERVICE_SMOKE.name, fake, tmp_path)
+    return result, (fake / "calls.log").read_text()
+
+
+def _targets(postgres=POSTGRES, openbao=OPENBAO_BASE, caddy=CADDY) -> str:
+    return f"targets: db={postgres} db_backup={postgres} vault={openbao} caddy={caddy}"
+
+
+@needs_shell
+def test_service_smoke_resolves_each_target_from_its_service(tmp_path):
+    result, calls = _smoke_targets(tmp_path)
+    assert _targets() in result.stdout, result.stderr
+    assert calls, "resolution must be followed by the first Docker call"
+
+
+@needs_shell
+def test_service_smoke_follows_a_pin_moved_in_both_database_services(tmp_path):
+    moved = "postgres:15.99-alpine"
+    edits = [("docker-compose.yml", s, POSTGRES, moved) for s in ("db", "db_backup")]
+    result, _ = _smoke_targets(tmp_path, edits)
+    assert _targets(postgres=moved) in result.stdout, result.stderr
+
+
+@needs_shell
+def test_service_smoke_ignores_images_of_other_services(tmp_path):
+    """A look-alike image elsewhere is not mistaken for a named service's pin."""
+    edit = (
+        "docker-compose.yml",
+        "prometheus",
+        _image(COMPOSE, "prometheus"),
+        "postgres:16-alpine",
+    )
+    result, _ = _smoke_targets(tmp_path, [edit])
+    assert _targets() in result.stdout, result.stderr
+
+
+@needs_shell
+@pytest.mark.parametrize("service", ["db", "db_backup"])
+def test_service_smoke_refuses_conflicting_database_pins(service, tmp_path):
+    """Two different pins are an error, never merged or silently preferred."""
+    edits = [("docker-compose.yml", service, POSTGRES, "postgres:15.19-alpine")]
+    result, calls = _smoke_targets(tmp_path, edits)
+    assert result.returncode != 0
+    assert "db and db_backup must pin the same image" in result.stderr
+    assert calls == ""
+
+
+@needs_shell
+@pytest.mark.parametrize(
+    "name, service",
+    [
+        ("docker-compose.yml", "db"),
+        ("docker-compose.yml", "db_backup"),
+        ("docker-compose.prod.yml", "vault"),
+        ("docker-compose.prod.yml", "caddy"),
+    ],
+    ids=["db", "db_backup", "vault", "caddy"],
+)
+@pytest.mark.parametrize("count", [0, 2], ids=["missing", "repeated"])
+def test_service_smoke_requires_one_image_per_named_service(
+    name, service, count, tmp_path
+):
+    path = {COMPOSE.name: COMPOSE, COMPOSE_PROD.name: COMPOSE_PROD}[name]
+    line = f"    image: {_image(path, service)}\n"
+    result, calls = _smoke_targets(tmp_path, [(name, service, line, line * count)])
+    assert result.returncode != 0
+    assert f"service {service} in {name} must declare exactly one image" in (
+        result.stderr
+    )
+    assert calls == ""
+
+
+@needs_shell
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        f"FROM {OPENBAO}\n",
+        "FROM alpine:3.19.9\n",
+        f"FROM {OPENBAO_BASE}\nFROM {OPENBAO_BASE}\n",
+    ],
+    ids=["no-digest", "other-base", "two-bases"],
+)
+def test_service_smoke_refuses_an_unpinned_secrets_runtime(runtime, tmp_path):
+    result, calls = _smoke_targets(tmp_path, runtime=runtime)
+    assert result.returncode != 0
+    assert "must have exactly one official OpenBao base" in result.stderr
+    assert calls == ""
+
+
+@needs_shell
+@pytest.mark.parametrize(
+    "name, old, new, reason",
+    [
+        (
+            "docker-compose.yml",
+            "      dockerfile: Dockerfile.openbao-runtime\n",
+            "      dockerfile: Dockerfile\n",
+            "must build vault/Dockerfile.openbao-runtime",
+        ),
+        (
+            "docker-compose.yml",
+            "    build:\n",
+            f"    image: {OPENBAO}\n    build:\n",
+            "must not declare an image",
+        ),
+        (
+            "docker-compose.prod.yml",
+            RELEASED_RUNTIME,
+            OPENBAO,
+            "must name the released runtime",
+        ),
+    ],
+    ids=["other-dockerfile", "base-image", "release-image"],
+)
+def test_service_smoke_refuses_a_bypassed_secrets_runtime(
+    name, old, new, reason, tmp_path
+):
+    result, calls = _smoke_targets(tmp_path, [(name, "vault", old, new)])
+    assert result.returncode != 0
+    assert reason in result.stderr
+    assert calls == ""
+
+
+def test_service_smoke_previous_stack_includes_the_released_sidecar():
+    """The upgrade starts from the sidecar that installed its tools at startup."""
+    assert _default(SERVICE_SMOKE, "PREVIOUS_BACKUP_IMAGE") == "alpine:3.19.9"
+    text = SERVICE_SMOKE.read_text()
+    assert "apk add --no-cache bash postgresql15-client" in text
+    assert "apk add --no-cache jq openssl" in text
+    selections = re.findall(r"^ +set_pins (db(?: \w+)*)$", text, re.MULTILINE)
+    full = [s.split() for s in selections if "caddy" in s.split()]
+    assert full and all("db_backup" in s for s in full), selections
+    assert 'restore_bundle "previous" db db_backup vault caddy' in text
+
+
+def test_service_smoke_looks_at_each_restored_target_before_any_later_up():
+    """A follow-up ``up`` starts whatever the restore left out, so the restored
+    set is asserted first, for a bundled-only and a proxy-enabled fresh target."""
+    text = SERVICE_SMOKE.read_text()
+    body = text[text.index("restore_bundle() {") :]
+    body = body[: body.index("\n}\n")]
+    assert body.index("restore-bundle.sh") < body.index("assert_restored_set")
+    assert body.index("assert_restored_set") < body.index("\n    up\n")
+    assert "COMPOSE_PROFILES=$profiles" in body
+    assert "profiles=bundled,proxy" in body
+    assert "expected 8 with caddy" in text and "expected 7 without caddy" in text
 
 
 def _snapshot_script(tmp_path: Path) -> Path:

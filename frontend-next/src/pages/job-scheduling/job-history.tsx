@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { toast } from 'sonner';
 import MainLayout from '@/components/MainLayout';
-import { RefreshCw, Filter, CheckCircle, XCircle, Clock, AlertTriangle } from 'lucide-react';
+import { RefreshCw, Filter, CheckCircle, XCircle, Clock, AlertTriangle, MinusCircle } from 'lucide-react';
 import { fetchAllJobHistory, JobHistoryItem, JobHistoryResponse } from '@/services/jobService';
 import ExportButton from '@/components/ExportButton';
 import Head from 'next/head';
@@ -26,6 +26,7 @@ const getStatusIcon = (status: string) => {
     case 'failed': return <XCircle className="w-3 h-3" />;
     case 'running': return <Clock className="w-3 h-3" />;
     case 'cancelled': return <AlertTriangle className="w-3 h-3" />;
+    case 'skipped': return <MinusCircle className="w-3 h-3" />;
     default: return null;
   }
 };
@@ -64,6 +65,7 @@ const JobHistory = () => {
   const completedCount = history.filter((h) => h.status === 'completed').length;
   const failedCount = history.filter((h) => h.status === 'failed').length;
   const cancelledCount = history.filter((h) => h.status === 'cancelled').length;
+  const skippedCount = history.filter((h) => h.status === 'skipped').length;
 
   return (
     <MainLayout>
@@ -89,11 +91,12 @@ const JobHistory = () => {
         />
 
         {/* Stats Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-4 mb-6">
           <StatCard label="Total Runs" value={total} />
           <StatCard label="Completed" value={completedCount} icon={<CheckCircle className="w-3 h-3 text-green-400" />} />
           <StatCard label="Failed" value={failedCount} icon={<XCircle className="w-3 h-3 text-red-400" />} />
           <StatCard label="Cancelled" value={cancelledCount} icon={<AlertTriangle className="w-3 h-3 text-content-muted" />} />
+          <StatCard label="Skipped" value={skippedCount} icon={<MinusCircle className="w-3 h-3 text-content-muted" />} />
         </div>
 
         {/* Table */}
@@ -113,6 +116,7 @@ const JobHistory = () => {
                   <option value="failed">Failed</option>
                   <option value="running">Running</option>
                   <option value="cancelled">Cancelled</option>
+                  <option value="skipped">Skipped</option>
                 </Select>
               </div>
             </div>
@@ -155,13 +159,16 @@ const JobHistory = () => {
                     {item.systems_failed > 0 && (
                       <span className="text-red-400 ml-1">({item.systems_failed} failed)</span>
                     )}
+                    {(item.systems_skipped ?? 0) > 0 && (
+                      <span className="text-content-muted ml-1">({item.systems_skipped} skipped)</span>
+                    )}
                   </div>
                   <div>{item.start_time ? formatTimestamp(item.start_time) : '-'}</div>
                   <div>{getDuration(item.start_time, item.end_time)}</div>
-                  <div className="truncate" title={item.result ? summarizeJobResult(item.result) : undefined}>{summarizeJobResult(item.result)}</div>
+                  <div className="truncate" title={item.result ? summarizeJobResult(item.result, item.job_type) : undefined}>{summarizeJobResult(item.result, item.job_type)}</div>
                   <div className="truncate" title={item.error_message || undefined}>
                     {item.error_message ? (
-                      <span className="text-red-400">{item.error_message}</span>
+                      <span className={item.status === 'skipped' ? 'text-warning' : 'text-red-400'}>{item.error_message}</span>
                     ) : '-'}
                   </div>
                 </div>

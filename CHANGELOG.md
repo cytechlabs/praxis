@@ -10,6 +10,154 @@ released under the `vX.Y.Z` tag (images `ghcr.io/cytechlabs/praxis-backend` and
 `agent-vX.Y.Z` tag. See [docs/maintainers/release-checklist.md](docs/maintainers/release-checklist.md)
 for the release runbook.
 
+## 1.1.0 - unreleased
+
+A feature release. It keeps distribution advisories current from the
+publishers, ranks and remediates the resulting findings through patch policy,
+assesses trusted third-party repository updates, puts direct package updates and
+reboots on the governed patch lifecycle, and tightens mirror publication. The
+changes below are relative to 1.0.2.
+
+Read the [1.1 upgrade notes](docs/upgrade-notes-1-1.md) before upgrading: direct
+updates, reboots and mirrors behave differently.
+
+### Added
+
+- Optional advisory feeds for the Debian Security Tracker, Ubuntu USN OVAL and
+  Red Hat CSAF, with schedules, scope, freshness states, offline mode, manual
+  import and per-finding evidence. Feeds are off by default.
+- Optional CISA Known Exploited Vulnerabilities and CVE Record Format 5
+  sources, used as prioritization and upstream evidence, never as a vendor
+  verdict.
+- Patch priorities: ranked findings that separate confirmed from potentially
+  vulnerable, a fleet view of one CVE, and reasoned reviews with history.
+- Patch remediation by hand or by operator-enabled rule, using the host's patch
+  policy, approvals, windows, rings and reboot rules, and verified from fresh
+  host evidence.
+- CVE status change history, notifications, and notices when an advisory feed
+  goes stale or recovers.
+- Discovery of updates from third-party APT and RPM repositories, with
+  administrator-controlled repository trust and revalidation before dispatch.
+- Application assessment for self-managed GitLab and the Grafana server,
+  including package provenance, guided upgrade paths and on-request
+  verification of the running installation.
+- A reboot worker that sends and verifies approved reboots, with pause, resume,
+  cancel, skip, reschedule, reset and verification controls.
+
+### Changed
+
+- Direct and bulk package updates run as generated patch plans under the
+  effective patch policy. The update endpoints accept work and answer `202`
+  with an operation to follow; work no policy allows answers `409`.
+- A reboot whose need is unknown is not scheduled. Unsent reboots of plans
+  approved before the upgrade are held until the work is planned and approved
+  again.
+- A mirror upstream URL that carries credentials, a query string or a fragment
+  is refused, and an existing mirror with one is no longer synced.
+- Mirror publication builds each generation beside the served tree and switches
+  in one step, so the mirror root needs a file system that supports atomic
+  directory exchange. RPM mirrors with an unavailable upstream report `failed`.
+- Offline mirror imports are validated before activation, and delta imports are
+  assembled from the signed manifest only.
+- A job run in which no host succeeded or failed, because every host was skipped
+  or none matched, is recorded as `skipped` instead of `completed`. It starts
+  neither `on_success` nor `on_failure` dependents; a run with at least one
+  success and no failure stays `completed` and still starts `on_success`
+  dependents. A host held by another package operation is skipped, not failed,
+  and a host not started because of a cancel is recorded as cancelled. A cancel
+  takes precedence over any host counts. Job
+  History, the Fleet Dashboard, the activity feed and the jobs CSV export
+  (new `systems_skipped` column) report skip counts, runs stored by earlier
+  versions are read the same way without being rewritten, and an all-skipped run
+  raises `job_completed` with warning severity.
+- Scheduled `update` and `security_update` jobs and the schedule views read
+  maintenance windows in the time zone saved with them, and agree on when a
+  window is open and next opens, across overnight windows and daylight saving
+  changes. Patch policy dispatch (direct updates and remediation) follows its
+  own rules and still reads a bound window in UTC. A weekday now
+  names the day a window starts, and a schedule with a missing start or end
+  time, equal times or an unknown time zone is never open.
+- The bundled `vault` service runs a release-built OpenBao image,
+  `ghcr.io/cytechlabs/praxis-openbao`, versioned with the backend and frontend
+  images and pinned to OpenBao 2.6.6 with `jq` and `openssl` added at build
+  time. The `db_backup` sidecar runs `postgres:15.20-alpine`. Neither installs
+  packages when it starts, so no start downloads anything. The image set can be
+  staged on a connected host, loaded on another, and started with
+  `--pull never --no-build`. The release requirement is that the bundled stack
+  starts, restarts, recreates and restores with no internet access on `amd64`
+  and `arm64`; the full lifecycle result on each architecture is not yet
+  recorded for a release candidate.
+- `scripts/backup-bundle.sh` and `scripts/restore-bundle.sh` use
+  `postgres:15.20-alpine` as their helper and neither pull nor build, so restore
+  uses images already on the host. Restore
+  resolves one set of profiles (`--profile`, `COMPOSE_PROFILES`, the env file or
+  `.env`), and checks that every image of that set exists for its platform
+  before it changes anything.
+- The `db_backup` sidecar installs its cron entry once however often it starts,
+  and keeps any other job in its crontab.
+- The fleet agent is built with Go 1.26.11.
+
+### Security
+
+- OIDC ID tokens are verified with PyJWT. Tokens must be signed with RS256 and
+  carry `exp`, `iss` and `aud`. `python-jose` and its `ecdsa` dependency are
+  removed, which retires the findings carried against them in 1.0.2.
+- Test and lint tooling, including Black and pylint, is no longer installed in
+  the backend production image, and the image build checks for it.
+- Mirror upstream credentials are redacted from the API, the interface and run
+  errors, and mirror trees that would publish them are refused. Rotate any
+  credential that was stored in an upstream URL.
+- The bundled services move to PostgreSQL 15.20, OpenBao 2.6.6 and Caddy
+  2.11.9.
+- Frontend and documentation build dependencies are refreshed, including Vite,
+  source-map-js, Zod, Astro and KaTeX.
+
+### Upgrade notes
+
+The documented upgrade path is `1.0.2` to `1.1.0`; upgrade older 1.0 releases to
+`1.0.2` first. The upgrade applies twelve database migrations. Rolling back
+means restoring the backup taken before the upgrade. See
+[docs/upgrade-notes-1-1.md](docs/upgrade-notes-1-1.md).
+
+### Security findings
+
+Scan results and any accepted findings for 1.1.0 are not recorded yet. This
+section is completed from release qualification.
+
+### Known limitations
+
+See [docs/known-limitations.md](docs/known-limitations.md) and the
+[Linux support matrix](docs/support-matrix.md).
+
+Limits of what is new in 1.1.0:
+
+- Advisory feeds do not match RHEL derivatives, Ubuntu kernel notices, RHEL
+  layered products or extended streams, or RPM module stream fixes.
+- Application assessment covers GitLab and the Grafana server only, and moving
+  to another release series is a guided upgrade.
+- Under a patch policy with no maintenance window, automatic remediation
+  dispatch can run at any time that approval and the other rules allow. A bound
+  window must be defined in UTC.
+- There is no force option for a reboot outside its approved window.
+- The shipped Compose files do not pass the advisory offline and private target
+  settings to the backend; set them in an override file.
+
+Limits already present in 1.0.2, now documented or corrected:
+
+- A maintenance window does not hold a patch plan you build and start yourself
+  unless it carries remediation work, which is new in 1.1.0.
+- A scheduled update job skips, rather than queues, hosts with no open window.
+- A recurring job created or rescheduled while the backend is running does not
+  fire on the new schedule until the backend restarts.
+- Airgap deltas cannot express removed files, and a completed import cannot be
+  replaced in place.
+- The bundled stack installs operating system packages when `vault` and
+  `db_backup` start, so 1.0.2 and earlier need a package repository for every
+  start. 1.1.0 removes the package installs at start.
+
+The single backend worker, single agent broker, SSH-only browser terminal and
+free edition host cap are unchanged from 1.0.
+
 ## 1.0.2 - maintenance release
 
 A maintenance release for the 1.0 line. It corrects host-facing defects found

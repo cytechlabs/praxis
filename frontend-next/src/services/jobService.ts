@@ -151,6 +151,11 @@ export interface JobHistoryItem {
   systems_targeted: number;
   systems_completed: number;
   systems_failed: number;
+  /** Hosts not acted on (busy or outside a maintenance window). Absent on older
+   *  responses and null when the run recorded no per-system results. */
+  systems_skipped?: number | null;
+  /** Hosts not started because the run was cancelled; same absence rules. */
+  systems_cancelled?: number | null;
   created_at: string;
 }
 

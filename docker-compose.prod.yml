@@ -13,11 +13,14 @@
 #   from the working tree regardless of the image tag.
 #
 # Canonical pinned release deploy (pull published images from GHCR):
-#   export PRAXIS_VERSION=vX.Y.Z          # REQUIRED — pin an exact release tag
+#   export PRAXIS_VERSION=X.Y.Z           # REQUIRED: pin an exact release version (image tags carry no leading v)
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 #       --profile bundled --profile proxy pull
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 #       --profile bundled --profile proxy up -d
+#   For a host with no internet access, load the pulled images (and the pinned
+#   third-party images) onto it first, then start with `up -d --pull never
+#   --no-build` so nothing is fetched or built there.
 #   PRAXIS_VERSION drives every released image tag below. It defaults to :latest
 #   only as a convenience for local iteration; release deploys MUST pin an exact
 #   version (see docs/maintainers/release-checklist.md) — never deploy an unpinned :latest.
@@ -182,7 +185,13 @@ services:
     restart: unless-stopped
     <<: *prod-logging
 
+  # The released secrets runtime: official OpenBao plus the tools its startup
+  # scripts need, published and versioned with the backend and frontend images.
   vault:
+    image: ghcr.io/cytechlabs/praxis-openbao:${PRAXIS_VERSION:-latest}
+    build:
+      context: ./vault
+      dockerfile: Dockerfile.openbao-runtime
     restart: unless-stopped
     <<: *prod-logging
 

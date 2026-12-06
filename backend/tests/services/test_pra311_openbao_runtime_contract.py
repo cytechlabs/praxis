@@ -3,7 +3,7 @@
 Lightweight, CI-runnable source/runtime contract (no Docker). Asserts:
 
 - no SHIPPED Compose file uses a `hashicorp/vault` image;
-- the bundled `vault` service pins an `openbao/openbao:` image;
+- the bundled `vault` service builds from an `openbao/openbao:` base;
 - the bundled scripts drive the `bao` CLI, not the `vault` binary (so we do not
   rely on OpenBao's `vault`->`bao` shim);
 - the compatibility contracts kept from Slice 1 (service name `vault`,
@@ -68,11 +68,12 @@ def test_no_shipped_compose_uses_hashicorp_vault(path: Path):
     assert "hashicorp/vault" not in body, f"{path.name} references hashicorp/vault"
 
 
-def test_bundled_vault_service_pins_openbao():
+def test_bundled_vault_runtime_is_based_on_openbao():
     body = (REPO / "docker-compose.yml").read_text()
-    imgs = _image_lines(_strip_comments(body))
-    openbao = [i for i in imgs if i.startswith("openbao/openbao:")]
-    assert openbao, "docker-compose.yml must pin an openbao/openbao: image"
+    assert re.search(r"^ +dockerfile: Dockerfile\.openbao-runtime$", body, re.MULTILINE)
+    runtime = (REPO / "vault" / "Dockerfile.openbao-runtime").read_text()
+    bases = re.findall(r"^FROM\s+(\S+)", runtime, re.MULTILINE)
+    assert len(bases) == 1 and bases[0].startswith("openbao/openbao:"), bases
 
 
 def test_bundled_scripts_use_bao_not_vault_cli():

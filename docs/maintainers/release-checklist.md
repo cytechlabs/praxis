@@ -1,4 +1,4 @@
-# 1.0 Release runbook and verification checklist
+# Release runbook and verification checklist
 
 This is the step-by-step runbook for cutting a Praxis release, written so that
 someone other than the implementer can follow it from a release candidate
@@ -7,8 +7,8 @@ automatically and which are **manual gates** an operator must run.
 
 The application and its container images share one version and are released
 under the `vX.Y.Z` tag. The fleet agent is released separately under the
-matching `agent-vX.Y.Z` tag. For 1.0 that is app tag **`v1.0.0`** and agent tag
-**`agent-v1.0.0`**.
+matching `agent-vX.Y.Z` tag. For 1.1.0 that is app tag **`v1.1.0`** and agent
+tag **`agent-v1.1.0`**.
 
 > Context: several release-verification paths (production overlay, end-to-end,
 > upgrade, backup/restore) are exercised only by manual scripts, not by blocking
@@ -34,14 +34,18 @@ These run in CI and gate merges / publishes; keep them green.
   CRITICAL** gate + CycloneDX SBOM + SARIF artifacts on the prod images. Runs on
   PRs to `main` and `release/**` and on pushes to `main` and `release/**` (see
   [branching-model.md](../contributors/branching-model.md)).
-- **Publish gate** (`.github/workflows/publish.yml`): three jobs, in order.
-  `verify` resolves the release inputs, runs `check-release-readiness.sh`, and
-  re-runs backend migrations + tests and frontend lint/type-check against the
-  exact tagged ref. `build` then builds both production images, runs the Trivy
-  CRITICAL gate against them, generates their SBOMs, and assembles a validation
-  release index. Both hold read-only tokens and cannot push. Only `publish`
-  holds write, package, OIDC, and attestation permissions, and it runs only for
-  a `vX.Y.Z` tag on `cytechlabs/praxis`.
+- **Publish gate** (`.github/workflows/publish.yml`), in order: `verify`
+  resolves the release inputs, runs `check-release-readiness.sh`, and re-runs
+  backend migrations + tests and frontend lint/type-check against the exact
+  tagged ref. `build` is one job run as two native legs, `linux/amd64` on an
+  amd64 runner and `linux/arm64` on an arm64 runner; each leg builds the three
+  production images (backend, frontend and OpenBao runtime) for its platform,
+  runs the Trivy CRITICAL gate against its archives and generates that
+  platform's three SBOMs. A separate `validation-index` job then reads both legs'
+  evidence and assembles the validation release index. These jobs hold
+  read-only tokens and cannot push. Only `publish` holds write, package, OIDC,
+  and attestation permissions, and it runs only for a `vX.Y.Z` tag on
+  `cytechlabs/praxis`.
 - **Runtime healthchecks**: backend and frontend prod images
   carry `HEALTHCHECK` instructions, and `docker-compose.prod.yml` declares
   matching healthchecks, so a hung app service is detected by `docker compose
@@ -75,8 +79,10 @@ Confirm the commit you intend to tag is release-ready.
 - [ ] CI is **green** on that commit (the same ref you will tag).
 - [ ] `CHANGELOG.md` has an entry for this version, grouped by capability area,
       with the known-limitations list current.
-- [ ] `docs/upgrade-notes-1-0.md` (or the version-specific upgrade notes) is
-      current for this release.
+- [ ] The version-specific upgrade notes (for 1.1,
+      `docs/upgrade-notes-1-1.md`) are current for this release.
+- [ ] The `CHANGELOG.md` heading no longer reads `unreleased`, and its security
+      findings section records the qualification result.
 - [ ] No unreviewed unrelated changes are in the working tree.
 
 ```sh
@@ -120,7 +126,10 @@ they are verification only.
    cleanly and the app boots. (`scripts/test-upgrade-smoke.sh`.)
    For a patch, test the immediately preceding supported patch (for example,
    `1.0.0 -> 1.0.1`). For a minor, test the newest supported patch in the prior
-   minor line (for example, `1.0.latest -> 1.1.0`).
+   minor line (for 1.1.0, `1.0.2 -> 1.1.0`). The committed upgrade-smoke
+   fixtures do not include a 1.0.2 schema, so a passing default run does not by
+   itself cover that path. When the bundled service pins change, also run
+   `scripts/test-service-upgrade-smoke.sh`.
 5. **Backup / restore**: exercise `scripts/backup.sh` and the documented
    restore procedure (see `backend/docs/database-backup-restore.md`); confirm a
    restored database boots the app. (`scripts/test-backup-restore-smoke.sh`.)
@@ -155,6 +164,24 @@ they are verification only.
    [docs/demo-walkthrough-operator.md](../demo-walkthrough-operator.md) and
    [docs/demo-walkthrough-auditor.md](../demo-walkthrough-auditor.md) for the full
    operator and auditor stories.
+9. **Disconnected bundled stack**: the released bundled stack must run with no
+   internet access. With the complete versioned image set staged on a connected
+   host and transferred, run an isolated host with no outbound access through
+   first install and start, restart, recreation, restore and validation, and
+   confirm that nothing is fetched. Run it against the release images
+   themselves, not images built locally. The supported architectures are
+   `amd64` and `arm64`: qualify each natively on a Linux Docker Engine host (not
+   Docker Desktop, not emulation) and keep one record per architecture. Cover
+   `docker image save` and `load` onto a second host, a bundled-only and a
+   proxy restore, a restore into a fresh project, published ports, and the
+   02:00 backup run. Earlier results on a local build or on one architecture do
+   not count for the other. Until both records exist, do not state offline
+   support as qualified in public documentation beyond what the packaging
+   guarantees (nothing installs or fetches at start), and then update
+   [running without internet access](../support-matrix.md#running-without-internet-access)
+   and the install guide to what the records show. Also record the derived
+   OpenBao runtime's own upgrade run from the previous bundled version: the
+   earlier 2.6.1 to 2.6.6 evidence used the upstream image, not this image.
 
 ## 3. Version alignment
 
@@ -197,8 +224,10 @@ record and requires the agent release to already exist:
      attaches the seven assets to the Release.
    - Verify it (step 8) before continuing.
 2. **App / container release:** `vX.Y.Z` (e.g. `v1.0.0`).
-   - Triggers `publish.yml`: builds and gates the backend/frontend images once,
-     promotes those exact images to GHCR, and attaches the SBOMs and release
+   - Triggers `publish.yml`: builds each of the backend, frontend and OpenBao runtime images once per
+     platform (`linux/amd64` and `linux/arm64`, each on a native runner), gates
+     every platform archive, promotes those exact archives to GHCR, creates one
+     OCI index per image over the two platform images, and attaches the SBOMs and release
      index to the GitHub Release.
    - It requires `agent-vX.Y.Z` to be published and fails deliberately if it is
      not, rather than recording the agent as outstanding.
@@ -212,16 +241,30 @@ record and requires the agent release to already exist:
 Before pushing either tag, run both release workflows once via
 `workflow_dispatch` with `dry_run` left checked:
 
-- **Publish** builds both production images, archives them, runs the
-  release-time Trivy CRITICAL gate against those archives, generates both SBOMs,
-  and assembles a validation release index, without pushing an image, creating a
-  release, or minting an attestation. The output is the
-  `release-validation-<X.Y.Z>` run artifact.
+- **Publish** builds the three production images for both platforms, archives
+  them, runs the release-time Trivy CRITICAL gate against those archives,
+  generates the six platform SBOMs, and assembles a validation release index,
+  without pushing an image, creating a release, or minting an attestation. The
+  run uploads these artifacts, which you download from the run page:
+  - `release-validation-<X.Y.Z>`: the validation index, `release-index.json`
+    and `release-index.md`, from the `validation-index` job. It has no SBOMs.
+  - `release-validation-<X.Y.Z>-amd64` and `release-validation-<X.Y.Z>-arm64`:
+    the component SBOMs of each platform,
+    `sbom-<backend|frontend|openbao>-<arch>-<X.Y.Z>.cdx.json`, from each build leg.
+  - `release-scan-evidence-<X.Y.Z>-amd64` and `-arm64`: the scan evidence of
+    each leg.
+
+  A dry run started with the paid backend option uploads none of these (the
+  paid image holds private bytes and the repository is public) and produces no
+  combined validation index; each build leg still verifies its own archives and
+  SBOMs. Judge such a run by its job results, not by artifacts, and do not
+  publish one. Paid publication is refused until private staging exists.
 - **Agent Release** builds and verifies the agent artifacts without publishing,
   signing, or contacting Sigstore. See [docs/maintainers/agent-release.md](agent-release.md).
 
-- [ ] Publish dry run passed; the validation index names the expected version
-      and commit.
+- [ ] Publish dry run passed, both native build legs and the `validation-index`
+      job; the validation index names the expected version and commit, and each
+      platform's SBOM artifact holds its three SBOMs.
 - [ ] Agent release dry run passed.
 
 ## 5. Publish workflow verification
@@ -231,11 +274,13 @@ After pushing the `vX.Y.Z` tag (which follows the agent tag, per step 4):
 - [ ] `publish.yml` ran for the tag.
 - [ ] The `verify` job (release readiness + migrations + backend tests +
       frontend lint/type-check against the tagged ref) **passed**.
-- [ ] The `build` job (single image build + archive + Trivy CRITICAL gate +
-      SBOMs + validation index) **passed** before `publish` started.
+- [ ] Both `build` legs (amd64 and arm64: image build + archive + Trivy CRITICAL
+      gate + platform SBOMs) and the `validation-index` job **passed** before
+      `publish` started.
 - [ ] The `publish` job promoted the archived images without rebuilding, and
-      completed without error, including both provenance and both SBOM
-      attestations.
+      completed without error, including provenance for the three indexes and the
+      six platform images and an SBOM attestation for each of the six platform
+      images (indexes carry no SBOM attestation).
 
 After pushing the `agent-vX.Y.Z` tag:
 
@@ -255,11 +300,14 @@ Confirm the published images exist and match the release record:
 ```sh
 docker pull ghcr.io/cytechlabs/praxis-backend:X.Y.Z
 docker pull ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
+docker pull ghcr.io/cytechlabs/praxis-openbao:X.Y.Z
 docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-backend:X.Y.Z
 docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
+docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-openbao:X.Y.Z
 ```
 
-- [ ] Both `X.Y.Z` image tags are present in GHCR.
+- [ ] All three `X.Y.Z` index tags (backend, frontend, openbao) and the six
+      `X.Y.Z-amd64` and `X.Y.Z-arm64` platform tags are present in GHCR.
 - [ ] The digests match the ones recorded in `release-index.json` on the Release.
 - [ ] For a stable release, the `X.Y` and `latest` tags also point at this
       release's digests.
@@ -271,24 +319,32 @@ docker buildx imagetools inspect ghcr.io/cytechlabs/praxis-frontend:X.Y.Z
 
 The publish workflow attaches `release-index.json` (the machine-readable release
 record) and generates the release body from it. It names the source commit,
-every shipped component, both image digests, the SBOM files, the agent artifact
+every shipped component, the three image digests, the SBOM files, the agent artifact
 checksums, and the security gates that ran.
 
 ```sh
 gh release download vX.Y.Z --pattern release-index.json
 jq -r '.source.commit, (.components[] | "\(.name) \(.digest // "n/a")")' release-index.json
 
-gh attestation verify oci://ghcr.io/cytechlabs/praxis-backend@sha256:<digest> \
-    --repo cytechlabs/praxis
+jq -r '.components[] | select(.kind == "container-image") | .name as $n
+    | "\($n) index \(.digest)", (.platforms[] | "\($n) \(.architecture) \(.digest)")' \
+    release-index.json
+
+# Provenance on each index and each platform digest; SBOM on each platform digest.
+gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<digest> \
+    --repo cytechlabs/praxis --predicate-type https://slsa.dev/provenance/v1
+gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<platform-digest> \
+    --repo cytechlabs/praxis --predicate-type https://cyclonedx.org/bom
 ```
 
-- [ ] `release-index.json` names the commit that was tagged and both image
+- [ ] `release-index.json` names the commit that was tagged and the three image
       digests from step 6.
-- [ ] The CycloneDX 1.6 SBOMs `sbom-backend-X.Y.Z.cdx.json` and
-      `sbom-frontend-X.Y.Z.cdx.json` are attached to the GitHub Release, and
+- [ ] The six CycloneDX 1.6 SBOMs
+      `sbom-<backend|frontend|openbao>-<amd64|arm64>-X.Y.Z.cdx.json` are attached to the GitHub Release, and
       each one's `metadata.component.name` is the digest reference it describes.
-- [ ] `gh attestation verify` succeeds for both image digests (build provenance
-      and SBOM attestation, keyless via GitHub OIDC).
+- [ ] `gh attestation verify` succeeds for the three index digests and six platform digests (provenance),
+      and for the six platform digests (SBOM attestation), keyless via GitHub OIDC.
+      The release index is `praxis.release-index/2`; older tags remain schema 1.
 - [ ] The Trivy CRITICAL gate passed in the `build` job for this ref (no
       unaccepted CRITICAL CVEs).
 - [ ] SARIF reports for HIGH-and-below were reviewed from the `security-reports`
@@ -361,7 +417,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundle
 ## 10. Known limitations and upgrade notes review
 
 - [ ] `CHANGELOG.md` known-limitations section is accurate for what shipped.
-- [ ] `docs/upgrade-notes-1-0.md` matches the actual upgrade steps and rollback
+- [ ] `docs/upgrade-notes-1-1.md` matches the actual upgrade steps and rollback
       guidance.
 - [ ] The release notes (from `docs/maintainers/release-notes-template.md`) link the upgrade
       notes and carry the known-limitations summary.

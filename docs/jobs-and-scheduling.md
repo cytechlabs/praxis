@@ -23,7 +23,9 @@ A **Job** is a defined unit of work that runs against one or more systems. Every
 3. **Target** - see below
 4. **Execution** - max parallel, timeout, dependencies on other jobs
 
-Toggle `is_recurring` off and the job becomes a one-shot queued for immediate run when you click **Save**.
+Toggle `is_recurring` off for a one-shot job. Saving it does not run it; start it with **Run now**, which ignores maintenance windows.
+
+> **Restart the backend after changing a recurring schedule.** The scheduler registers recurring jobs when the backend starts. A recurring job you create or reschedule afterwards does not fire on the new schedule until the next backend restart, even though a next run time is shown; a rescheduled job keeps its old timing until then. The same applies to a job that was paused when the backend started and is resumed later. After a restart, confirm the first run in **Job History**.
 
 Reboots queued by patch update plans are not jobs. A background worker sends and verifies them inside the policy's reboot window; see [reboot scheduling](patch-workflows.md#reboot-scheduling).
 
@@ -57,9 +59,11 @@ Leave all three blank to update everything with a pending update.
 
 A job can depend on another job's last execution via `depends_on_job_id` plus a `chain_condition`:
 
-- `on_success` - run only if the upstream completed successfully
-- `on_failure` - run only if the upstream failed (useful for remediation jobs)
+- `on_success` - run only if the upstream's last run has the status `completed`
+- `on_failure` - run only if the upstream's last run has the status `failed` (useful for remediation jobs)
 - `on_complete` - run whenever the upstream finishes, regardless of outcome
+
+A run that acted on no host has the status `skipped`, which satisfies neither `on_success` nor `on_failure`; only `on_complete` follows it. Two checks apply the conditions. When a run finishes, its immediate children are started, but a cancelled run starts none of them, whatever the condition. When a child's own schedule fires, it looks at the parent's latest history of any status, so an `on_complete` child still runs after a cancelled parent. A run in which at least one host succeeded and none failed is `completed` even if other hosts were skipped, so it still starts an `on_success` job. One failed host makes the run `failed`, whatever else succeeded. See [run outcomes](#run-outcomes).
 
 Chains let you compose workflows: backup > update > smoke-test, with remediation jobs on failure branches.
 
@@ -82,6 +86,23 @@ Chains let you compose workflows: backup > update > smoke-test, with remediation
 
 Use the status filter to triage failures across the fleet, and the date-range filter for scoped investigation.
 
+### Run outcomes
+
+Each run is recorded with one status, decided from what happened to its hosts:
+
+| Status | When |
+|---|---|
+| `completed` | At least one host succeeded and none failed. Skipped hosts do not change this. |
+| `failed` | At least one host failed. |
+| `skipped` | No host succeeded or failed: every host was skipped, or a scheduled run found no active system for its target. |
+| `cancelled` | A user cancelled the run. This takes precedence over every success and failure count: a cancelled run with failed or succeeded hosts is still `cancelled`. Hosts that had not started are recorded as cancelled and counted as not run. |
+
+A host is skipped when another package operation holds it (busy), or, for a scheduled `update` or `security_update` run, when no window is open for it. The run's message gives the count of each reason, for example `2 systems skipped (busy)` and `1 systems skipped (outside maintenance window)`; an empty target says `No active systems matched the job target`. **Run now** never creates such a run: it refuses a job with no active target system before any history is recorded.
+
+Job History, the Fleet Dashboard recent jobs, the activity feed and the jobs CSV export show the number of skipped hosts beside the status (`systems_skipped`; the export column is blank when the run recorded no per-system results). Job History has a **Skipped** filter and count. Runs recorded before the upgrade are read the same way without being rewritten: a host recorded as busy is counted as skipped and not also as failed, and a host recorded as skipped with the message `Cancelled before execution` is counted as not run. A run that an earlier version recorded as `completed` with a stored count of zero successful hosts is treated as `skipped` when it is used to decide a chain; one with no stored count keeps its recorded status.
+
+A job you run once (not recurring) is `completed` afterwards, or `cancelled` if cancelled, whatever its run's status was. A recurring job returns to `scheduled` and runs again at its next time.
+
 ## Failed jobs
 
 `Automate > Failed Jobs` is a convenience filter over Job History where any target system returned non-zero. It exists as its own page because it's the most-visited in an incident.
@@ -92,7 +113,16 @@ Use the status filter to triage failures across the fleet, and the date-range fi
 
 ## Maintenance windows
 
-`Automate > Maintenance Windows` defines time boundaries during which jobs for a target (system / group / all) are allowed to run. A window is a name + target + schedule + enabled flag. Jobs matching a target that has an active window are queued until the window opens.
+`Automate > Maintenance Windows` defines recurring time windows for a system, a group or all systems. A group window applies to the systems directly in that group, not to those in its child groups. A window is a name + target + schedule + enabled flag.
+
+A schedule is a set of weekdays with a start and an end time, read as clock times in the time zone saved with the window. A window saved without a time zone is read in UTC.
+
+- The weekday names the local day on which the window starts. An end time earlier than the start time runs into the next day, so Friday 22:00 to 06:00 is open until 06:00 on Saturday. The end time is not included.
+- Across a daylight saving change, clock times that do not exist never occur, and clock times that occur twice are open both times.
+- An unknown time zone, a missing start or end time, equal start and end times, or an unreadable schedule is never open.
+- The next opening shown for a host, the upcoming schedule and the check that decides a scheduled job all use these same rules, so they agree. Times are returned in UTC.
+
+These rules are used by the windows check for scheduled jobs and by the schedule views. Patch plans, direct updates and patch remediation read their bound window differently; see [other work](#other-work).
 
 Use windows for:
 
@@ -100,8 +130,37 @@ Use windows for:
 - Edge nodes in specific timezones
 - Freeze periods (ship tag <-> no unattended changes)
 
-If a job fires outside its window, the scheduler logs the skip and the next attempt waits for the next window opening.
+### Scheduled jobs outside a window
+
+These rules apply to jobs defined under **Automate**. Patch plans, direct updates
+and patch remediation use windows differently; see [other work](#other-work).
+
+A scheduled run of an `update` or `security_update` job checks each target host as its turn comes. A host is skipped for that run unless an enabled window that applies to it is open at that moment, judged in the time zone saved with the window. This includes a host that no window applies to.
+
+- A skipped host is not queued or retried. A recurring job tries again at its next scheduled time, and skips the host again if no window is open then. Set the job schedule to fire inside the window. The skip message names the next opening, in UTC, only when one exists.
+- A run in which every host was skipped is recorded as `skipped`, not `completed`. It raises `job_completed` with warning severity and a title such as `Job 'Nightly updates' skipped` (the job's name is in single quotes). Existing subscriptions still receive it, and it starts neither `on_success` nor `on_failure` jobs. A run with some hosts updated and others skipped is `completed` and lists the skip counts. A `job_failed` alert does not cover skipped hosts; watch for the warning or the history status.
+- A job started by a dependency chain is checked in the same way.
+- `package_scan` and `audit` jobs run at any time.
+- **Run now** ignores maintenance windows for every job type.
+
+### Other work
+
+Patch work uses the window bound to its patch policy (or set on the plan), not
+every window that targets a host:
+
+| Work | With a window bound | With no window bound |
+|---|---|---|
+| [Direct and bulk updates](packages.md#direct-and-bulk-updates) | Accepted work waits while the window is closed and starts after it opens. | Not restricted to a window. |
+| Unattended [patch remediation](patch-remediation.md) | Dispatches only while the window is open. | Can dispatch at any time that approval and the other rules allow. |
+| A plan that carries remediation work and that you start yourself | Each host is rechecked and left pending while the window is closed. | Not restricted to a window. |
+| Any other patch plan you build and start yourself | The window is not checked when you start or dispatch the plan. Do both inside the window yourself. | Not restricted to a window. |
+
+For direct updates and remediation, a bound window is read in UTC, not in a saved time zone, and a bound window
+that is missing, disabled or cannot be evaluated, including one that declares
+another time zone, is never treated as open. Reboots from patch plans are
+governed by the policy's separate reboot window; see
+[reboot scheduling](patch-workflows.md#reboot-scheduling).
 
 ## Notifications
 
-Job completion fires one of four events: `job_completed`, `job_failed`, `job_cancelled`, `job_rollback`. Each creates an in-app Notification for the requesting user and, if any Alert Config subscribes to the event, dispatches to Slack / a webhook. See [Monitoring & Alerts](monitoring-and-alerts.md) for alert wiring.
+Job completion fires one of four events: `job_completed`, `job_failed`, `job_cancelled`, `job_rollback`. A `completed` run and a `skipped` run (no host acted on, with warning severity) both raise `job_completed`. Each creates an in-app Notification for the requesting user and, if any Alert Config subscribes to the event, dispatches to Slack / a webhook. See [Monitoring & Alerts](monitoring-and-alerts.md) for alert wiring.

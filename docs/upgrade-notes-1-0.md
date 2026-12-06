@@ -1,12 +1,13 @@
 ---
 title: Upgrade notes for 1.0
-description: What changes when you move to 1.0 and the order to apply it in.
+description: What changes when you move an earlier deployment to 1.0.2, the starting point for 1.1.
 ---
 
-These notes cover moving to the current 1.0 release. Three paths are supported:
-`1.0.0` to `1.0.2`, `1.0.1` to `1.0.2`, and a prerelease or local development
-build to the current release. There is no supported upgrade from a tagged release older than `1.0.0`,
-because none exists.
+These notes cover moving to `1.0.2`. Three paths are supported: `1.0.0` to
+`1.0.2`, `1.0.1` to `1.0.2`, and a prerelease or local development build to
+`1.0.2`. There is no supported upgrade from a tagged release older than `1.0.0`,
+because none exists. From `1.0.2`, continue with the
+[upgrade notes for 1.1](upgrade-notes-1-1.md).
 
 If you are installing fresh, follow the
 [installation guide](install.md)
@@ -28,28 +29,37 @@ instead; you do not need this document.
 
 ## Upgrade steps
 
-1. **Pin the target version.** In `.env`:
+1. **Pin the target version.** Check out the `v1.0.2` Compose files and set the
+   `PRAXIS_VERSION` entry in `.env` to `1.0.2`.
+
+2. **Pull (or build) the release images and recreate the services.** Pulling
+   alone leaves the old containers running.
 
    ```sh
-   PRAXIS_VERSION=1.0.2
-   ```
-
-2. **Pull (or build) the release images.**
-
-   ```sh
-   # Pull published images (--profile proxy starts Caddy, the browser ingress):
+   # Published images (--profile proxy starts Caddy, the browser ingress):
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundled --profile proxy pull
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundled --profile proxy up -d
 
-   # Or, to build locally / for air-gapped installs:
+   # Or, to build locally (the build needs network access):
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundled --profile proxy up -d --build
    ```
 
-3. **Apply database migrations.** The backend runs migrations on start, but you
-   can apply them explicitly against the new image:
+   Do not build on a disconnected host. The `1.0.2` bundled stack also installs
+   operating system packages when `vault` and `db_backup` start, so staged
+   images alone do not make it run without internet access. `1.1.0` removes
+   that need; see
+   [disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
+
+3. **Confirm the running version and health.** The new backend applies database
+   migrations when it starts. Before running anything inside it, check that the
+   services are healthy and that the health response reports version `1.0.2`.
 
    ```sh
-   docker compose exec -T backend alembic upgrade head
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundled --profile proxy ps
+   curl -fsS https://praxis.example.com/api/backend/health
    ```
+
+   Use your own address.
 
 4. **Reconcile lifecycle / EOL reference data.** A fresh database loads this via
    migration; an existing database may have drifted from the shipped seed:
@@ -66,7 +76,7 @@ instead; you do not need this document.
    entrypoint refuses to start with more than one worker unless you explicitly
    set the unsupported `ALLOW_UNSAFE_MULTIWORKER_SESSIONS=1` override.
 
-6. **Verify health.** Confirm the services report healthy:
+6. **Verify health again.** Confirm the services still report healthy:
 
    ```sh
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile bundled --profile proxy ps

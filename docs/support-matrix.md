@@ -4,7 +4,7 @@ description: Supported, best-effort, and unsupported distributions, package fami
 ---
 
 This document defines the official Linux **managed-host** support boundary for
-Praxis 1.0: which distributions, package-manager families, and architectures
+Praxis 1.1: which distributions, package-manager families, and architectures
 Praxis manages, and how far each lifecycle capability is validated.
 
 > **Scope.** This matrix is about the **fleet**: the Linux hosts Praxis
@@ -24,7 +24,7 @@ distro-specific caveat, it is called out in
 |---|---|
 | **Supported** | Praxis implements and intends to validate the full lifecycle (enroll → facts → lifecycle/EOL → mirror → content profile → patch → reboot → rollback → compliance) on this target. Bugs here are release-blocking. |
 | **Best-effort** | The host enrolls and core read paths work, but at least one lifecycle capability has a known gap, is unvalidated, or depends on a package manager Praxis does not fully service. Usable, not guaranteed. |
-| **Unsupported** | Praxis may detect the host (facts collector recognizes the package manager) but does **not** service patching, rollback, or mirror trust for it in 1.0. Not recommended for managed use. |
+| **Unsupported** | Praxis may detect the host (facts collector recognizes the package manager) but does **not** service patching, rollback, or mirror trust for it in 1.1. Not recommended for managed use. |
 
 ## Package-manager families
 
@@ -146,6 +146,45 @@ refuses to add a host it cannot map, so a distribution outside this matrix is
 enrollable only by explicitly selecting the release it is closest to, and is
 serviced no better than that selection implies.
 
+## Running without internet access
+
+| Version | Bundled stack with no internet access |
+|---|---|
+| `1.1.0` | Built to run with no internet access once the complete set of release images is on the host: first start, restart, recreation, backup and restore fetch no image and install no package. Release qualification is per architecture (`amd64` and `arm64`). |
+| `1.0.2` and earlier | Not supported. The `vault` and `db_backup` services install operating system packages each time their containers start, so every start needs a reachable package repository. Copying the images is not enough. |
+
+The set of images comes from your Compose files and profiles; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images)
+for staging, loading, starting, recreating and restoring without fetching
+anything. Install, upgrade and rebuilding from source still need network access
+on a connected host. [Airgap export and import](airgap.md) moves mirrored
+package content to a disconnected control plane; it does not install, start or
+restore the control plane itself. License activation does not need a network;
+see [editions](editions.md#license-activation-offline).
+
+## Advisory and third-party coverage
+
+Being a supported managed host does not mean every kind of evidence exists for
+it. This table is the boundary of the evidence features; the linked pages are
+authoritative.
+
+| Capability | Covered | Not covered |
+|---|---|---|
+| [Advisory feeds](advisory-feeds.md) (off by default) | Debian Security Tracker (default scope `bookworm`, `trixie`), Ubuntu USN OVAL (default scope `jammy`, `noble`), Red Hat CSAF for RHEL (default scope 8, 9, 10) | Rocky Linux, AlmaLinux, CentOS Stream, Fedora, Oracle Linux, Amazon Linux; Ubuntu kernel notices; RHEL layered products, extended streams and module streams |
+| Manual advisory import | Ubuntu, Debian and Red Hat advisory documents, with no network | Other publishers |
+| [Third-party repository discovery](third-party-updates.md) | APT and RPM packages, with repositories an administrator trusts | Containers, tarballs, source installs |
+| [GitLab assessment](third-party-updates.md#self-managed-gitlab) | `gitlab-ce` and `gitlab-ee` Linux packages; package updates inside one release series on a declared single node | Moving between release series (guided only), `gitlab-runner` findings, multi-node roles |
+| [Grafana server assessment](third-party-updates.md#grafana-server) | `grafana` and `grafana-enterprise` from the vendor stable repositories; package updates inside one release series on a declared single instance with SQLite and default paths | Moving between release series (guided only), clustered or external-database installs, Alloy and Grafana Agent findings |
+
+A default scope is what a feed imports until an administrator changes it; add
+the codename of any other supported release you run. A release a publisher does
+not cover, or that is out of scope, gets no finding, which is not a statement
+that it is unaffected.
+
+The disposable installation tests of the application assessments are narrower
+than the rows above: GitLab covers one Community Edition release pair on Debian,
+and Grafana covers one update on Debian 12 and AlmaLinux 9 for both editions.
+
 ## Known distro-specific limitations
 
 1. **RPM hosts need `needs-restarting` installed for reboot evidence.**
@@ -184,7 +223,7 @@ serviced no better than that selection implies.
 
 ## Release checklist gate
 
-Before tagging a 1.0 release, this matrix should be confirmed against live
+Before tagging a 1.1 release, this matrix should be confirmed against live
 hosts for each **Supported** target:
 
 - [ ] Enroll one host per supported family (deb + EL) and confirm facts.

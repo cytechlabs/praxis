@@ -18,7 +18,7 @@ width lives in `frontend-next/src/config/viewport.ts`
 
 ## Supported browsers
 
-Praxis 1.0 targets current, evergreen desktop browsers. "Current" means the
+Praxis 1.1 targets current, evergreen desktop browsers. "Current" means the
 latest stable release and the one before it.
 
 | Browser | Status |
@@ -44,10 +44,10 @@ can all be present at once without collision.
 
 ### The 1024px tablet-landscape caveat
 
-A common tablet-landscape width is **1024px**. Praxis 1.0 does **not** support
+A common tablet-landscape width is **1024px**. Praxis 1.1 does **not** support
 this width: 1024px is below `MIN_SUPPORTED_WIDTH` (1280px), so a device at 1024px
 sees the unsupported-viewport shell. The underlying layout may happen to render
-acceptably at 1024px, but we do not validate it and do not promise it for 1.0.
+acceptably at 1024px, but we do not validate it and do not promise it for 1.1.
 Operators on a tablet should use it in a context that reports ≥ 1280px, or use a
 desktop.
 

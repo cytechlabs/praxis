@@ -1,6 +1,6 @@
 {
   "name": "praxis",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "scripts": {
     "test:e2e": "playwright test",

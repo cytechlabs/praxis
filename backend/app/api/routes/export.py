@@ -21,7 +21,7 @@ from ...services.access_authorization_service import (
     scope_query_by_system,
     scoped_system_ids,
 )
-from ...services.job_service import JobService
+from ...services.job_service import JobService, count_host_results, recorded_failures
 
 router = APIRouter(redirect_slashes=False)
 
@@ -263,17 +263,8 @@ async def export_audits(
     return _csv_response(output, "audits-export.csv")
 
 
-@router.get("/jobs")
-async def export_jobs(
-    format: str = Query("csv", regex="^(csv|json)$"),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Export job history."""
-    jobs = (
-        db.query(JobHistory).order_by(JobHistory.start_time.desc()).limit(10000).all()
-    )
-
+def _visible_job_history(db: Session, current_user: User, jobs: list) -> list:
+    """Drop the history rows a scoped caller may not see."""
     # PRA-281: reuse the accepted Slice 4 job-visibility model — a JobHistory row
     # is exported to a scoped caller only when its job's whole resolved target set
     # is in scope (fail closed for out-of-scope/mixed/orphaned). Admin (scope
@@ -293,24 +284,48 @@ async def export_jobs(
             for h in jobs
             if h.job_id in job_map and svc.is_job_visible(job_map[h.job_id])
         ]
+    return jobs
 
-    rows = []
-    for j in jobs:
-        rows.append(
-            {
-                "id": j.id,
-                "job_id": j.job_id,
-                "start_time": j.start_time.isoformat() if j.start_time else "",
-                "end_time": j.end_time.isoformat() if j.end_time else "",
-                "status": j.status,
-                "systems_targeted": j.systems_targeted,
-                "systems_completed": j.systems_completed,
-                "systems_failed": j.systems_failed,
-                "error_message": j.error_message or "",
-            }
-        )
 
-    if format == "json":
+def _job_history_row(j: JobHistory) -> dict:
+    """One exported job history row."""
+    # Stored history is read as-is; a legacy busy host is reported once, as
+    # skipped, instead of also as a failure.
+    try:
+        entries = json.loads(j.result) if j.result else None
+    except (json.JSONDecodeError, TypeError):
+        entries = None
+    skipped = count_host_results(entries, "skipped")
+    return {
+        "id": j.id,
+        "job_id": j.job_id,
+        "start_time": j.start_time.isoformat() if j.start_time else "",
+        "end_time": j.end_time.isoformat() if j.end_time else "",
+        "status": j.status,
+        "systems_targeted": j.systems_targeted,
+        "systems_completed": j.systems_completed,
+        "systems_failed": recorded_failures(j.systems_failed, entries),
+        "error_message": j.error_message or "",
+        "systems_skipped": "" if skipped is None else skipped,
+    }
+
+
+@router.get("/jobs")
+async def export_jobs(
+    export_format: str = Query("csv", alias="format", regex="^(csv|json)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export job history."""
+    jobs = (
+        db.query(JobHistory).order_by(JobHistory.start_time.desc()).limit(10000).all()
+    )
+
+    jobs = _visible_job_history(db, current_user, jobs)
+
+    rows = [_job_history_row(j) for j in jobs]
+
+    if export_format == "json":
         return _json_response(rows, "jobs-export.json")
 
     output = io.StringIO()
@@ -326,6 +341,7 @@ async def export_jobs(
             "systems_completed",
             "systems_failed",
             "error_message",
+            "systems_skipped",
         ]
     )
     for r in rows:
@@ -340,6 +356,7 @@ async def export_jobs(
                 r["systems_completed"],
                 r["systems_failed"],
                 r["error_message"],
+                r["systems_skipped"],
             ]
         )
     return _csv_response(output, "jobs-export.csv")

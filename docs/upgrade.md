@@ -9,7 +9,7 @@ can go back.
 
 For the step-by-step drill with the checks in order, see
 [upgrade safely](guide-safe-upgrade.md). For what changes in a specific release,
-see its release notes and [upgrade notes for 1.0](upgrade-notes-1-0.md).
+see its release notes and [upgrade notes for 1.1](upgrade-notes-1-1.md).
 
 ## Before you start
 
@@ -19,20 +19,38 @@ see its release notes and [upgrade notes for 1.0](upgrade-notes-1-0.md).
    ```sh
    docker compose -f docker-compose.yml -f docker-compose.prod.yml images
    ```
-3. **Read the release notes** for the version you are moving to, and every
-   version you are skipping over.
+3. **Check your starting version.** The documented path to `1.1.0` starts at
+   `1.0.2`. From `1.0.0`, `1.0.1`, a prerelease or a local development build,
+   first upgrade to `1.0.2` with the
+   [upgrade notes for 1.0](upgrade-notes-1-0.md) and confirm it is healthy. Read
+   the release notes for each step.
 4. **Verify the new artifacts** before running them. See
    [verify release artifacts](verify-release-artifacts.md).
 
 ## Upgrade the control plane
 
+Do these in order. A new `PRAXIS_VERSION` only selects the Praxis images. The
+bundled PostgreSQL, OpenBao and Caddy versions come from your Compose files, so
+keeping the old files keeps the old data-service pins.
+
+1. **Back up with the current Compose files still in place.** Keep a copy of
+   those files and of `.env`. For bundled services, take both the off-host backup
+   bundle and the volume snapshot described under
+   [before upgrading](production-hardening.md#before-upgrading). For external
+   data services, use their own backup procedures.
+2. **Install the Compose files of the matching tag**, `v1.1.0`, or merge that
+   tag's changes into your own files.
+3. **Pin the version, pull and restart**, as follows.
+
 Pin the new version in `.env`:
 
 ```text
-PRAXIS_VERSION=1.0.2
+PRAXIS_VERSION=1.1.0
 ```
 
-Then pull and restart:
+Then pull and restart. On a host with no internet access, load the staged images
+instead of running `pull`, and add `--pull never --no-build` to `up`; see
+[disconnected hosts and staged images](install.md#disconnected-hosts-and-staged-images).
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
@@ -52,8 +70,8 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 
 ### Direct package updates become governed
 
-From the release that adds **Update Operations**, updates from the package pages
-and the package API run as generated patch plans. Before upgrading:
+From `1.1.0`, updates from the package pages and the package API run as
+generated patch plans. Before upgrading:
 
 - make sure every host you update directly has an effective patch policy, either
   bound or as the fleet default; a host without one is refused;
@@ -78,17 +96,15 @@ again, which the database refuses while a longer version is stored.
 
 ### Reboots become automatic
 
-From the release that adds the reboot worker, Praxis sends due reboots and
-verifies sent ones on its own. Before upgrading:
+From `1.1.0`, Praxis sends due reboots and verifies sent ones on its own. Before
+upgrading:
 
 - finish or note the reboots still waiting. Patch plans approved before the
   upgrade have no record of the reboot window their approval covered, so Praxis
   sends none of their unsent reboots, automatically or on request: they are held
   with `reboot_window_unapproved`. Plan and approve the work again, or reboot the
   host through your own change process and then **Skip** the row. A new plan can
-  only be run for hosts that still have package work to do. Direct updates
-  confirmed before the upgrade keep the window recorded at confirmation, and
-  their reboots become automatic;
+  only be run for hosts that still have package work to do;
 - act on patch plans still waiting for approval votes. They have no record of
   the reboot window either, and later votes add none, so a final vote would
   approve the package work and leave its reboots held. Before that vote, reject
@@ -107,7 +123,19 @@ windows, pauses and cancellations, so stop the backend before downgrading. See [
 
 ## Confirm the upgrade
 
-- Every service reports healthy.
+Check this before running any command inside the backend container. Until
+`up -d` has recreated it, that container is still the old release.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+    --profile bundled --profile proxy ps
+curl -fsS https://praxis.example.com/api/backend/health
+```
+
+Use your own address. The health response must report the version you pinned.
+
+- The services you expect for your deployment are running, and those with a
+  health check report healthy. The proxy and the backup sidecar have none.
 - The login page loads and you can sign in.
 - **Settings > License** still shows the expected edition and host count.
 - A host detail page loads with current inventory.
@@ -115,8 +143,10 @@ windows, pauses and cancellations, so stop the backend before downgrading. See [
 
 ## Rolling back
 
-Rollback is a redeploy of the previous digests. It does not touch the registry
-and does not require deleting anything that was published.
+Rollback is a redeploy of the previous Compose files and digests. It does not
+touch the registry and does not require deleting anything that was published.
+For bundled services, follow the
+[service rollback](production-hardening.md#rollback) with your volume snapshot.
 
 ```sh
 export PRAXIS_VERSION=<previous>

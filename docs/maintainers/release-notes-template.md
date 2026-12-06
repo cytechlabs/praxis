@@ -25,6 +25,7 @@ public-facing: describe capabilities, not internal issue IDs or process details.
 ```sh
 docker pull ghcr.io/cytechlabs/praxis-backend:<X.Y.Z>
 docker pull ghcr.io/cytechlabs/praxis-frontend:<X.Y.Z>
+docker pull ghcr.io/cytechlabs/praxis-openbao:<X.Y.Z>
 ```
 
 Pin the release in `.env`:
@@ -67,25 +68,30 @@ sha256sum -c checksums.txt
 
 - `release-index.json` is the machine-readable release record: source commit,
   image digests, SBOM files, agent artifact checksums, and the gates that ran.
-- A CycloneDX 1.6 SBOM for each image is attached to this release
-  (`sbom-backend-<X.Y.Z>.cdx.json`, `sbom-frontend-<X.Y.Z>.cdx.json`),
-  generated from the published digests rather than from the tags. The agent's
+- Each image is an OCI index over `linux/amd64` and `linux/arm64`. Six CycloneDX
+  1.6 SBOMs, one per image and architecture, are attached to this release
+  (`sbom-<backend|frontend|openbao>-<amd64|arm64>-<X.Y.Z>.cdx.json`), generated
+  from the published platform digests rather than from the tags. The agent's
   per-architecture SBOMs are CycloneDX 1.5.
-- Build provenance and the SBOM are attested for each image with keyless GitHub
-  OIDC. There is no public key to distribute:
+- Build provenance is attested for each index and each platform image; the SBOM
+  is attested on each platform image only. Keyless GitHub OIDC, no public key to
+  distribute. Digests are in `release-index.json` (schema
+  `praxis.release-index/2`):
 
   ```sh
-  gh attestation verify oci://ghcr.io/cytechlabs/praxis-backend@sha256:<digest> \
-      --repo cytechlabs/praxis
+  gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<digest> \
+      --repo cytechlabs/praxis --predicate-type https://slsa.dev/provenance/v1
+  gh attestation verify oci://ghcr.io/cytechlabs/praxis-<image>@sha256:<platform-digest> \
+      --repo cytechlabs/praxis --predicate-type https://cyclonedx.org/bom
   ```
 
-- Trivy ran against both production images at release time; no unaccepted
+- Trivy ran against all three production images at release time; no unaccepted
   `CRITICAL` findings. SARIF reports for `HIGH` and below are in the
   `security-reports` build artifact on the corresponding CI run.
 
 ### Upgrade notes
 
-`<Link to the version-specific upgrade notes, e.g. docs/upgrade-notes-1-0.md,
+`<Link to the version-specific upgrade notes, e.g. docs/upgrade-notes-1-1.md,
 and call out any migration or configuration steps.>`
 
 ### Known limitations

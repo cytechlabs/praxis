@@ -143,7 +143,12 @@ for doc in \
     scripts/build_release_index.py \
     scripts/check-release-absence.sh \
     scripts/check-tag-commit.sh \
-    scripts/promote-release-images.sh; do
+    scripts/promote-release-images.sh \
+    scripts/select-paid-wheel.py \
+    scripts/verify-platform-archives.py \
+    backend/Dockerfile.prod \
+    frontend-next/Dockerfile.prod \
+    vault/Dockerfile.openbao-runtime; do
     if [ -f "${doc}" ]; then
         green "${doc}"
     else
