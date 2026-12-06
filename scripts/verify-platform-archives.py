@@ -50,14 +50,14 @@ def main() -> None:
     seen = {}
     for short, package in SHORT.items():
         reference = f"{args.registry}/{args.owner}/{package}:{args.version}-{args.arch}"
-        archive_sha, config_digest, daemon_ids = builder._verify_platform_archive(
+        archive_sha, config_digest, daemon_ids = builder.verify_platform_archive(
             package,
             args.arch,
             reference,
             args.evidence / f"producer-{short}-{args.arch}-{args.version}.json",
             args.images / f"{short}-{args.arch}.tar",
         )
-        builder._verify_image_sbom(
+        builder.verify_image_sbom(
             args.sboms / f"sbom-{short}-{args.arch}-{args.version}.cdx.json",
             reference,
             args.sbom_spec_version,

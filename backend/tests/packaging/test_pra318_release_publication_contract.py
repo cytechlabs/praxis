@@ -19,6 +19,7 @@ They cover three things:
   inputs to confirm it fails instead of publishing a plausible-looking record.
 """
 
+import ast
 import hashlib
 import io
 import json
@@ -1615,7 +1616,10 @@ def test_the_index_carries_its_schema_migration(tmp_path):
         "attestations",
     }
     # Every field the migration says was kept is still on the image.
-    component = next(c for c in index["components"] if c["kind"] == "container-image")
+    component = next(
+        (c for c in index["components"] if c["kind"] == "container-image"), None
+    )
+    assert component is not None, "no container-image component in the index"
     for field in image["kept"]:
         assert field in component, field
 
@@ -2826,8 +2830,14 @@ def test_the_index_accepts_the_manifest_id_in_both_modes_and_records_the_config(
     result = _run_index(tmp_path, *args)
     assert result.returncode == 0, result.stderr
     index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
-    backend = next(c for c in index["components"] if c["name"] == BACKEND_PACKAGE)
-    amd64 = next(p for p in backend["platforms"] if p["architecture"] == "amd64")
+    backend = next(
+        (c for c in index["components"] if c["name"] == BACKEND_PACKAGE), None
+    )
+    assert backend is not None, f"no {BACKEND_PACKAGE} component in the index"
+    amd64 = next(
+        (p for p in backend["platforms"] if p["architecture"] == "amd64"), None
+    )
+    assert amd64 is not None, "no amd64 platform on the backend component"
     # The index still binds the config digest, never the daemon's manifest id.
     assert amd64["image_id"] == _config(BACKEND_PACKAGE, "amd64")[1]
     assert amd64["image_id"] != manifest
@@ -3250,6 +3260,15 @@ def _ancestors(job: str) -> set:
     return found
 
 
+def _python_expression(condition: str) -> str:
+    """Translate a workflow `if` into the Python the evaluator understands."""
+    expression = condition.replace("!cancelled()", "(not _cancelled)")
+    expression = re.sub(r"needs\.([a-z-]+)\.result", r"_r['\1']", expression)
+    expression = re.sub(r"needs\.verify\.outputs\.(\w+)", r"_o['\1']", expression)
+    expression = expression.replace("github.repository", "_repo")
+    return expression.replace("&&", " and ").replace("||", " or ")
+
+
 def _would_run(job: str, results: dict, outputs: dict, cancelled: bool = False) -> bool:
     condition = _job_condition(job)
     explicit = any(fn in condition for fn in _STATUS_FUNCTIONS)
@@ -3257,23 +3276,71 @@ def _would_run(job: str, results: dict, outputs: dict, cancelled: bool = False) 
         # Implicit success(): every transitive ancestor must have succeeded.
         if cancelled or any(results[a] != "success" for a in _ancestors(job)):
             return False
-    expression = condition.replace("!cancelled()", "(not _cancelled)")
-    expression = re.sub(r"needs\.([a-z-]+)\.result", r"_r['\1']", expression)
-    expression = re.sub(r"needs\.verify\.outputs\.(\w+)", r"_o['\1']", expression)
-    expression = expression.replace("github.repository", "_repo")
-    expression = expression.replace("&&", " and ").replace("||", " or ")
-    return bool(
-        eval(  # noqa: S307 - a fixed, reviewed expression from this repository
-            expression,
-            {"__builtins__": {}},
-            {
-                "_r": results,
-                "_o": outputs,
-                "_cancelled": cancelled,
-                "_repo": "cytechlabs/praxis",
-            },
+    expression = _python_expression(condition)
+    environment = {
+        "_r": results,
+        "_o": outputs,
+        "_cancelled": cancelled,
+        "_repo": "cytechlabs/praxis",
+    }
+    return bool(_evaluate(ast.parse(expression, mode="eval").body, environment))
+
+
+def _evaluate(node: ast.AST, environment: dict):
+    """Evaluate the boolean subset the workflow conditions use, and nothing else.
+
+    Any other construct raises, so a condition that grows beyond what this
+    model understands fails the test instead of being guessed at.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return environment[node.id]
+    if isinstance(node, ast.Subscript):
+        return _evaluate(node.value, environment)[_evaluate(node.slice, environment)]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not _evaluate(node.operand, environment)
+    if isinstance(node, ast.BoolOp):
+        # Short-circuit and return the deciding operand itself, as GitHub and
+        # Python do: `(x || '0')` is '0' when x is empty, not a boolean.
+        stop_on_truthy = isinstance(node.op, ast.Or)
+        result = None
+        for operand in node.values:
+            result = _evaluate(operand, environment)
+            if bool(result) == stop_on_truthy:
+                return result
+        return result
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left = _evaluate(node.left, environment)
+        right = _evaluate(node.comparators[0], environment)
+        if isinstance(node.ops[0], ast.Eq):
+            return left == right
+        if isinstance(node.ops[0], ast.NotEq):
+            return left != right
+    raise AssertionError(f"unsupported condition syntax: {ast.dump(node)}")
+
+
+def test_condition_evaluator_keeps_short_circuit_operand_values():
+    """`(x || '0') == '0'` compares the operand, so an empty output reads as '0'."""
+    expression = _python_expression("(needs.verify.outputs.praxis_ee || '0') == '0'")
+
+    def run(value):
+        return _evaluate(
+            ast.parse(expression, mode="eval").body, {"_o": {"praxis_ee": value}}
         )
-    )
+
+    assert run("") is True
+    assert run("0") is True
+    assert run("1") is False
+    # `and` yields its first falsy operand, `or` its first truthy one.
+    for source, expected in (
+        ("'a' and ''", ""),
+        ("'a' and 'b'", "b"),
+        ("'' or 'b'", "b"),
+        ("'' or ''", ""),
+        ("'a' or 'b'", "a"),
+    ):
+        assert _evaluate(ast.parse(source, mode="eval").body, {}) == expected, source
 
 
 def _scenario(publish: str, paid: str, **results):

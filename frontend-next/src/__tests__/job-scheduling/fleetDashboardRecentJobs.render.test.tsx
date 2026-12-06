@@ -16,7 +16,7 @@ vi.mock('@/context/TimestampPreferencesContext', () => ({
   useFormatTimestamp: () => (value: string) => value,
 }));
 vi.mock('@/utils/api', () => ({
-  apiFetch: vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) }),
+  apiFetch: vi.fn().mockResolvedValue({ ok: false, json: () => Promise.resolve({}) }),
 }));
 vi.mock('@/services/patchAdvisoryService', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/patchAdvisoryService')>()),

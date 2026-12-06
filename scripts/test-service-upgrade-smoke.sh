@@ -166,7 +166,7 @@ assert_runtime_build "$REPO/docker-compose.yml"
 assert_runtime_build "$REPO/docker-compose.prod.yml"
 ! grep -qE '^    image:' <<<"$(service_lines "$REPO/docker-compose.yml" vault)" \
     || fail "service vault in docker-compose.yml must not declare an image"
-[[ "$(service_image "$REPO/docker-compose.prod.yml" vault)" = 'ghcr.io/cytechlabs/praxis-openbao:${PRAXIS_VERSION:-latest}' ]] \
+[[ "$(service_image "$REPO/docker-compose.prod.yml" vault)" = "ghcr.io/cytechlabs/praxis-openbao:\${PRAXIS_VERSION:-latest}" ]] \
     || fail "service vault in docker-compose.prod.yml must name the released runtime"
 log "targets: db=$TARGET_POSTGRES_IMAGE db_backup=$TARGET_BACKUP_IMAGE vault=$TARGET_OPENBAO_IMAGE caddy=$TARGET_CADDY_IMAGE"
 
@@ -482,7 +482,7 @@ down() {
 # ---------------------------------------------------------------- probes
 
 # psql_db [DATABASE]: run the SQL on stdin, in the application database by default.
-psql_db() { compose exec -T db sh -c 'psql -X -v ON_ERROR_STOP=1 -U postgres -d "$1" -qtA' sh "${1:-praxis}"; }
+psql_db() { compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d "${1:-praxis}" -qtA; }
 sql() { printf '%s\n' "$1" | psql_db; }
 
 web() {
@@ -1097,7 +1097,7 @@ scenario_stack() {
 # What the restore script itself left running, before any later `up`: every
 # service of the target's profile set, and the proxy only when it is configured.
 assert_restored_set() {
-    local expect_proxy="$1" line service state count=0 caddy=0
+    local expect_proxy="$1" service state count=0 caddy=0
     while read -r service state; do
         count=$((count + 1))
         [[ "$state" = running ]] || fail "straight after restore, $service is $state"

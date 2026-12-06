@@ -619,7 +619,7 @@ class _BorrowedSession:
         return getattr(self._session, name)
 
     def close(self):
-        pass
+        """Do nothing: the test owns the session and closes it itself."""
 
 
 @pytest.fixture

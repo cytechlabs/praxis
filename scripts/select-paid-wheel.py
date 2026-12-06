@@ -41,7 +41,7 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, NoReturn, Tuple
 
 try:
     from packaging import tags as packaging_tags
@@ -66,13 +66,17 @@ GLIBC_MINOR_MIN = 5
 LEGACY = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
 
 
-QUIET = False
+class Refusal(Exception):
+    """A refused selection. The CLI boundary decides how much of it to print."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
 
 
-def _fail(message: str, code: str = "refused") -> None:
-    shown = f"refused ({code}); details withheld" if QUIET else message
-    print(f"select-paid-wheel: {shown}", file=sys.stderr)
-    raise SystemExit(1)
+def _fail(message: str, code: str = "refused") -> NoReturn:
+    raise Refusal(message, code)
 
 
 def platform_tags(machine: str) -> List[str]:
@@ -118,6 +122,41 @@ def _read_metadata(path: Path) -> Tuple[str, str, List[str]]:
     return name, version, header(wheel_file, "Tag")
 
 
+def _check_wheel(path: Path, distribution: str, expected: Version) -> frozenset:
+    """Refuse a wheel whose name, metadata, version or tags disagree; return its tags."""
+    try:
+        name, version, _build, wheel_tags = parse_wheel_filename(path.name)
+    except Exception as error:  # packaging raises several types
+        _fail(f"{path.name} is not a valid wheel file name: {error}", "file-name")
+    if canonicalize_name(name) != canonicalize_name(distribution):
+        _fail(f"{path.name} is not a {distribution} wheel", "distribution")
+
+    meta_name, meta_version, meta_tags = _read_metadata(path)
+    if canonicalize_name(meta_name) != canonicalize_name(distribution):
+        _fail(
+            f"{path.name} metadata names {meta_name!r}, expected {distribution!r}",
+            "metadata",
+        )
+    if meta_version != str(version):
+        _fail(
+            f"{path.name} metadata version {meta_version!r} disagrees with its file name",
+            "metadata",
+        )
+    if version != expected:
+        _fail(
+            f"{path.name} is version {version}, the pinned release is {expected}",
+            "version-drift",
+        )
+    declared = set(meta_tags)
+    if declared != {str(tag) for tag in wheel_tags}:
+        _fail(
+            f"{path.name} WHEEL tags {sorted(declared)} disagree with its file name "
+            f"tags {sorted(str(t) for t in wheel_tags)}",
+            "metadata",
+        )
+    return wheel_tags
+
+
 def select(
     source: Path,
     python: Tuple[int, int],
@@ -130,36 +169,7 @@ def select(
     ranking = supported(python, machine)
     candidates: List[Tuple[int, Path]] = []
     for path in sorted(source.glob("*.whl")):
-        try:
-            name, version, build, wheel_tags = parse_wheel_filename(path.name)
-        except Exception as error:  # packaging raises several types
-            _fail(f"{path.name} is not a valid wheel file name: {error}", "file-name")
-        if canonicalize_name(name) != canonicalize_name(distribution):
-            _fail(f"{path.name} is not a {distribution} wheel", "distribution")
-
-        meta_name, meta_version, meta_tags = _read_metadata(path)
-        if canonicalize_name(meta_name) != canonicalize_name(distribution):
-            _fail(
-                f"{path.name} metadata names {meta_name!r}, expected {distribution!r}",
-                "metadata",
-            )
-        if meta_version != str(version):
-            _fail(
-                f"{path.name} metadata version {meta_version!r} disagrees with its file name",
-                "metadata",
-            )
-        if version != expected:
-            _fail(
-                f"{path.name} is version {version}, the pinned release is {expected}",
-                "version-drift",
-            )
-        declared = set(meta_tags)
-        if declared != {str(tag) for tag in wheel_tags}:
-            _fail(
-                f"{path.name} WHEEL tags {sorted(declared)} disagree with its file name "
-                f"tags {sorted(str(t) for t in wheel_tags)}",
-                "metadata",
-            )
+        wheel_tags = _check_wheel(path, distribution, expected)
 
         ranks = [ranking[tag] for tag in wheel_tags if tag in ranking]
         if ranks:
@@ -183,6 +193,8 @@ def select(
 
 
 def main() -> None:
+    """The CLI boundary: the only place a refusal is printed, and where --quiet
+    withholds its detail (names, versions and paths) from the output."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--dest", type=Path)
@@ -193,9 +205,19 @@ def main() -> None:
     parser.add_argument("--python", default="3.14")
     parser.add_argument("--distribution", default="praxis-ee")
     args = parser.parse_args()
+    try:
+        _run(args)
+    except Refusal as refusal:
+        shown = (
+            f"refused ({refusal.code}); details withheld"
+            if args.quiet
+            else refusal.message
+        )
+        print(f"select-paid-wheel: {shown}", file=sys.stderr)
+        raise SystemExit(1) from None
 
-    global QUIET
-    QUIET = args.quiet
+
+def _run(args: argparse.Namespace) -> None:
     try:
         Version(args.expected_version)
     except InvalidVersion:
