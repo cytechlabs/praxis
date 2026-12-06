@@ -15,6 +15,9 @@ refuses to describe an incomplete or mismatched set, and writes two files:
 
 Every input is checked before either file is written:
 
+- every container image the product ships is described, in both modes, and
+  each reference is that image's own registry, owner, name and version (or
+  published digest), so components cannot be swapped;
 - version, tag, and commit agree and are well formed;
 - each published image resolves to an immutable ``sha256:`` digest;
 - each image SBOM is CycloneDX at the expected spec version, and its primary
@@ -53,6 +56,10 @@ REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PACKAGE_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 
 GATE_STATUSES = ("passed", "skipped")
+
+# Every container image a release ships. A record that omits one would describe
+# a product that cannot be installed from it, so it is refused.
+PRODUCT_IMAGES = ("praxis-backend", "praxis-frontend", "praxis-openbao")
 
 # The agent is released under its own tag by its own workflow. This is the
 # artifact set that release publishes; the index consumes it rather than
@@ -263,6 +270,20 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
         if unknown:
             _fail(f"{flag} names {unknown[0]!r}, which has no --image-ref")
 
+    unexpected = sorted(set(references) - set(PRODUCT_IMAGES))
+    if unexpected:
+        _fail(
+            f"--image-ref names {unexpected[0]!r}, which is not an image this "
+            f"product ships ({', '.join(PRODUCT_IMAGES)})"
+        )
+
+    missing = sorted(set(PRODUCT_IMAGES) - set(references))
+    if missing:
+        _fail(
+            f"no --image-ref for {', '.join(missing)}; "
+            "a release describes every image it ships"
+        )
+
     components: List[dict] = []
     for name in sorted(references):
         if not PACKAGE_RE.fullmatch(name):
@@ -285,6 +306,16 @@ def _image_components(args: argparse.Namespace, publishing: bool) -> List[dict]:
                 "published, so there is no immutable digest to record"
             )
         else:
+            # The reference must be this component's own registry, owner, name
+            # and version. Without it a swapped pair (one image's reference
+            # and its SBOM recorded under the other's name) is self-consistent
+            # and would be described as the wrong component.
+            expected_reference = f"{repository}:{args.version}"
+            if reference != expected_reference:
+                _fail(
+                    f"--image-ref for {name} is {reference!r}, expected "
+                    f"{expected_reference!r}"
+                )
             tags = []
 
         _verify_image_sbom(Path(sbom_path), reference, args.sbom_spec_version)

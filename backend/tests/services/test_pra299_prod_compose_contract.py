@@ -143,7 +143,7 @@ def test_prod_images_are_version_pinnable():
     # Both released images key off PRAXIS_VERSION so a release deploy can pin a tag
     # (the rendered-config test below proves a set value is honored).
     prod = COMPOSE_PROD.read_text()
-    for name in ("backend", "frontend"):
+    for name in ("backend", "frontend", "vault"):
         block = _service_code(prod, name)
         assert (
             "${PRAXIS_VERSION:-latest}" in block
@@ -248,7 +248,7 @@ def test_rendered_prod_has_no_dockerfile_dev():
 
 def test_rendered_praxis_version_pins_image_tags():
     services = _render_prod_config({"PRAXIS_VERSION": "v9.9.9-test"})["services"]
-    for name in ("backend", "frontend", "agent-broker"):
+    for name in ("backend", "frontend", "agent-broker", "vault"):
         image = services[name].get("image", "")
         assert image.endswith(
             ":v9.9.9-test"

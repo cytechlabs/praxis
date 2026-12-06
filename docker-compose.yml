@@ -7,13 +7,18 @@ services:
   vault:
     profiles: [bundled]
     # Bundled secrets runtime is OpenBao (drop-in for HashiCorp Vault).
-    # Alpine-based (the `apk add` below works), ships the `bao` CLI plus a
-    # `vault`->`bao` shim, and honors VAULT_ADDR/VAULT_TOKEN. The Docker service
-    # name, /vault paths, and volume names are intentionally kept for 1.0 compat.
-    image: openbao/openbao:2.6.6
+    # Ships the `bao` CLI plus a `vault`->`bao` shim, and honors
+    # VAULT_ADDR/VAULT_TOKEN. The Docker service name, /vault paths, and volume
+    # names are intentionally kept for 1.0 compat. The runtime image adds jq and
+    # openssl to the pinned OpenBao release at build time, so recreating this
+    # container downloads nothing. Like backend, it is built from source here;
+    # the production overlay names the published release image.
+    build:
+      context: ./vault
+      dockerfile: Dockerfile.openbao-runtime
     # OpenBao's image defaults to the non-root `openbao` user (uid 100), whereas
-    # hashicorp/vault ran as root. The startup command needs root to `apk add`
-    # jq/openssl and to chown the broker TLS files, so pin root explicitly to
+    # hashicorp/vault ran as root. The startup scripts need root to chown the
+    # broker TLS files, so pin root explicitly to
     # preserve the prior behavior. (File storage lives under the vault-only
     # volumes, so root here does not widen the app's access to secrets.)
     user: "0:0"
@@ -31,9 +36,7 @@ services:
     environment:
       - VAULT_ADDR=http://127.0.0.1:8200
       - PRAXIS_VAULT_RECOVERY_DIR=/vault/recovery
-    # openssl: broker-tls.sh validates/renews the bundled broker cert
-    # with openssl, which is not in the base vault image.
-    command: sh -c "apk add --no-cache jq openssl && ls -la /vault/scripts && chmod +x /vault/scripts/*.sh && sh /vault/scripts/startup.sh"
+    command: sh -c "ls -la /vault/scripts && chmod +x /vault/scripts/*.sh && sh /vault/scripts/startup.sh"
     healthcheck:
       # `bao status` rc: 0 = unsealed (healthy), 2 = sealed, 1 = unreachable. The
       # container is "healthy" only once init-vault.sh has unsealed it, which is
@@ -251,10 +254,16 @@ services:
 
   db_backup:
     profiles: [bundled]
-    image: alpine:3.19.9
+    # Same image as db: bash, crond, and a pg_dump/pg_restore matching the server
+    # ship in it, so recreating this container downloads nothing.
+    image: postgres:15.20-alpine
     volumes:
       - ./scripts:/scripts
       - backup_data:/backups  # Shared volume for backups
+    # The image declares a data volume. This sidecar runs no server, so keep an
+    # anonymous volume from being created for it.
+    tmpfs:
+      - /var/lib/postgresql/data
     # scripts/backup.sh reads POSTGRES_USER /
     # POSTGRES_PASSWORD / POSTGRES_DB to authenticate against the
     # bundled db. Without these passed through, the nightly dump gets a
@@ -266,8 +275,11 @@ services:
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
       - POSTGRES_DB=${POSTGRES_DB:-praxis}
-    entrypoint: /bin/sh -c "apk add --no-cache bash postgresql15-client && \
-                            crontab -l | { cat; echo '0 2 * * * /scripts/backup.sh'; } | crontab - && \
+    # The container filesystem survives a restart, so the entry is installed
+    # idempotently: earlier copies of exactly this line are dropped, every other
+    # job is kept (including ones that merely mention the script, such as a
+    # checksum), and exactly one daily entry exists however often it starts.
+    entrypoint: /bin/sh -c "{ crontab -l 2>/dev/null | grep -vFx '0 2 * * * /scripts/backup.sh'; echo '0 2 * * * /scripts/backup.sh'; } | crontab - && \
                            crond -f"
     networks:
       - backend_net

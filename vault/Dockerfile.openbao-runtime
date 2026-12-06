@@ -1,0 +1,24 @@
+# Bundled secrets runtime: the official OpenBao image, pinned by tag and index
+# digest, plus the two tools the bundled startup scripts need. They are installed
+# when the image is built so that creating or recreating the container never
+# reaches a package repository. jq parses OpenBao's JSON output; openssl
+# validates and renews the broker TLS material.
+#
+# The release pipeline builds, scans, and publishes this image next to the
+# backend and frontend images.
+FROM openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
+
+USER root
+# The three busybox packages are raised to the fixed release the base's own
+# Alpine branch already publishes (the base ships r31). The version floor makes
+# the build fail, rather than quietly keep the vulnerable packages, if the
+# branch stops offering it.
+RUN apk add --no-cache \
+        'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        jq openssl
+USER openbao
+
+LABEL org.opencontainers.image.title="Praxis bundled OpenBao runtime" \
+      org.opencontainers.image.description="Official OpenBao with the tools the Praxis bundled secrets service needs" \
+      org.opencontainers.image.base.name="docker.io/openbao/openbao:2.6.6" \
+      org.opencontainers.image.base.digest="sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d"

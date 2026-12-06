@@ -40,12 +40,15 @@
 # Usage:  scripts/test-openbao-upgrade-smoke.sh
 # Env:    OLD_VAULT_IMAGE         (default hashicorp/vault:1.15.4)
 #         PREVIOUS_OPENBAO_IMAGE  (default openbao/openbao:2.6.1)
-#         OPENBAO_IMAGE           (default openbao/openbao:2.6.6)
+#         OPENBAO_IMAGE           (default openbao/openbao:2.6.6; the base the
+#                                 runtime Dockerfile must name)
+#         OPENBAO_RUNTIME_IMAGE   prebuilt target runtime; built from the staged
+#                                 Dockerfile (and removed afterwards) if unset
 #         SMOKE_RUN_ID            16 hex digits (default random)
 
 set -euo pipefail
 
-SMOKE_SETTINGS=(OLD_VAULT_IMAGE PREVIOUS_OPENBAO_IMAGE OPENBAO_IMAGE SMOKE_RUN_ID)
+SMOKE_SETTINGS=(OLD_VAULT_IMAGE PREVIOUS_OPENBAO_IMAGE OPENBAO_IMAGE OPENBAO_RUNTIME_IMAGE SMOKE_RUN_ID)
 if [[ "${1:-}" != "--isolated-env" ]]; then
     kept=("PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=C.UTF-8")
     for name in "${SMOKE_SETTINGS[@]}"; do
@@ -72,6 +75,7 @@ CONTAINER="${PROJ}-server"
 VOLUMES=()
 ANONYMOUS=()
 SERVER_CREATED=0
+BUILT_IMAGE=""
 
 log() { echo "[openbao-upgrade-smoke] $*"; }
 fail() { echo "[openbao-upgrade-smoke] FAIL: $*" >&2; exit 1; }
@@ -86,7 +90,8 @@ export HOME="$STAGE/home" DOCKER_CONFIG="$STAGE/docker-config"
 
 resources_of_this_run() {
     local listing
-    listing=$(docker ps -a --format '{{.Names}}' && docker volume ls --format '{{.Name}}') || return 1
+    listing=$(docker ps -a --format '{{.Names}}' && docker volume ls --format '{{.Name}}' &&
+        docker image ls --format '{{.Repository}}') || return 1
     { grep -E "^${PROJ}-" <<<"$listing" || true; }
 }
 
@@ -124,6 +129,7 @@ cleanup() {
         docker volume inspect "$item" >/dev/null 2>&1 && docker volume rm "$item" >/dev/null 2>&1
         docker volume inspect "$item" >/dev/null 2>&1 && left+=("volume:$item")
     done
+    [[ -z "$BUILT_IMAGE" ]] || docker image rm "$BUILT_IMAGE" >/dev/null 2>&1
     item=$(resources_of_this_run) || left+=("listing-failed")
     [[ -n "$item" ]] && left+=($item)
     if [[ ${#left[@]} -gt 0 ]]; then
@@ -159,11 +165,13 @@ copy_pair() {
     done
 }
 
-# Boot a secrets container the way compose does: root (the startup command needs
-# it to apk-add and chown), IPC_LOCK, the tracked config and scripts, and a
-# volume pair.
+# Boot a secrets container the way compose does: root (the startup scripts need
+# it to chown), IPC_LOCK, the tracked config and scripts, and a volume pair. The
+# target runtime carries its tools; earlier images installed them at startup.
 boot() {
     _image="$1"; _scripts="$2"; _pair="$3"
+    _start="chmod +x /vault/scripts/*.sh && sh /vault/scripts/startup.sh"
+    [ "$_image" = "$OPENBAO_RUNTIME_IMAGE" ] || _start="apk add --no-cache jq openssl >/dev/null && $_start"
     remove_server
     docker create --name "$CONTAINER" --user 0:0 --cap-add IPC_LOCK \
         -e VAULT_ADDR=http://127.0.0.1:8200 \
@@ -171,7 +179,7 @@ boot() {
         -v "${PROJ}-${_pair}-data:/vault/data" \
         -v "${PROJ}-${_pair}-rec:/vault/recovery" \
         "$_image" \
-        sh -c "apk add --no-cache jq openssl >/dev/null && chmod +x /vault/scripts/*.sh && sh /vault/scripts/startup.sh" >/dev/null
+        sh -c "$_start" >/dev/null
     SERVER_CREATED=1
     remember_server_mounts
     # Copying the `vault` directory into / works whether or not the image
@@ -289,13 +297,24 @@ assert_service() {
 # Stage exactly the tracked inputs. Untracked and ignored files stay behind.
 for _tree in current vault-cli; do
     mkdir -p "$STAGE/$_tree"
-    (cd "$REPO" && git ls-files -z -- vault/config vault/scripts |
+    (cd "$REPO" && git ls-files -z -- vault/config vault/scripts vault/Dockerfile.openbao-runtime |
         tar --null -T - -cf -) | tar -xf - -C "$STAGE/$_tree"
     for _required in config/vault.hcl scripts/startup.sh scripts/init-vault.sh; do
         [ -f "$STAGE/$_tree/vault/$_required" ] || fail "tracked vault/$_required is missing"
     done
 done
 sed -i 's/\bbao /vault /g' "$STAGE"/vault-cli/vault/scripts/*.sh
+
+DOCKERFILE="$STAGE/current/vault/Dockerfile.openbao-runtime"
+[ -f "$DOCKERFILE" ] || fail "tracked vault/Dockerfile.openbao-runtime is missing"
+grep -q "^FROM $OPENBAO_IMAGE@sha256:" "$DOCKERFILE" || fail "the runtime Dockerfile is not based on $OPENBAO_IMAGE"
+if [[ -z "${OPENBAO_RUNTIME_IMAGE:-}" ]]; then
+    OPENBAO_RUNTIME_IMAGE="${PROJ}-runtime:local"
+    log "building the target runtime from the staged Dockerfile"
+    docker build -q -f "$DOCKERFILE" -t "$OPENBAO_RUNTIME_IMAGE" "$STAGE/current/vault" >/dev/null \
+        || fail "could not build the target runtime"
+    BUILT_IMAGE="$OPENBAO_RUNTIME_IMAGE"
+fi
 
 # ---------------------------------------------------------------- PHASE A
 log "PHASE A: provision volumes with $OLD_VAULT_IMAGE"
@@ -320,7 +339,7 @@ stop_server
 # ---------------------------------------------------------------- PHASE C
 log "PHASE C: cold snapshot, then target $OPENBAO_IMAGE on the same volumes"
 copy_pair live snapshot
-boot "$OPENBAO_IMAGE" current live
+boot "$OPENBAO_RUNTIME_IMAGE" current live
 require_version bao
 kv_expect from-vault written-by-vault
 kv_expect from-previous written-by-previous-pin
@@ -331,7 +350,7 @@ stop_server
 
 # ---------------------------------------------------------------- PHASE D
 log "PHASE D: replace the target container on the upgraded volumes (sealed restart)"
-boot "$OPENBAO_IMAGE" current live
+boot "$OPENBAO_RUNTIME_IMAGE" current live
 kv_expect from-vault written-by-vault
 kv_expect from-previous written-by-previous-pin
 kv_expect from-target written-by-target
@@ -353,7 +372,7 @@ stop_server
 
 # ---------------------------------------------------------------- PHASE F
 log "PHASE F: target $OPENBAO_IMAGE directly on the Vault 1.15.4 volumes"
-boot "$OPENBAO_IMAGE" current vault-era
+boot "$OPENBAO_RUNTIME_IMAGE" current vault-era
 kv_expect from-vault written-by-vault
 assert_service
 [ "$(in_server 'cat /vault/data/ssh-ca-public-key /vault/data/agent-ca-cert.pem /vault/data/broker/ca.crt /vault/data/backend-token | sha256sum | cut -d" " -f1')" = "$VAULT_IDENTITY" ] \
@@ -363,12 +382,12 @@ stop_server
 # ---------------------------------------------------------------- PHASE G
 log "PHASE G: clean install of $OPENBAO_IMAGE on empty volumes"
 new_pair clean
-boot "$OPENBAO_IMAGE" current clean
+boot "$OPENBAO_RUNTIME_IMAGE" current clean
 kv_put bao from-clean written-on-clean-install
 assert_service
 CLEAN_IDENTITY=$(identity)
 stop_server
-boot "$OPENBAO_IMAGE" current clean
+boot "$OPENBAO_RUNTIME_IMAGE" current clean
 kv_expect from-clean written-on-clean-install
 [ "$(identity)" = "$CLEAN_IDENTITY" ] || fail "identity changed across a clean-install restart"
 

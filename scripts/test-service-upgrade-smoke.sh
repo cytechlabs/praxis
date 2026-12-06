@@ -3,8 +3,11 @@
 # OpenBao, and Caddy pins, run through the production Compose entry points
 # (docker-compose.yml + docker-compose.prod.yml, profiles bundled and proxy).
 #
-# "Previous" is the stack with the earlier service pins; "target" is whatever the
-# Compose files in this checkout pin. Everything is synthetic and disposable.
+# "Previous" is the stack with the earlier service pins, including the earlier
+# secrets container and backup sidecar, which installed their tools at startup;
+# "target" is whatever each named service of this checkout pins, with the OpenBao
+# version taken from the base of the runtime Dockerfile. db and db_backup must pin
+# the same image. Everything is synthetic and disposable.
 #
 # Isolation: the script restarts itself with only PATH, TMPDIR, and the settings
 # listed below, a private HOME, and an empty Docker client config, so no
@@ -23,7 +26,9 @@
 #   stack    Previous stack, seeded through the application. Pre-upgrade backup
 #            bundle and volume snapshot, taken with the script printed in
 #            docs/production-hardening.md, including its refusals. Upgrade db,
-#            then vault, then caddy, verifying after each. Full restart. BYO TLS.
+#            then db_backup, then vault, then caddy, verifying after each; every
+#            verification dumps through the sidecar and restores that dump into a
+#            scratch database. Full restart. BYO TLS.
 #            Interrupt restores and require the live content to survive. Restore
 #            the snapshot under the previous pins, return to the preserved
 #            upgraded state, and restore again. Upgrade all three at once.
@@ -42,10 +47,12 @@
 #
 # Usage:  scripts/test-service-upgrade-smoke.sh
 # Env:    PREVIOUS_POSTGRES_IMAGE  (default postgres:15.18-alpine)
+#         PREVIOUS_BACKUP_IMAGE    (default alpine:3.19.9)
 #         PREVIOUS_OPENBAO_IMAGE   (default openbao/openbao:2.6.1)
 #         PREVIOUS_CADDY_IMAGE     (default caddy:2.11.4-alpine)
-#         BACKEND_IMAGE, FRONTEND_IMAGE  prebuilt app images; built from the
-#                                  staged copy (and removed afterwards) if unset
+#         BACKEND_IMAGE, FRONTEND_IMAGE, OPENBAO_RUNTIME_IMAGE
+#                                  prebuilt release images; built from the staged
+#                                  copy (and removed afterwards) if unset
 #         HTTPS_PORT HTTP_PORT BROKER_PORT  loopback ports (28467 28468 28469)
 #         SUBNET_PREFIX            first two octets plus third for the small
 #                                  subnets the smoke creates (default 10.213.67);
@@ -60,8 +67,8 @@ set -euo pipefail
 
 # Compose gives shell variables precedence over .env, and every tool started
 # below inherits this environment. Start again with an explicit allowlist.
-SMOKE_SETTINGS=(PREVIOUS_POSTGRES_IMAGE PREVIOUS_OPENBAO_IMAGE PREVIOUS_CADDY_IMAGE
-    STUB_IMAGE BACKEND_IMAGE FRONTEND_IMAGE HTTPS_PORT HTTP_PORT BROKER_PORT
+SMOKE_SETTINGS=(PREVIOUS_POSTGRES_IMAGE PREVIOUS_BACKUP_IMAGE PREVIOUS_OPENBAO_IMAGE PREVIOUS_CADDY_IMAGE
+    STUB_IMAGE BACKEND_IMAGE FRONTEND_IMAGE OPENBAO_RUNTIME_IMAGE HTTPS_PORT HTTP_PORT BROKER_PORT
     SUBNET_PREFIX SCENARIOS KEEP_ON_FAILURE SMOKE_RUN_ID SMOKE_WAIT_TIMEOUT)
 if [[ "${1:-}" != "--isolated-env" ]]; then
     kept=("PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=C.UTF-8")
@@ -81,6 +88,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PREVIOUS_POSTGRES_IMAGE="${PREVIOUS_POSTGRES_IMAGE:-postgres:15.18-alpine}"
 PREVIOUS_OPENBAO_IMAGE="${PREVIOUS_OPENBAO_IMAGE:-openbao/openbao:2.6.1}"
 PREVIOUS_CADDY_IMAGE="${PREVIOUS_CADDY_IMAGE:-caddy:2.11.4-alpine}"
+PREVIOUS_BACKUP_IMAGE="${PREVIOUS_BACKUP_IMAGE:-alpine:3.19.9}"
 HELPER_IMAGE="alpine:3.19.9"
 STUB_IMAGE="${STUB_IMAGE:-node:24.22.3-slim}"
 HTTPS_PORT="${HTTPS_PORT:-28467}"
@@ -91,12 +99,8 @@ SCENARIOS="${SCENARIOS:-stack migrate clean proxy}"
 WAIT_TIMEOUT="${SMOKE_WAIT_TIMEOUT:-300}"
 RUN_ID="${SMOKE_RUN_ID:-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')}"
 
-TARGET_POSTGRES_IMAGE=$(sed -nE 's/^ +image: (postgres:[^ ]+)$/\1/p' "$REPO/docker-compose.yml")
-TARGET_OPENBAO_IMAGE=$(sed -nE 's/^ +image: (openbao\/openbao:[^ ]+)$/\1/p' "$REPO/docker-compose.yml")
-TARGET_CADDY_IMAGE=$(sed -nE 's/^ +image: (caddy:[^ ]+)$/\1/p' "$REPO/docker-compose.prod.yml")
-
 # Version each image reports, derived from its tag.
-tag_version() { local t="${1##*:}"; printf '%s' "${t%-alpine}"; }
+tag_version() { local t="${1%@*}"; t="${t##*:}"; printf '%s' "${t%-alpine}"; }
 
 BASE="praxis-svc-smoke-$RUN_ID"
 PROJECTS=()
@@ -110,6 +114,61 @@ log() { echo "[service-upgrade-smoke] $*"; }
 fail() { echo "[service-upgrade-smoke] FAIL: $*" >&2; exit 1; }
 
 [[ "$RUN_ID" =~ ^[0-9a-f]{16}$ ]] || fail "SMOKE_RUN_ID must be 16 hex digits"
+
+# service_lines FILE SERVICE: the body of that named service.
+service_lines() {
+    awk -v want="  $2:" '
+        /^[^ #]/ { section = $0 }
+        /^  [^ #]/ { inside = (section == "services:" && $0 == want); next }
+        inside { print }
+    ' "$1" || fail "could not read $1"
+}
+
+# service_image FILE SERVICE: the one image that named service declares.
+service_image() {
+    local images
+    images=$(service_lines "$1" "$2" | sed -nE 's/^    image:[[:space:]]*//p' | sed -E 's/[[:space:]]+(#.*)?$//')
+    [[ -n "$images" && "$images" != *[[:space:]]* ]] \
+        || fail "service $2 in ${1##*/} must declare exactly one image"
+    printf '%s' "$images"
+}
+
+# runtime_base DOCKERFILE: the one base image of the secrets runtime, which is
+# where the shipped OpenBao version is decided.
+runtime_base() {
+    local bases
+    bases=$(sed -nE 's/^FROM[[:space:]]+//p' "$1") || fail "could not read $1"
+    [[ "$bases" =~ ^openbao/openbao:[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] \
+        || fail "${1##*/} must have exactly one official OpenBao base pinned by tag and digest"
+    printf '%s' "$bases"
+}
+
+# assert_runtime_build FILE: that file builds the secrets service from the
+# runtime Dockerfile and no other.
+assert_runtime_build() {
+    local body
+    body=$(service_lines "$1" vault)
+    [[ "$(grep -cE '^      context: \./vault$' <<<"$body")" = 1 &&
+       "$(grep -cE '^      dockerfile: Dockerfile\.openbao-runtime$' <<<"$body")" = 1 ]] \
+        || fail "service vault in ${1##*/} must build vault/Dockerfile.openbao-runtime"
+}
+
+TARGET_POSTGRES_IMAGE=$(service_image "$REPO/docker-compose.yml" db)
+TARGET_BACKUP_IMAGE=$(service_image "$REPO/docker-compose.yml" db_backup)
+TARGET_OPENBAO_IMAGE=$(runtime_base "$REPO/vault/Dockerfile.openbao-runtime")
+TARGET_CADDY_IMAGE=$(service_image "$REPO/docker-compose.prod.yml" caddy)
+# The sidecar dumps and restores with the database image's own client tools.
+[[ "$TARGET_BACKUP_IMAGE" = "$TARGET_POSTGRES_IMAGE" ]] \
+    || fail "db and db_backup must pin the same image: db=$TARGET_POSTGRES_IMAGE db_backup=$TARGET_BACKUP_IMAGE"
+# The secrets service is built from the runtime Dockerfile in source and release
+# form; an image in the base file would silently take the build's place.
+assert_runtime_build "$REPO/docker-compose.yml"
+assert_runtime_build "$REPO/docker-compose.prod.yml"
+! grep -qE '^    image:' <<<"$(service_lines "$REPO/docker-compose.yml" vault)" \
+    || fail "service vault in docker-compose.yml must not declare an image"
+[[ "$(service_image "$REPO/docker-compose.prod.yml" vault)" = 'ghcr.io/cytechlabs/praxis-openbao:${PRAXIS_VERSION:-latest}' ]] \
+    || fail "service vault in docker-compose.prod.yml must name the released runtime"
+log "targets: db=$TARGET_POSTGRES_IMAGE db_backup=$TARGET_BACKUP_IMAGE vault=$TARGET_OPENBAO_IMAGE caddy=$TARGET_CADDY_IMAGE"
 
 STAGE="$(mktemp -d -t praxis-svc-smoke-XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -217,8 +276,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# set_pins [db] [vault] [caddy]: the named services run their previous pin; every
-# other service runs what the Compose files in this checkout declare.
+# set_pins [db] [db_backup] [vault] [caddy]: the named services run their previous
+# pin; every other service runs what the Compose files in this checkout declare.
+# The previous secrets container and backup sidecar differ in more than their
+# images: they installed their tools at startup, and the sidecar had no tmpfs.
 set_pins() {
     {
         if [[ $# -eq 0 ]]; then
@@ -228,8 +289,22 @@ set_pins() {
             for svc in "$@"; do
                 case "$svc" in
                     db)    echo "  db: {image: \"$PREVIOUS_POSTGRES_IMAGE\"}" ;;
-                    vault) echo "  vault: {image: \"$PREVIOUS_OPENBAO_IMAGE\"}" ;;
+                    vault)
+                        echo "  vault:"
+                        echo "    image: \"$PREVIOUS_OPENBAO_IMAGE\""
+                        echo "    command: [\"sh\", \"-c\", \"apk add --no-cache jq openssl && ls -la /vault/scripts && chmod +x /vault/scripts/*.sh && sh /vault/scripts/startup.sh\"]"
+                        ;;
                     caddy) echo "  caddy: {image: \"$PREVIOUS_CADDY_IMAGE\"}" ;;
+                    db_backup)
+                        echo "  db_backup:"
+                        echo "    image: \"$PREVIOUS_BACKUP_IMAGE\""
+                        echo "    tmpfs: !reset []"
+                        echo "    entrypoint:"
+                        echo "      - /bin/sh"
+                        echo "      - -c"
+                        echo "      - \"apk add --no-cache bash postgresql15-client && crontab -l | { cat; echo '0 2 * * * /scripts/backup.sh'; } | crontab - && crond -f\""
+                        ;;
+                    *)     fail "no previous pin for service $svc" ;;
                 esac
             done
         fi
@@ -263,6 +338,12 @@ stage_tree() {
         BUILT_IMAGES+=("$FRONTEND_IMAGE")
     fi
 
+    if [[ -z "${OPENBAO_RUNTIME_IMAGE:-}" ]]; then
+        OPENBAO_RUNTIME_IMAGE="${BASE}-openbao:local"
+        docker build -q -f "$STAGE/vault/Dockerfile.openbao-runtime" -t "$OPENBAO_RUNTIME_IMAGE" "$STAGE/vault" >/dev/null
+        BUILT_IMAGES+=("$OPENBAO_RUNTIME_IMAGE")
+    fi
+
     cat > "$STAGE/isolation.yml" <<EOF
 services:
   backend:
@@ -275,6 +356,7 @@ services:
   frontend:
     image: "$FRONTEND_IMAGE"
   vault:
+    image: "$OPENBAO_RUNTIME_IMAGE"
     volumes: !override
       - vault_config_src:/vault/config
       - vault_scripts_src:/vault/scripts
@@ -399,7 +481,8 @@ down() {
 
 # ---------------------------------------------------------------- probes
 
-psql_db() { compose exec -T db sh -c 'psql -X -v ON_ERROR_STOP=1 -U postgres -d praxis -qtA' ; }
+# psql_db [DATABASE]: run the SQL on stdin, in the application database by default.
+psql_db() { compose exec -T db sh -c 'psql -X -v ON_ERROR_STOP=1 -U postgres -d "$1" -qtA' sh "${1:-praxis}"; }
 sql() { printf '%s\n' "$1" | psql_db; }
 
 web() {
@@ -479,7 +562,7 @@ bao_identity() {
 }
 
 db_fingerprint() {
-    psql_db <<'EOF'
+    psql_db "${1:-praxis}" <<'EOF'
 SELECT 'items', count(*), md5(string_agg(id || '|' || code || '|' || doc::text || '|' || name || '|' || amount, ',' ORDER BY id)) FROM upgrade_probe.items;
 SELECT 'credentials', count(*), md5(string_agg(c::text, ',' ORDER BY c.id)) FROM public.credentials c;
 SELECT 'users', count(*), md5(string_agg(u.id || '|' || u.username || '|' || u.email || '|' || u.hashed_password, ',' ORDER BY u.id)) FROM public."user" u;
@@ -576,16 +659,66 @@ check_services() {
 wait_sidecar() {
     local _t
     for _t in $(seq 1 90); do
-        compose exec -T db_backup sh -c 'command -v bash && command -v pg_dump && pgrep crond' >/dev/null 2>&1 && return 0
+        compose exec -T db_backup sh -c 'command -v bash && command -v pg_dump && pgrep crond && crontab -l | grep -qF "0 2 * * * /scripts/backup.sh"' >/dev/null 2>&1 && return 0
         sleep 2
     done
-    fail "db_backup sidecar never installed its tools"
+    fail "db_backup sidecar never became ready with its tools and nightly schedule"
 }
 
-# verify LABEL DB_IMAGE VAULT_IMAGE CADDY_IMAGE
+# check_runtime BASE: under the target pin the secrets container runs the built
+# runtime, which carries its tools and installs nothing at startup.
+check_runtime() {
+    local id got
+    [[ "$1" = "$TARGET_OPENBAO_IMAGE" ]] || return 0
+    id=$(compose ps -q vault)
+    got=$(docker inspect "$id" --format '{{.Config.Image}}')
+    [[ "$got" = "$OPENBAO_RUNTIME_IMAGE" ]] || fail "vault runs $got, wanted $OPENBAO_RUNTIME_IMAGE"
+    compose exec -T vault sh -c 'command -v jq && command -v openssl' >/dev/null || fail "the runtime lacks jq or openssl"
+    got=$(docker inspect "$id" --format '{{json .Config.Cmd}}')
+    [[ "$got" != *"apk "* ]] || fail "the target secrets container installs packages at startup"
+    log "  secrets runtime: built from $1, no startup install"
+}
+
+# check_sidecar IMAGE: the running sidecar is that image. The target sidecar's
+# client is the database image's own; the previous one is whatever the same major
+# version its startup install resolved to.
+check_sidecar() {
+    local id got client
+    wait_sidecar
+    id=$(compose ps -q db_backup)
+    got=$(docker inspect "$id" --format '{{.Config.Image}}')
+    [[ "$got" = "$1" ]] || fail "db_backup runs $got, wanted $1"
+    client=$(compose exec -T db_backup pg_dump --version | tr -d '\r' | awk '{print $3}')
+    if [[ "$1" = "$TARGET_BACKUP_IMAGE" ]]; then
+        [[ "$client" = "$(tag_version "$1")" ]] || fail "target sidecar has pg_dump $client"
+    else
+        [[ "$client" = 15.* ]] || fail "previous sidecar has pg_dump $client"
+    fi
+    log "  backup sidecar: $got, pg_dump $client"
+}
+
+# Dump through the sidecar's shipped script, restore that very dump with the
+# sidecar's own pg_restore into an empty database, and compare the content.
+backup_roundtrip() {
+    local out dump want got
+    want=$(db_fingerprint)
+    out=$(compose exec -T db_backup bash /scripts/backup.sh 2>/dev/null) || fail "backup sidecar dump failed"
+    dump=$(tr -d '\r' <<<"$out" | sed -n 's/^Backup completed: //p')
+    [[ "$dump" = /backups/*.dump ]] || fail "the backup script reported no dump: $out"
+    sql "DROP DATABASE IF EXISTS restore_probe" >/dev/null
+    sql "CREATE DATABASE restore_probe TEMPLATE template0" >/dev/null
+    compose exec -T db_backup sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error -h db -U "$POSTGRES_USER" -d restore_probe "$1"' sh "$dump" \
+        >"$STAGE/pg_restore.log" 2>&1 || { tail -20 "$STAGE/pg_restore.log" >&2; fail "restoring $dump failed"; }
+    got=$(db_fingerprint restore_probe)
+    [[ "$got" = "$want" ]] || { diff <(echo "$want") <(echo "$got") >&2; fail "restored dump differs from its source"; }
+    sql "DROP DATABASE restore_probe" >/dev/null
+    log "  ok: sidecar dump restored into an empty database with matching content"
+}
+
+# verify LABEL DB_IMAGE BACKUP_IMAGE VAULT_IMAGE CADDY_IMAGE
 verify() {
     local label="$1" want_db want_bao want_caddy got
-    want_db=$(tag_version "$2"); want_bao=$(tag_version "$3"); want_caddy=$(tag_version "$4")
+    want_db=$(tag_version "$2"); want_bao=$(tag_version "$4"); want_caddy=$(tag_version "$5")
     log "verify: $label"
     wait_ingress
     check_services
@@ -606,8 +739,9 @@ verify() {
     broker_tls_ok
     fetch_caddy_root "$STAGE/caddy-root.now"
     cmp -s "$STAGE/caddy-root.now" "$STAGE/caddy-root.crt" || fail "caddy internal CA changed"
-    wait_sidecar
-    compose exec -T db_backup bash /scripts/backup.sh >/dev/null 2>&1 || fail "backup sidecar dump failed"
+    check_runtime "$4"
+    check_sidecar "$3"
+    backup_roundtrip
     log "  ok: ingress, TLS chain, login, app and direct secrets, identity, data, broker TLS, nightly dump path"
 }
 
@@ -752,7 +886,7 @@ assert_post_writes_present() {
 verify_upgraded_with_writes() {
     local base="$BASE_FINGERPRINT"
     BASE_FINGERPRINT="$POST_FINGERPRINT"
-    verify "$1" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "$1" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
     assert_post_writes_present
     BASE_FINGERPRINT="$base"
 }
@@ -790,6 +924,24 @@ check_interrupted_restores() {
     log "  ok: interrupted create, preservation, overwrite, and put-back all kept the live content recoverable"
 }
 
+# A restore that cannot get one of its images has to refuse while the target is
+# still whole: same containers, same volumes.
+check_restore_preflight() {
+    local states volumes out
+    states=$(container_states); volumes=$(run_volumes)
+    printf 'services:\n  vault: {image: "%s-absent-image:none"}\n' "$BASE" > "$STAGE/absent.yml"
+    if out=$(bash "$STAGE/scripts/restore-bundle.sh" --bundle "$BUNDLE" -p "$P" --env-file "$STAGE/.env" --yes \
+        -f "$STAGE/docker-compose.yml" -f "$STAGE/docker-compose.prod.yml" \
+        -f "$STAGE/isolation.yml" -f "$STAGE/pins.yml" -f "$STAGE/absent.yml" 2>&1); then
+        fail "restore accepted a configuration with a missing image"
+    fi
+    grep -qF "not on this host; nothing was changed" <<<"$out" || fail "restore failed for another reason: $out"
+    grep -qF "${BASE}-absent-image:none" <<<"$out" || fail "restore did not name the missing image: $out"
+    [[ "$(container_states)" = "$states" ]] || fail "the refused restore touched containers"
+    [[ "$(run_volumes)" = "$volumes" ]] || fail "the refused restore changed the volumes"
+    log "  ok: restore refused a missing image before changing the running target"
+}
+
 # ---------------------------------------------------------------- stack
 
 check_byo_tls() {
@@ -822,12 +974,12 @@ scenario_stack() {
     check_empty_volume_refusal
     P="${BASE}-stack"; PROJECTS+=("$P")
     log "=== stack: previous pins on empty volumes"
-    set_pins db vault caddy
+    set_pins db db_backup vault caddy
     seed_vault_sources
     up
     seed
     assert_schema_needs_no_reindex
-    verify "previous stack" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "previous stack" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
     check_byo_tls "previous Caddy"
 
     log "=== pre-upgrade backup bundle and the guide's volume snapshot"
@@ -849,21 +1001,31 @@ scenario_stack() {
         >/dev/null 2>&1 || fail "target Caddy rejects the shipped Caddyfile"
 
     log "=== service by service: db"
-    set_pins vault caddy
+    set_pins db_backup vault caddy
     up --no-deps db
     wait_ingress
     reindex_after_db_upgrade
-    verify "db upgraded" "$TARGET_POSTGRES_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "db upgraded, previous sidecar" "$TARGET_POSTGRES_IMAGE" "$PREVIOUS_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+
+    log "=== service by service: db_backup"
+    set_pins vault caddy
+    local dumps
+    dumps=$(compose exec -T db_backup sh -c 'sha256sum /backups/*.dump')
+    up --no-deps db_backup
+    verify "db and sidecar upgraded" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    compose exec -T db_backup sh -c 'sha256sum -c -s' <<<"$dumps" \
+        || fail "dumps written by the previous sidecar did not survive its replacement"
+    log "  ok: dumps from the previous sidecar are unchanged under the target sidecar"
 
     log "=== service by service: vault"
     set_pins caddy
     up --no-deps vault
-    verify "db and vault upgraded" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "db, sidecar, and vault upgraded" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
 
     log "=== service by service: caddy"
     set_pins
     up --no-deps caddy
-    verify "all three upgraded" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "all services upgraded" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
 
     log "=== normal combined entry point, then a full recreate"
     before=$(container_ids)
@@ -871,7 +1033,7 @@ scenario_stack() {
     [[ "$(container_ids)" = "$before" ]] || fail "a plain up -d recreated containers after the stepwise upgrade"
     down
     up
-    verify "target stack after down/up" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "target stack after down/up" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
     check_byo_tls "target Caddy"
     compose exec -T -e PRAXIS_TLS_MODE=acme -e PRAXIS_ACME_EMAIL=ops@example.com caddy \
         caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 \
@@ -886,15 +1048,18 @@ scenario_stack() {
     bao_in 'VAULT_TOKEN=$(cat /vault/data/backend-token) bao kv put praxis/smoke-post v=1 >/dev/null'
     POST_FINGERPRINT=$(db_fingerprint)
 
+    log "=== bundle restore preflight against the running upgraded stack"
+    check_restore_preflight
+
     log "=== interrupted snapshot and restore runs on the upgraded stack"
     check_interrupted_restores "$good"
 
     log "=== rollback: restore the snapshot, then start the previous pins"
     out=$(volume_snapshot restore "$good" 2>&1) || fail "rollback restore failed: $out"
     kept=$(snapshot_name "$out" "Previous live content preserved in")
-    set_pins db vault caddy
+    set_pins db db_backup vault caddy
     up
-    verify "restored previous stack" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "restored previous stack" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
     [[ "$(sql "SELECT to_regclass('upgrade_probe.post_upgrade') IS NULL")" = "t" ]] || fail "post-upgrade table survived the restore"
     bao_in '! VAULT_TOKEN=$(cat /vault/data/backend-token) bao kv get praxis/smoke-post >/dev/null 2>&1' \
         || fail "post-upgrade secret survived the restore"
@@ -908,25 +1073,42 @@ scenario_stack() {
     up
     verify_upgraded_with_writes "preserved upgraded state"
     volume_snapshot restore "$good" >/dev/null || fail "second rollback restore failed"
-    set_pins db vault caddy
+    set_pins db db_backup vault caddy
     up
-    verify "restored previous stack again" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "restored previous stack again" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
 
-    log "=== combined upgrade: all three at once through the normal entry point"
+    log "=== combined upgrade: everything at once through the normal entry point"
     set_pins
     up
     wait_ingress
     reindex_after_db_upgrade
-    verify "combined upgrade" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "combined upgrade" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
 
     log "=== observation: in-place image downgrade on upgraded volumes (not the documented rollback)"
-    set_pins db vault caddy
+    set_pins db db_backup vault caddy
     up
-    verify "in-place downgrade" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
+    verify "in-place downgrade" "$PREVIOUS_POSTGRES_IMAGE" "$PREVIOUS_BACKUP_IMAGE" "$PREVIOUS_OPENBAO_IMAGE" "$PREVIOUS_CADDY_IMAGE"
     down -v
 
-    restore_bundle "previous" db vault caddy
+    restore_bundle "previous" db db_backup vault caddy
     restore_bundle "target"
+}
+
+# What the restore script itself left running, before any later `up`: every
+# service of the target's profile set, and the proxy only when it is configured.
+assert_restored_set() {
+    local expect_proxy="$1" line service state count=0 caddy=0
+    while read -r service state; do
+        count=$((count + 1))
+        [[ "$state" = running ]] || fail "straight after restore, $service is $state"
+        [[ "$service" != caddy ]] || caddy=1
+    done < <(compose ps -a --format '{{.Service}} {{.State}}')
+    if [[ "$expect_proxy" = 1 ]]; then
+        [[ "$caddy" = 1 && "$count" -eq 8 ]] || fail "a proxy-enabled restore left $count services (caddy: $caddy), expected 8 with caddy"
+    else
+        [[ "$caddy" = 0 && "$count" -eq 7 ]] || fail "a bundled-only restore left $count services (caddy: $caddy), expected 7 without caddy"
+    fi
+    log "  straight after restore, before any up: $count services running, proxy $([[ $caddy = 1 ]] && echo present || echo absent)"
 }
 
 # The documented restore tool, applied to the pre-upgrade bundle.
@@ -936,10 +1118,17 @@ restore_bundle() {
     log "=== restore the pre-upgrade bundle into a fresh project under the $label pins"
     set_pins "$@"
     precreate_vault_sources "$P"
-    bash "$STAGE/scripts/restore-bundle.sh" --bundle "$BUNDLE" -p "$P" --env-file "$STAGE/.env" --yes \
+    # The previous-pin restore is a bundled-only target and the target-pin
+    # restore is a proxy-enabled one, both fresh, so each shape is restored
+    # and looked at before anything else can start a missing service.
+    local profiles=bundled expect_proxy=0
+    if [[ $# -eq 0 ]]; then profiles=bundled,proxy; expect_proxy=1; fi
+    sed "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$profiles/" "$STAGE/.env" > "$STAGE/restore.env"
+    bash "$STAGE/scripts/restore-bundle.sh" --bundle "$BUNDLE" -p "$P" --env-file "$STAGE/restore.env" --yes \
         -f "$STAGE/docker-compose.yml" -f "$STAGE/docker-compose.prod.yml" \
         -f "$STAGE/isolation.yml" -f "$STAGE/pins.yml" > "$STAGE/restore.log" 2>&1 \
         || { tail -40 "$STAGE/restore.log" >&2; fail "bundle restore failed under $label pins"; }
+    assert_restored_set "$expect_proxy"
     up
     # A bundle does not carry caddy_data, so a fresh project has a new internal CA.
     fetch_caddy_root "$STAGE/caddy-root.crt"
@@ -949,6 +1138,8 @@ restore_bundle() {
     [[ "$(bao_identity)" = "$BASE_IDENTITY" ]] || fail "OpenBao identity differs after bundle restore"
     [[ "$(db_fingerprint)" = "$BASE_FINGERPRINT" ]] || fail "database content differs after bundle restore"
     db_integrity
+    if [[ $# -eq 0 ]]; then check_sidecar "$TARGET_BACKUP_IMAGE"; else check_sidecar "$PREVIOUS_BACKUP_IMAGE"; fi
+    backup_roundtrip
     log "  ok: bundle restore under $label pins: $(sql 'SHOW server_version'), $(bao_in 'bao version' | cut -d' ' -f1,2)"
     down -v
 }
@@ -1001,10 +1192,10 @@ scenario_clean() {
     up
     seed
     assert_schema_needs_no_reindex
-    verify "clean install" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "clean install" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
     down
     up
-    verify "clean install after down/up" "$TARGET_POSTGRES_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
+    verify "clean install after down/up" "$TARGET_POSTGRES_IMAGE" "$TARGET_BACKUP_IMAGE" "$TARGET_OPENBAO_IMAGE" "$TARGET_CADDY_IMAGE"
     down -v
 }
 
@@ -1130,8 +1321,8 @@ EOF
 
 # ---------------------------------------------------------------- main
 
-log "previous: $PREVIOUS_POSTGRES_IMAGE $PREVIOUS_OPENBAO_IMAGE $PREVIOUS_CADDY_IMAGE"
-log "target:   $TARGET_POSTGRES_IMAGE $TARGET_OPENBAO_IMAGE $TARGET_CADDY_IMAGE"
+log "previous: $PREVIOUS_POSTGRES_IMAGE $PREVIOUS_BACKUP_IMAGE $PREVIOUS_OPENBAO_IMAGE $PREVIOUS_CADDY_IMAGE"
+log "target:   $TARGET_POSTGRES_IMAGE $TARGET_BACKUP_IMAGE $TARGET_OPENBAO_IMAGE $TARGET_CADDY_IMAGE"
 stage_tree
 for scenario in $SCENARIOS; do
     "scenario_$scenario"

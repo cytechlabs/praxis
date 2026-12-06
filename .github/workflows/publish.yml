@@ -1,10 +1,10 @@
 # Whole-product release pipeline.
 #
-# Builds the production backend and frontend images once, gates them, then
-# promotes those exact image artifacts to GHCR as two packages, generates a
-# CycloneDX SBOM from each published digest, attests build provenance and the
-# SBOM with keyless GitHub OIDC, and attaches a generated release index to the
-# GitHub Release.
+# Builds the production backend, frontend, and bundled OpenBao runtime images
+# once, gates them, then promotes those exact image artifacts to GHCR as three
+# packages, generates a CycloneDX SBOM from each published digest, attests build
+# provenance and the SBOM with keyless GitHub OIDC, and attaches a generated
+# release index to the GitHub Release.
 #
 # Two entry points:
 #
@@ -30,8 +30,8 @@
 # workflow requires that release to exist and consumes its published checksum
 # manifest, because the index it publishes is the whole-product release record.
 #
-# The package names `praxis-backend` and `praxis-frontend` are the public
-# contract. Renaming them breaks every deployment that pins them.
+# The package names `praxis-backend`, `praxis-frontend`, and `praxis-openbao`
+# are the public contract. Renaming them breaks every deployment that pins them.
 #
 # Operator guide: docs/maintainers/ghcr-release-operations.md.
 
@@ -67,6 +67,7 @@ env:
   OWNER: cytechlabs
   BACKEND_PACKAGE: praxis-backend
   FRONTEND_PACKAGE: praxis-frontend
+  OPENBAO_PACKAGE: praxis-openbao
   # Pinning the scanner pins the SBOM generator. The spec version below is what
   # this Trivy release emits; build_release_index.py asserts it, so a generator
   # change fails the release instead of quietly altering what the release
@@ -313,6 +314,23 @@ jobs:
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}
 
+      # The bundled secrets runtime. Its base is pinned by digest in the
+      # Dockerfile; the packages added on top are whatever the base's Alpine
+      # release serves at this build, which is why the archive below is what is
+      # scanned, described, and promoted.
+      - name: Build OpenBao runtime
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: ./vault
+          file: ./vault/Dockerfile.openbao-runtime
+          push: false
+          load: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.verify.outputs.commit }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}
+
       # Archive first, then gate the archive. The tar is what the publish job
       # loads and pushes, so scanning it is the strongest available statement
       # that the published bytes are the gated bytes.
@@ -326,7 +344,61 @@ jobs:
             "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}"
           docker save --output images/frontend.tar \
             "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}"
+          docker save --output images/openbao.tar \
+            "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}"
           ls -la images
+
+          # Evidence that ties every scan below to the exact bytes it covered.
+          mkdir -p scan-evidence
+          (cd images && sha256sum backend.tar frontend.tar openbao.tar) \
+            > "scan-evidence/archives-${VERSION}.sha256"
+          for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
+            printf '%s %s\n' "$package" \
+              "$(docker image inspect --format '{{.Id}}' "${REGISTRY}/${OWNER}/${package}:${VERSION}")"
+          done > "scan-evidence/image-ids-${VERSION}.txt"
+          echo "scanner: trivy ${TRIVY_VERSION}" > "scan-evidence/scanner-${VERSION}.txt"
+          cat "scan-evidence/archives-${VERSION}.sha256" "scan-evidence/image-ids-${VERSION}.txt"
+
+      # Persistent reporting beside the CRITICAL gate. Every HIGH and CRITICAL
+      # finding is recorded per image, unfixed ones included, and never fails
+      # the build: the gate below is what blocks. Dispositioning a finding is
+      # the maintainer's decision, so nothing here suppresses one.
+
+      - name: Trivy report (backend archive) - HIGH and CRITICAL, including unfixed
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          input: images/backend.tar
+          format: json
+          output: scan-evidence/trivy-report-backend-${{ needs.verify.outputs.version }}.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
+
+      - name: Trivy report (frontend archive) - HIGH and CRITICAL, including unfixed
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          input: images/frontend.tar
+          format: json
+          output: scan-evidence/trivy-report-frontend-${{ needs.verify.outputs.version }}.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
+
+      - name: Trivy report (OpenBao runtime archive) - HIGH and CRITICAL, including unfixed
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          input: images/openbao.tar
+          format: json
+          output: scan-evidence/trivy-report-openbao-${{ needs.verify.outputs.version }}.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
 
       - name: Trivy gate (backend archive) - fail on CRITICAL
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -334,6 +406,7 @@ jobs:
           version: ${{ env.TRIVY_VERSION }}
           input: images/backend.tar
           format: table
+          output: scan-evidence/trivy-gate-backend-${{ needs.verify.outputs.version }}.txt
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
@@ -345,10 +418,50 @@ jobs:
           version: ${{ env.TRIVY_VERSION }}
           input: images/frontend.tar
           format: table
+          output: scan-evidence/trivy-gate-frontend-${{ needs.verify.outputs.version }}.txt
           severity: CRITICAL
           exit-code: '1'
           ignore-unfixed: true
           vuln-type: os,library
+
+      - name: Trivy gate (OpenBao runtime archive) - fail on CRITICAL
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          input: images/openbao.tar
+          format: table
+          output: scan-evidence/trivy-gate-openbao-${{ needs.verify.outputs.version }}.txt
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+
+      - name: Summarize scan evidence
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Container scan evidence (Trivy ${TRIVY_VERSION})"
+            echo
+            echo "| Image | HIGH | CRITICAL | of which unfixed |"
+            echo "| --- | --- | --- | --- |"
+            for report in scan-evidence/trivy-report-*.json; do
+              jq -r --arg name "$(basename "$report" .json)" '
+                [.Results[]?.Vulnerabilities[]?] as $v
+                | "| \($name) | \([$v[] | select(.Severity == "HIGH")] | length)"
+                + " | \([$v[] | select(.Severity == "CRITICAL")] | length)"
+                + " | \([$v[] | select((.FixedVersion // "") == "")] | length) |"' "$report"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-scan-evidence-${{ needs.verify.outputs.version }}
+          path: scan-evidence/
+          if-no-files-found: error
+          retention-days: 90
 
       # Described by image reference rather than by archive path: an SBOM whose
       # primary component is a runner path names nothing a consumer can check.
@@ -368,6 +481,14 @@ jobs:
           image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}:${{ needs.verify.outputs.version }}
           format: cyclonedx
           output: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+
+      - name: SBOM (openbao)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}:${{ needs.verify.outputs.version }}
+          format: cyclonedx
+          output: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
 
       - name: Assemble validation release index
         env:
@@ -392,11 +513,14 @@ jobs:
             --image-sbom "${BACKEND_PACKAGE}=sbom-backend-${VERSION}.cdx.json" \
             --image-ref "${FRONTEND_PACKAGE}=${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}" \
             --image-sbom "${FRONTEND_PACKAGE}=sbom-frontend-${VERSION}.cdx.json" \
+            --image-ref "${OPENBAO_PACKAGE}=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}" \
+            --image-sbom "${OPENBAO_PACKAGE}=sbom-openbao-${VERSION}.cdx.json" \
             --agent-tag "agent-v${BASE_VERSION}" \
             --agent-version "v${BASE_VERSION}" \
             --gate 'source verification|passed|Backend migrations and tests plus frontend lint and type check ran against this commit.' \
             --gate 'release readiness|passed|Package metadata across the repository matches the release version.' \
             --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived images.' \
+            --report "container scan evidence, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --out-json release-index.json \
             --out-markdown release-index.md
           cat release-index.md
@@ -407,6 +531,7 @@ jobs:
           path: |
             sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
             sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
             release-index.json
             release-index.md
           if-no-files-found: error
@@ -422,6 +547,7 @@ jobs:
           path: |
             images/backend.tar
             images/frontend.tar
+            images/openbao.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -497,7 +623,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/check-release-absence.sh release "${{ github.repository }}" "$TAG"
-          for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE"; do
+          for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do
             scripts/check-release-absence.sh image "${REGISTRY}/${OWNER}/${package}:${VERSION}"
           done
 
@@ -542,10 +668,12 @@ jobs:
           set -euo pipefail
           docker load --input images/backend.tar
           docker load --input images/frontend.tar
+          docker load --input images/openbao.tar
           # Refuse to continue unless the archives carried the exact references
           # the gate accepted.
           docker image inspect "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}:${VERSION}" >/dev/null
           docker image inspect "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}:${VERSION}" >/dev/null
+          docker image inspect "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}:${VERSION}" >/dev/null
 
       # The promotion helper reserves its stdout for the validated digest and
       # sends push progress to stderr, so the captured value cannot pick up the
@@ -562,11 +690,14 @@ jobs:
             "${REGISTRY}/${OWNER}/${BACKEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
           frontend_digest="$(scripts/promote-release-images.sh \
             "${REGISTRY}/${OWNER}/${FRONTEND_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
+          openbao_digest="$(scripts/promote-release-images.sh \
+            "${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}" "$VERSION" "$IS_STABLE" "$MAJOR_MINOR")"
           {
             echo "backend_digest=$backend_digest"
             echo "frontend_digest=$frontend_digest"
+            echo "openbao_digest=$openbao_digest"
           } >> "$GITHUB_OUTPUT"
-          echo "backend=$backend_digest frontend=$frontend_digest"
+          echo "backend=$backend_digest frontend=$frontend_digest openbao=$openbao_digest"
 
       # Generated from the digests that were just published, so each SBOM names
       # exactly the bytes a consumer pulls. build_release_index.py rejects an
@@ -586,6 +717,14 @@ jobs:
           image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.FRONTEND_PACKAGE }}@${{ steps.promote.outputs.frontend_digest }}
           format: cyclonedx
           output: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+
+      - name: SBOM (openbao)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}@${{ steps.promote.outputs.openbao_digest }}
+          format: cyclonedx
+          output: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
 
       # Keyless attestations: the signing identity is this workflow, proven
       # through GitHub OIDC and recorded in a public transparency log. There is
@@ -610,6 +749,13 @@ jobs:
           subject-digest: ${{ steps.promote.outputs.frontend_digest }}
           push-to-registry: true
 
+      - name: Attest openbao provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
+          subject-digest: ${{ steps.promote.outputs.openbao_digest }}
+          push-to-registry: true
+
       - name: Attest backend SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
@@ -626,6 +772,14 @@ jobs:
           sbom-path: sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
           push-to-registry: true
 
+      - name: Attest openbao SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.OPENBAO_PACKAGE }}
+          subject-digest: ${{ steps.promote.outputs.openbao_digest }}
+          sbom-path: sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
+          push-to-registry: true
+
       - name: Assemble release index
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -634,6 +788,7 @@ jobs:
           BASE_VERSION: ${{ needs.verify.outputs.base_version }}
           BACKEND_DIGEST: ${{ steps.promote.outputs.backend_digest }}
           FRONTEND_DIGEST: ${{ steps.promote.outputs.frontend_digest }}
+          OPENBAO_DIGEST: ${{ steps.promote.outputs.openbao_digest }}
           IS_STABLE: ${{ needs.verify.outputs.is_stable }}
           MAJOR_MINOR: ${{ needs.verify.outputs.major_minor }}
           AGENT_MANIFEST: ${{ steps.agent.outputs.manifest }}
@@ -665,6 +820,10 @@ jobs:
             --image-digest "${FRONTEND_PACKAGE}=${FRONTEND_DIGEST}" \
             --image-tags "${FRONTEND_PACKAGE}=${tags}" \
             --image-sbom "${FRONTEND_PACKAGE}=sbom-frontend-${VERSION}.cdx.json" \
+            --image-ref "${OPENBAO_PACKAGE}=${REGISTRY}/${OWNER}/${OPENBAO_PACKAGE}@${OPENBAO_DIGEST}" \
+            --image-digest "${OPENBAO_PACKAGE}=${OPENBAO_DIGEST}" \
+            --image-tags "${OPENBAO_PACKAGE}=${tags}" \
+            --image-sbom "${OPENBAO_PACKAGE}=sbom-openbao-${VERSION}.cdx.json" \
             --agent-tag "agent-v${BASE_VERSION}" \
             --agent-version "v${BASE_VERSION}" \
             --agent-checksums "$AGENT_MANIFEST" \
@@ -673,6 +832,7 @@ jobs:
             --gate 'container vulnerability scan|passed|Trivy found no unaccepted CRITICAL findings in the archived images that were promoted.' \
             --gate 'image sbom binding|passed|Each SBOM was generated from, and checked against, the published image digest.' \
             --report "container scan and SBOM reports=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --report "container scan evidence, HIGH and CRITICAL including unfixed=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --out-json release-index.json \
             --out-markdown release-index.md
           cat release-index.md
@@ -688,4 +848,5 @@ jobs:
           files: |
             sbom-backend-${{ needs.verify.outputs.version }}.cdx.json
             sbom-frontend-${{ needs.verify.outputs.version }}.cdx.json
+            sbom-openbao-${{ needs.verify.outputs.version }}.cdx.json
             release-index.json

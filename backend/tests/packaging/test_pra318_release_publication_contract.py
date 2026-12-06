@@ -1,6 +1,6 @@
 """PRA-318: the whole-product publication contract.
 
-The application ships as two GHCR container images plus a release record that
+The application ships as three GHCR container images plus a release record that
 tells a consumer what was published and how to verify it. Almost none of that
 is exercised until a tag is pushed, and by then a mistake is public. These
 tests are the earlier check.
@@ -10,9 +10,10 @@ They cover three things:
 - **A publish path that cannot fire by accident.** The workflow must keep its
   validation jobs read-only, refuse to publish from a fork or a non-tag ref,
   pin every action by commit, and never overwrite a published version.
-- **The public package contract.** Deployments pin ``praxis-backend`` and
-  ``praxis-frontend`` by name and the release record identifies them by
-  digest, so both survive here as assertions rather than conventions.
+- **The public package contract.** Deployments pin ``praxis-backend``,
+  ``praxis-frontend``, and ``praxis-openbao`` by name and the release record
+  identifies them by digest, so all survive here as assertions rather than
+  conventions.
 - **A release index that cannot describe artifacts that were not built.**
   ``build_release_index.py`` is driven with mismatched, stale, and incomplete
   inputs to confirm it fails instead of publishing a plausible-looking record.
@@ -40,6 +41,10 @@ REGISTRY = "ghcr.io"
 OWNER = "cytechlabs"
 BACKEND_PACKAGE = "praxis-backend"
 FRONTEND_PACKAGE = "praxis-frontend"
+OPENBAO_PACKAGE = "praxis-openbao"
+PACKAGES = (BACKEND_PACKAGE, FRONTEND_PACKAGE, OPENBAO_PACKAGE)
+SHORT_NAMES = ("backend", "frontend", "openbao")
+COMPOSE_PROD = REPO_ROOT / "docker-compose.prod.yml"
 
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
@@ -149,22 +154,29 @@ def test_publish_job_runs_no_dockerfile_build():
 def test_only_the_build_job_builds_images():
     """One build per release. Anything else reintroduces the drift above."""
     text = _workflow_text()
-    assert text.count("docker/build-push-action@") == 2
-    assert _job_block("build").count("docker/build-push-action@") == 2
+    assert text.count("docker/build-push-action@") == len(PACKAGES)
+    assert _job_block("build").count("docker/build-push-action@") == len(PACKAGES)
 
 
 def test_gate_scans_the_archive_that_is_promoted():
     """Scanning the archive, rather than a daemon image that merely shares a
     tag with it, is what makes the gate a statement about the promoted bytes."""
     build = _job_block("build")
-    assert "docker save --output images/backend.tar" in build
-    assert "docker save --output images/frontend.tar" in build
-    for archive in ("images/backend.tar", "images/frontend.tar"):
+    publish = _job_block("publish")
+    for name in SHORT_NAMES:
+        archive = f"images/{name}.tar"
+        assert f"docker save --output {archive}" in build, archive
         assert f"input: {archive}" in build, archive
-    # The archives are saved before the gate runs against them.
-    assert build.index("docker save --output") < build.index(
-        "input: images/backend.tar"
-    )
+        assert f"docker load --input {archive}" in publish, archive
+        # Uploaded for the publish job to consume.
+        assert f"\n            {archive}\n" in build, archive
+        # The archive is saved before the gate runs against it.
+        assert build.index(f"docker save --output {archive}") < build.index(
+            f"input: {archive}"
+        )
+    # Every gate blocks on the same posture.
+    assert build.count("severity: CRITICAL") == len(SHORT_NAMES)
+    assert build.count("exit-code: '1'") == len(SHORT_NAMES)
     # And they are the artifact the publish job consumes.
     assert "release-images-${{ needs.verify.outputs.version }}" in build
     assert "release-images-${{ needs.verify.outputs.version }}" in _job_block("publish")
@@ -175,7 +187,7 @@ def test_promoted_images_are_the_gated_references():
     publish job refuses to continue if it does not."""
     publish = _job_block("publish")
     assert "docker image inspect" in publish
-    for package in ("BACKEND_PACKAGE", "FRONTEND_PACKAGE"):
+    for package in ("BACKEND_PACKAGE", "FRONTEND_PACKAGE", "OPENBAO_PACKAGE"):
         assert (
             '${REGISTRY}/${OWNER}/${%s}:${VERSION}" >/dev/null' % package in publish
         ), package
@@ -185,7 +197,7 @@ def test_digests_sbom_and_attestations_derive_from_the_promotion():
     """Everything recorded about a published image traces back to the digest
     the promotion produced, not to a tag that could be repointed."""
     publish = _job_block("publish")
-    for step in ("backend", "frontend"):
+    for step in SHORT_NAMES:
         digest = f"steps.promote.outputs.{step}_digest"
         # SBOM scanned by digest.
         assert (
@@ -357,8 +369,48 @@ def test_published_package_names_are_the_documented_public_ones():
     text = _workflow_text()
     assert f"BACKEND_PACKAGE: {BACKEND_PACKAGE}" in text
     assert f"FRONTEND_PACKAGE: {FRONTEND_PACKAGE}" in text
+    assert f"OPENBAO_PACKAGE: {OPENBAO_PACKAGE}" in text
     assert f"REGISTRY: {REGISTRY}" in text
     assert f"OWNER: {OWNER}" in text
+
+
+def test_production_deployment_pulls_the_published_packages():
+    """Every first-party image the release overlay names is one that ships."""
+    named = set(
+        re.findall(
+            rf"image: {REGISTRY}/{OWNER}/([a-z-]+):\$\{{PRAXIS_VERSION:-latest\}}",
+            COMPOSE_PROD.read_text(encoding="utf-8"),
+        )
+    )
+    assert named == set(PACKAGES)
+
+
+def test_every_image_is_described_and_gated_in_a_dry_run():
+    """The read-only run must exercise the runtime exactly like the other
+    images: built, archived, scanned, described by an SBOM, and indexed."""
+    build = _job_block("build")
+    for name in SHORT_NAMES:
+        package = f"{name.upper()}_PACKAGE"
+        assert f"output: sbom-{name}-" in build, name
+        assert f'--image-ref "${{{package}}}=' in build, name
+        assert f'--image-sbom "${{{package}}}=sbom-{name}-' in build, name
+    assert "file: ./vault/Dockerfile.openbao-runtime" in build
+
+
+def test_publish_job_checks_promotes_and_releases_every_image():
+    publish = _job_block("publish")
+    assert (
+        'for package in "$BACKEND_PACKAGE" "$FRONTEND_PACKAGE" "$OPENBAO_PACKAGE"; do'
+        in publish
+    )
+    assert publish.count("scripts/promote-release-images.sh") == len(PACKAGES)
+    released = publish.split("files: |", 1)[1]
+    for name in SHORT_NAMES:
+        package = f"{name.upper()}_PACKAGE"
+        assert f'echo "{name}_digest=${name}_digest"' in publish, name
+        assert f'--image-digest "${{{package}}}=' in publish, name
+        assert f'--image-tags "${{{package}}}=' in publish, name
+        assert f"sbom-{name}-" in released, name
 
 
 def test_moving_tags_are_limited_to_stable_releases():
@@ -376,7 +428,7 @@ def test_sboms_are_generated_from_the_published_digest():
     """A tag can be repointed between the push and the scan; a digest cannot.
     The published SBOM has to describe the bytes that were pushed."""
     publish = _job_block("publish")
-    for step in ("backend", "frontend"):
+    for step in SHORT_NAMES:
         expected = (
             "image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/"
             "${{ env.%s_PACKAGE }}@${{ steps.promote.outputs.%s_digest }}"
@@ -385,10 +437,10 @@ def test_sboms_are_generated_from_the_published_digest():
         assert expected in publish, step
 
 
-def test_publish_job_attests_provenance_and_sbom_for_both_images():
+def test_publish_job_attests_provenance_and_sbom_for_every_image():
     publish = _job_block("publish")
-    assert publish.count("actions/attest@") == 4
-    assert publish.count("push-to-registry: true") == 4
+    assert publish.count("actions/attest@") == 2 * len(PACKAGES)
+    assert publish.count("push-to-registry: true") == 2 * len(PACKAGES)
 
 
 def test_attestations_use_one_maintained_action_in_both_modes():
@@ -399,7 +451,7 @@ def test_attestations_use_one_maintained_action_in_both_modes():
     assert "actions/attest-sbom@" not in text
     assert "actions/attest-build-provenance@" not in text
 
-    for step in ("backend", "frontend"):
+    for step in SHORT_NAMES:
         provenance = text.split(f"Attest {step} provenance", 1)[1].split("- name:", 1)[
             0
         ]
@@ -517,10 +569,6 @@ def _publish_args(
 ) -> list:
     """The minimum a publish run must supply. Publishing requires the agent
     release manifest, so it is part of the baseline rather than an extra."""
-    backend_ref = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}@{digest}"
-    frontend_ref = f"{REGISTRY}/{OWNER}/{FRONTEND_PACKAGE}@{digest}"
-    backend_sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(backend_ref))
-    frontend_sbom = _write_sbom(tmp_path, "sbom-frontend.cdx.json", _sbom(frontend_ref))
     args = [
         "--mode",
         "publish",
@@ -532,23 +580,20 @@ def _publish_args(
         COMMIT,
         "--attestations",
         "provenance,sbom",
-        "--image-ref",
-        f"{BACKEND_PACKAGE}={backend_ref}",
-        "--image-digest",
-        f"{BACKEND_PACKAGE}={digest}",
-        "--image-tags",
-        f"{BACKEND_PACKAGE}={version},latest",
-        "--image-sbom",
-        f"{BACKEND_PACKAGE}={backend_sbom}",
-        "--image-ref",
-        f"{FRONTEND_PACKAGE}={frontend_ref}",
-        "--image-digest",
-        f"{FRONTEND_PACKAGE}={digest}",
-        "--image-tags",
-        f"{FRONTEND_PACKAGE}={version},latest",
-        "--image-sbom",
-        f"{FRONTEND_PACKAGE}={frontend_sbom}",
     ]
+    for name, package in zip(SHORT_NAMES, PACKAGES):
+        reference = f"{REGISTRY}/{OWNER}/{package}@{digest}"
+        sbom = _write_sbom(tmp_path, f"sbom-{name}.cdx.json", _sbom(reference))
+        args += [
+            "--image-ref",
+            f"{package}={reference}",
+            "--image-digest",
+            f"{package}={digest}",
+            "--image-tags",
+            f"{package}={version},latest",
+            "--image-sbom",
+            f"{package}={sbom}",
+        ]
     if agent:
         base_version = version.split("-")[0]
         args += [
@@ -592,7 +637,7 @@ def test_index_records_published_images_by_digest(tmp_path):
     images = {
         c["name"]: c for c in index["components"] if c["kind"] == "container-image"
     }
-    assert set(images) == {BACKEND_PACKAGE, FRONTEND_PACKAGE}
+    assert set(images) == set(PACKAGES)
     for image in images.values():
         assert image["digest"] == DIGEST
         assert image["pull_by_digest"] == f"{image['repository']}@{DIGEST}"
@@ -687,6 +732,39 @@ def test_index_rejects_an_image_with_no_sbom_at_all(tmp_path):
     assert "every published image ships an SBOM" in result.stderr
 
 
+def _without_image(args: list, package: str) -> list:
+    kept = list(args)
+    for index in range(len(kept) - 1, 0, -1):
+        if kept[index].startswith(f"{package}=") and kept[index - 1].startswith(
+            "--image-"
+        ):
+            del kept[index - 1 : index + 1]
+    return kept
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_index_rejects_a_release_that_omits_a_product_image(tmp_path, package):
+    result = _run_index(tmp_path, *_without_image(_publish_args(tmp_path), package))
+    assert result.returncode != 0
+    assert f"no --image-ref for {package}" in result.stderr
+    assert not (tmp_path / "release-index.json").exists()
+
+
+def _validation_images(tmp_path: Path, version: str = "1.0.0") -> list:
+    """``--image-ref`` and ``--image-sbom`` for every image of a dry run."""
+    args = []
+    for name, package in zip(SHORT_NAMES, PACKAGES):
+        reference = f"{REGISTRY}/{OWNER}/{package}:{version}"
+        sbom = _write_sbom(tmp_path, f"sbom-{name}.cdx.json", _sbom(reference))
+        args += [
+            "--image-ref",
+            f"{package}={reference}",
+            "--image-sbom",
+            f"{package}={sbom}",
+        ]
+    return args
+
+
 def test_index_rejects_tags_that_omit_the_release_version(tmp_path):
     """``latest`` alone would leave the release with no immutable name."""
     args = _publish_args(tmp_path)
@@ -705,11 +783,185 @@ def test_index_requires_attestations_when_publishing(tmp_path):
     assert "attestations is required" in result.stderr
 
 
+def _validate(tmp_path: Path, images: list):
+    return _run_index(
+        tmp_path,
+        "--mode",
+        "validate",
+        "--version",
+        "1.0.0",
+        "--tag",
+        "v1.0.0",
+        "--commit",
+        COMMIT,
+        *images,
+    )
+
+
+def _swap_values(args: list, first: str, second: str) -> list:
+    """Exchange the reference and the SBOM recorded under two image names, so
+    each pair stays internally consistent: the SBOM still names its reference."""
+    swapped = list(args)
+    for flag in ("--image-ref", "--image-sbom"):
+        positions = {
+            args[i + 1].split("=", 1)[0]: i + 1
+            for i in range(len(args) - 1)
+            if args[i] == flag
+        }
+        a, b = positions[first], positions[second]
+        value_a = args[a].split("=", 1)[1]
+        value_b = args[b].split("=", 1)[1]
+        swapped[a] = f"{first}={value_b}"
+        swapped[b] = f"{second}={value_a}"
+    return swapped
+
+
+def test_validation_index_accepts_each_image_under_its_own_reference(tmp_path):
+    result = _validate(tmp_path, _validation_images(tmp_path))
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (BACKEND_PACKAGE, FRONTEND_PACKAGE),
+        (BACKEND_PACKAGE, OPENBAO_PACKAGE),
+        (FRONTEND_PACKAGE, OPENBAO_PACKAGE),
+    ],
+)
+def test_validation_index_rejects_swapped_components_with_matching_sboms(
+    tmp_path, first, second
+):
+    """The pairs below are self-consistent: each SBOM names the reference it is
+    recorded beside. Only the binding to the component's own name catches it."""
+    images = _swap_values(_validation_images(tmp_path), first, second)
+    result = _validate(tmp_path, images)
+    assert result.returncode != 0
+    assert "expected" in result.stderr
+    assert not (tmp_path / "release-index.json").exists()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda ref: ref.replace(f"{REGISTRY}/", "registry.example.com/"),
+        lambda ref: ref.replace(f"/{OWNER}/", "/someone-else/"),
+        lambda ref: ref.rsplit(":", 1)[0] + ":1.0.1",
+        lambda ref: ref.rsplit(":", 1)[0] + ":latest",
+        lambda ref: ref.rsplit(":", 1)[0],
+    ],
+    ids=["registry", "owner", "version", "latest", "untagged"],
+)
+def test_validation_index_rejects_a_reference_that_is_not_the_exact_image(
+    tmp_path, mutate
+):
+    args = _validation_images(tmp_path)
+    for i, value in enumerate(args):
+        if value.startswith(f"{BACKEND_PACKAGE}=") and args[i - 1] == "--image-ref":
+            reference = mutate(value.split("=", 1)[1])
+            args[i] = f"{BACKEND_PACKAGE}={reference}"
+            sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference))
+            args[
+                args.index(f"{BACKEND_PACKAGE}={tmp_path / 'sbom-backend.cdx.json'}")
+            ] = f"{BACKEND_PACKAGE}={sbom}"
+    result = _validate(tmp_path, args)
+    assert result.returncode != 0
+    assert "expected" in result.stderr
+
+
+def test_validation_index_rejects_an_image_the_product_does_not_ship(tmp_path):
+    sbom = _write_sbom(
+        tmp_path, "sbom-extra.cdx.json", _sbom(f"{REGISTRY}/{OWNER}/praxis-extra:1.0.0")
+    )
+    args = _validation_images(tmp_path) + [
+        "--image-ref",
+        f"praxis-extra={REGISTRY}/{OWNER}/praxis-extra:1.0.0",
+        "--image-sbom",
+        f"praxis-extra={sbom}",
+    ]
+    result = _validate(tmp_path, args)
+    assert result.returncode != 0
+    assert "not an image this product ships" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [(BACKEND_PACKAGE, FRONTEND_PACKAGE), (FRONTEND_PACKAGE, OPENBAO_PACKAGE)],
+)
+def test_published_index_rejects_swapped_components_with_matching_sboms(
+    tmp_path, first, second
+):
+    args = _swap_values(_publish_args(tmp_path), first, second)
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "expected the published digest reference" in result.stderr
+    assert not (tmp_path / "release-index.json").exists()
+
+
+def test_published_index_rejects_a_reference_from_another_owner(tmp_path):
+    args = _publish_args(tmp_path)
+    for i, value in enumerate(args):
+        if (
+            value.startswith(f"{BACKEND_PACKAGE}={REGISTRY}")
+            and args[i - 1] == "--image-ref"
+        ):
+            args[i] = value.replace(f"/{OWNER}/", "/someone-else/")
+    result = _run_index(tmp_path, *args)
+    assert result.returncode != 0
+    assert "expected the published digest reference" in result.stderr
+
+
+def test_every_image_has_a_persistent_high_report_beside_the_critical_gate():
+    """The gate blocks on CRITICAL; the report records HIGH and CRITICAL,
+    including unfixed findings, as a file, and never blocks."""
+    build = _job_block("build")
+    for name in SHORT_NAMES:
+        report = f"scan-evidence/trivy-report-{name}-${{{{ needs.verify.outputs.version }}}}.json"
+        start = build.index(f"output: {report}")
+        step = build[build.rindex("      - name:", 0, start) : start + 400]
+        assert f"input: images/{name}.tar" in step
+        assert "format: json" in step
+        assert "severity: HIGH,CRITICAL" in step
+        assert "exit-code: '0'" in step
+        assert "ignore-unfixed: false" in step
+        # Written next to the gate's own output, and before the gate runs, so a
+        # failing gate still leaves the report behind.
+        gate = f"output: scan-evidence/trivy-gate-{name}-${{{{ needs.verify.outputs.version }}}}.txt"
+        assert gate in build, name
+        assert start < build.index(gate)
+    assert build.count("severity: HIGH,CRITICAL") == len(SHORT_NAMES)
+
+
+def test_scan_evidence_is_retained_in_every_mode_even_when_the_gate_fails():
+    build = _job_block("build")
+    upload = build.index("name: release-scan-evidence-")
+    step = build[build.rindex("      - name:", 0, upload) : upload + 300]
+    assert "if: ${{ !cancelled() }}" in step
+    assert "path: scan-evidence/" in step
+    assert "if-no-files-found: error" in step
+    retention = re.search(r"retention-days: (\d+)", step)
+    assert retention and int(retention.group(1)) >= 90
+    # Not conditioned on publishing: a dry run keeps its evidence too.
+    assert "needs.verify.outputs.publish" not in step
+    # The archives, image ids and scanner version are recorded with it.
+    assert "sha256sum backend.tar frontend.tar openbao.tar" in build
+    assert "docker image inspect --format '{{.Id}}'" in build
+    assert "scanner: trivy" in build
+    # The upload follows every gate.
+    assert upload > build.rindex("Trivy gate (")
+
+
+def test_the_release_index_links_the_scan_evidence_in_both_modes():
+    for job in ("build", "publish"):
+        assert (
+            "container scan evidence, HIGH and CRITICAL including unfixed"
+            in _job_block(job)
+        )
+
+
 def test_validation_run_records_that_nothing_was_published(tmp_path):
     """A dry run has no registry digest. Reporting the local build's hash as
     one would put an unpullable reference in the release record."""
-    reference = f"{BACKEND_PACKAGE}:1.0.0-validate"
-    sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference))
     result = _run_index(
         tmp_path,
         "--mode",
@@ -720,19 +972,18 @@ def test_validation_run_records_that_nothing_was_published(tmp_path):
         "v1.0.0",
         "--commit",
         COMMIT,
-        "--image-ref",
-        f"{BACKEND_PACKAGE}={reference}",
-        "--image-sbom",
-        f"{BACKEND_PACKAGE}={sbom}",
+        *_validation_images(tmp_path),
     )
     assert result.returncode == 0, result.stderr
 
     index = json.loads((tmp_path / "release-index.json").read_text(encoding="utf-8"))
     assert index["mode"] == "validate"
-    image = index["components"][0]
-    assert image["digest"] is None
-    assert image["tags"] == []
-    assert image["attestations"] == []
+    images = [c for c in index["components"] if c["kind"] == "container-image"]
+    assert {c["name"] for c in images} == set(PACKAGES)
+    for image in images:
+        assert image["digest"] is None
+        assert image["tags"] == []
+        assert image["attestations"] == []
 
     markdown = (tmp_path / "release-index.md").read_text(encoding="utf-8")
     assert "No image, tag, release, or attestation was" in markdown
@@ -740,8 +991,6 @@ def test_validation_run_records_that_nothing_was_published(tmp_path):
 
 
 def test_validation_run_refuses_to_claim_a_digest(tmp_path):
-    reference = f"{BACKEND_PACKAGE}:1.0.0-validate"
-    sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference))
     result = _run_index(
         tmp_path,
         "--mode",
@@ -752,12 +1001,9 @@ def test_validation_run_refuses_to_claim_a_digest(tmp_path):
         "v1.0.0",
         "--commit",
         COMMIT,
-        "--image-ref",
-        f"{BACKEND_PACKAGE}={reference}",
+        *_validation_images(tmp_path),
         "--image-digest",
         f"{BACKEND_PACKAGE}={DIGEST}",
-        "--image-sbom",
-        f"{BACKEND_PACKAGE}={sbom}",
     )
     assert result.returncode != 0
     assert "nothing was" in result.stderr
@@ -826,8 +1072,6 @@ def test_index_rejects_an_agent_manifest_from_another_version(tmp_path):
 def test_validation_index_may_record_an_unpublished_agent_as_pending(tmp_path):
     """A dry run records nothing permanently, so it may describe an agent
     release that has not been cut yet rather than refusing to run."""
-    reference = f"{REGISTRY}/{OWNER}/{BACKEND_PACKAGE}:1.0.0"
-    sbom = _write_sbom(tmp_path, "sbom-backend.cdx.json", _sbom(reference))
     result = _run_index(
         tmp_path,
         "--mode",
@@ -838,10 +1082,7 @@ def test_validation_index_may_record_an_unpublished_agent_as_pending(tmp_path):
         "v1.0.0",
         "--commit",
         COMMIT,
-        "--image-ref",
-        f"{BACKEND_PACKAGE}={reference}",
-        "--image-sbom",
-        f"{BACKEND_PACKAGE}={sbom}",
+        *_validation_images(tmp_path),
         "--agent-tag",
         "agent-v1.0.0",
         "--agent-version",
