@@ -19,6 +19,37 @@ chmod 700 "$RECOVERY_DIR" 2>/dev/null || true
 INIT_KEYS_FILE="$RECOVERY_DIR/init-keys.json"
 ROOT_TOKEN_FILE="$RECOVERY_DIR/root-token"
 
+# This script's stdout and stderr are retained as container logs. Commands that
+# receive or return credential material (and the parsers that read it) therefore
+# have their output captured or discarded, never passed through: CLI and parser
+# messages can quote their input. Call as `command ... || fail "step"` so only
+# the step name and exit status are reported, and that status is preserved.
+fail() {
+  _rc=$?
+  echo "Error: $1 failed (exit $_rc); command output withheld." >&2
+  exit "$_rc"
+}
+
+# Token and key values are passed to the CLI as arguments, so besides being
+# nonempty strings without whitespace or control characters they must not look
+# like options. Both readers require exactly one JSON document; slurping makes
+# empty input an error rather than a silent success.
+JQ_USABLE='def usable: type == "string" and length > 0 and (startswith("-") | not)
+  and (test("[[:space:][:cntrl:]]") | not);'
+
+# Print the token at jq path $1 of stdin.
+single_token() {
+  jq -rs "$JQ_USABLE (if length == 1 then .[0] | $1 else null end)
+    | if usable then . else error(\"invalid token\") end" 2>/dev/null
+}
+
+# Print the unseal keys of stdin, one per line, only if every one is usable.
+unseal_keys() {
+  jq -rs "$JQ_USABLE (if length == 1 then .[0].unseal_keys_b64 else null end)
+    | if type == \"array\" and length > 0 and all(.[]; usable)
+      then .[] else error(\"invalid keys\") end" 2>/dev/null
+}
+
 # Migrate legacy recovery material off the app-readable /vault/data volume.
 # Older stacks wrote root-token / init-keys.json into /vault/data (mounted into
 # backend + broker); move them into the operator-only recovery dir and delete the
@@ -52,25 +83,32 @@ if [ "$INITIALIZED" = "false" ]; then
   echo "Initializing Vault..."
 
   # Initialize Vault and capture the output
-  INIT_OUTPUT=$(bao operator init -format=json)
+  INIT_OUTPUT=$(bao operator init -format=json 2>/dev/null) || fail "operator init"
 
   # Recovery material -> operator-only recovery dir (NOT /vault/data), restrictive
   # perms, never echoed. printf (not echo) so escaped JSON is written verbatim.
   ( umask 077; printf '%s\n' "$INIT_OUTPUT" > "$INIT_KEYS_FILE" )
-  ( umask 077; printf '%s\n' "$INIT_OUTPUT" | jq -r '.root_token' > "$ROOT_TOKEN_FILE" )
+  # The file is created empty first: if validation fails, later starts see an
+  # unusable root token and stop, instead of skipping provisioning as they do
+  # when the file is absent.
+  ( umask 077; : > "$ROOT_TOKEN_FILE" )
+  ROOT_TOKEN=$(printf '%s\n' "$INIT_OUTPUT" | single_token .root_token) \
+    || fail "validating the root token"
+  ( umask 077; printf '%s\n' "$ROOT_TOKEN" > "$ROOT_TOKEN_FILE" )
 
   # Extract unseal keys
-  UNSEAL_KEYS=$(printf '%s\n' "$INIT_OUTPUT" | jq -r '.unseal_keys_b64[]')
+  UNSEAL_KEYS=$(printf '%s\n' "$INIT_OUTPUT" | unseal_keys) \
+    || fail "reading unseal keys from init output"
 
   # Unseal Vault using the keys
   echo "Unsealing Vault..."
-  echo "$UNSEAL_KEYS" | while read -r key; do
-    bao operator unseal "$key"
+  printf '%s\n' "$UNSEAL_KEYS" | while read -r key; do
+    bao operator unseal "$key" >/dev/null 2>&1 || fail "operator unseal"
   done
 
   # Login with root token (read from the operator recovery dir)
   ROOT_TOKEN=$(cat "$ROOT_TOKEN_FILE")
-  bao login "$ROOT_TOKEN"
+  bao login "$ROOT_TOKEN" >/dev/null 2>&1 || fail "root login"
 
   # Enable KV secrets engine version 2
   echo "Enabling KV secrets engine..."
@@ -135,8 +173,13 @@ EOF
 
   # Create a token for the backend service
   echo "Creating backend service token..."
-  BACKEND_TOKEN=$(bao token create -policy=backend-service -format=json | jq -r '.auth.client_token')
-  echo "$BACKEND_TOKEN" > /vault/data/backend-token
+  # Captured in two steps: in a pipeline a failed create would be masked by the
+  # parser's exit status and an empty token file written.
+  TOKEN_OUTPUT=$(bao token create -policy=backend-service -format=json 2>/dev/null) \
+    || fail "backend service token creation"
+  BACKEND_TOKEN=$(printf '%s\n' "$TOKEN_OUTPUT" | single_token .auth.client_token) \
+    || fail "validating the backend service token"
+  printf '%s\n' "$BACKEND_TOKEN" > /vault/data/backend-token
 
   echo "Vault initialization complete!"
 else
@@ -144,11 +187,12 @@ else
 
   # Extract unseal keys from the operator recovery dir (not app-readable).
   if [ -f "$INIT_KEYS_FILE" ]; then
-    UNSEAL_KEYS=$(jq -r '.unseal_keys_b64[]' "$INIT_KEYS_FILE")
+    UNSEAL_KEYS=$(unseal_keys < "$INIT_KEYS_FILE") \
+      || fail "reading unseal keys from the recovery dir"
 
     # Unseal Vault using the keys
-    echo "$UNSEAL_KEYS" | while read -r key; do
-      bao operator unseal "$key"
+    printf '%s\n' "$UNSEAL_KEYS" | while read -r key; do
+      bao operator unseal "$key" >/dev/null 2>&1 || fail "operator unseal"
     done
 
     echo "Vault unsealed successfully!"
@@ -175,7 +219,15 @@ if [ ! -f "$ROOT_TOKEN_FILE" ]; then
   exit 0
 fi
 
-bao login "$(cat "$ROOT_TOKEN_FILE")" >/dev/null
+ROOT_TOKEN=$(cat "$ROOT_TOKEN_FILE")
+case "$ROOT_TOKEN" in
+  "" | null | -* | *[[:space:]]* | *[[:cntrl:]]*)
+    echo "Error: the root token file in the recovery dir is empty or unusable." >&2
+    exit 1
+    ;;
+esac
+
+bao login "$ROOT_TOKEN" >/dev/null 2>&1 || fail "root login"
 
 # ---------------------------------------------------------------------------
 # Ensure the praxis-user SSH signing role signs with rsa-sha2-256 rather than
