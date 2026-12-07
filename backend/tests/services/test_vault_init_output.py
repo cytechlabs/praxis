@@ -122,6 +122,7 @@ class _Harness:
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
 
     def calls(self) -> list[list[str]]:
