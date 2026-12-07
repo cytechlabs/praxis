@@ -195,7 +195,7 @@ def test_failed_commit_leaves_the_timer_alone(world, scheduler, monkeypatch, mut
 
 
 # Accepted by the cron validator but not registrable by the scheduler.
-@pytest.mark.parametrize("expression", ["@daily", "0 0 1 * * 0", "0 0 * * 7"])
+@pytest.mark.parametrize("expression", ["@daily", "0 0 1 * * 0", "0 0 * * 1#2"])
 def test_unregistrable_schedule_is_rejected(world, scheduler, expression):
     with pytest.raises(ValueError, match="Invalid cron expression"):
         _create(world, schedule=expression)

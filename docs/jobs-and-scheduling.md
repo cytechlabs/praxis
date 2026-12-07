@@ -23,6 +23,8 @@ A **Job** is a defined unit of work that runs against one or more systems. Every
 3. **Target** - see below
 4. **Execution** - max parallel, timeout, dependencies on other jobs
 
+Schedules run in UTC. Weekdays in the stored cron expression follow crontab numbering: `0` or `7` is Sunday, `1` is Monday and `6` is Saturday. Day names (`sun` to `sat`), lists, ranges, steps and `*` work too, so `0 2 * * 1-5` runs at 02:00 UTC Monday to Friday. A step with no end, or an end of Sunday, counts up to day 7: `1/2` is Monday, Wednesday, Friday and Sunday. The schedule builder never sets both a day of month and a weekday. A schedule saved through the API that sets both runs only on dates that match both, although its stored next run is computed as matching either. A `#` after a day name is ignored, so `mon#2` runs every Monday, not only the second.
+
 Toggle `is_recurring` off for a one-shot job. Saving it does not run it; start it with **Run now**, which ignores maintenance windows.
 
 Creating, editing, removing, pausing or resuming a recurring job takes effect without a backend restart: once the change is saved, the scheduler is brought into line with it. A firing that is already queued is discarded only if its timer has since been removed or replaced, for example because you changed the schedule or turned recurrence off. Renaming a job leaves a queued, valid firing eligible to run. This applies to the supported deployment of one backend with one worker (`UVICORN_WORKERS=1`). After changing a schedule, confirm the first run in **Job History**.

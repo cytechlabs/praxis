@@ -5,9 +5,11 @@ mutation code does not import the scheduler.
 """
 
 import logging
+import re
 from typing import Callable, Dict, Optional
 
 from apscheduler.triggers.cron import CronTrigger
+from croniter import croniter
 
 from ..db.models import Job
 
@@ -20,10 +22,48 @@ TIMER_STATUSES = ("scheduled", "completed", "running")
 _hooks: Dict[str, Callable[..., None]] = {}
 
 
+# A weekday list item: ``*``, a day or a range of days, with an optional step.
+_DAY = r"(?:\d+|sun|mon|tue|wed|thu|fri|sat)"
+_WEEKDAY_ITEM = re.compile(rf"(?:\*|{_DAY}(?:-{_DAY})?)(?:/\d+)?", re.IGNORECASE)
+# A month item naming a month and carrying a step, such as ``jan-mar/2``.
+_STEPPED_MONTH_NAME = re.compile(r"[a-z][^,]*/", re.IGNORECASE)
+# Indexed by crontab day number.
+_DAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+
+
+def _scheduler_weekdays(field: str) -> str:
+    """Restate a crontab weekday field as day names.
+
+    APScheduler numbers weekdays from Monday, while crontab and the stored next
+    run number them from Sunday (0 or 7). Each item is expanded with the next
+    run's parser and handed over by name.
+
+    A field with any other syntax is returned whole. APScheduler reads ``sun#2``
+    as every Sunday, so restating only the items beside it could make a schedule
+    it used to refuse start firing.
+    """
+    items = field.split(",")
+    if not all(_WEEKDAY_ITEM.fullmatch(item) for item in items):
+        return field
+    names = []
+    for item in items:
+        days = croniter.expand(f"* * * * {item}")[0][4]
+        names.extend("*" if day == "*" else _DAY_NAMES[day] for day in days)
+    return ",".join(names)
+
+
 def cron_trigger(expression: str) -> CronTrigger:
-    """The trigger a job schedule is registered with. Raises ``ValueError``
-    for an expression the scheduler cannot run."""
-    return CronTrigger.from_crontab(expression, timezone="UTC")
+    """The trigger a job schedule is registered with, reading weekdays as
+    crontab does. Raises ``ValueError`` for an expression the scheduler cannot
+    run."""
+    fields = expression.split()
+    if len(fields) == 5:
+        if _STEPPED_MONTH_NAME.search(fields[3]):
+            # APScheduler drops this step. A schedule it already refused as
+            # written must stay refused, or it would fire in skipped months.
+            CronTrigger.from_crontab(expression, timezone="UTC")
+        fields[4] = _scheduler_weekdays(fields[4])
+    return CronTrigger.from_crontab(" ".join(fields), timezone="UTC")
 
 
 def timer_inputs(job: Job) -> tuple:
