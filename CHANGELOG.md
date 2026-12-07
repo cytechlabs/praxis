@@ -61,6 +61,10 @@ updates, reboots, mirrors and access request approval behave differently.
   assembled from the signed manifest only.
 - A just-in-time access request must be approved by an admin other than the
   requester.
+- Creating, editing, removing, pausing or resuming a recurring job takes effect
+  without a backend restart on the supported single-worker deployment. A queued
+  firing is discarded only if its timer has since been removed or replaced;
+  renaming a job leaves a queued, valid firing eligible to run.
 - A job run in which no host succeeded or failed, because every host was skipped
   or none matched, is recorded as `skipped` instead of `completed`. It starts
   neither `on_success` nor `on_failure` dependents; a run with at least one
@@ -149,8 +153,6 @@ Limits already present in 1.0.2, now documented or corrected:
 - A maintenance window does not hold a patch plan you build and start yourself
   unless it carries remediation work, which is new in 1.1.0.
 - A scheduled update job skips, rather than queues, hosts with no open window.
-- A recurring job created or rescheduled while the backend is running does not
-  fire on the new schedule until the backend restarts.
 - Airgap deltas cannot express removed files, and a completed import cannot be
   replaced in place.
 - The bundled stack installs operating system packages when `vault` and

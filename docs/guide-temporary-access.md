@@ -29,6 +29,10 @@ comes back.
 Approvers see pending requests in the same place. A decision takes an optional
 comment, which is recorded with the decision.
 
+A request must be approved by an admin other than the person who made it; Praxis
+refuses an attempt to approve your own. With a single admin account, add a second
+one for a different person before that admin needs to request access.
+
 Before approving, check:
 
 - The scope is the hosts the work actually needs, not a convenient superset.
