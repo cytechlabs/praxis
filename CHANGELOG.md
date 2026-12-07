@@ -19,7 +19,8 @@ reboots on the governed patch lifecycle, and tightens mirror publication. The
 changes below are relative to 1.0.2.
 
 Read the [1.1 upgrade notes](docs/upgrade-notes-1-1.md) before upgrading: direct
-updates, reboots, mirrors and access request approval behave differently.
+updates, reboots, recurring job weekdays, mirrors and access request approval
+behave differently.
 
 ### Added
 
@@ -65,6 +66,12 @@ updates, reboots, mirrors and access request approval behave differently.
   without a backend restart on the supported single-worker deployment. A queued
   firing is discarded only if its timer has since been removed or replaced;
   renaming a job leaves a queued, valid firing eligible to run.
+- Recurring jobs run on the weekdays their saved schedule names, with `0` or `7`
+  as Sunday. Numbered weekdays used to run one day late. Existing jobs are
+  corrected without rewriting their stored expressions, and schedules such as
+  `0 2 * * 7` that never ran now do. If you picked an earlier day to compensate,
+  see the [upgrade notes](docs/upgrade-notes-1-1.md#recurring-job-weekdays).
+  A weekday list containing `#` and mirror sync schedules are unchanged.
 - A job run in which no host succeeded or failed, because every host was skipped
   or none matched, is recorded as `skipped` instead of `completed`. It starts
   neither `on_success` nor `on_failure` dependents; a run with at least one

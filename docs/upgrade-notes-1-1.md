@@ -23,6 +23,7 @@ upgrade, not during it.
 | Direct and bulk package updates follow patch policy | Anyone who updates packages from the package pages or the package API | [Give hosts a policy and review automation](#direct-updates-follow-patch-policy) |
 | Praxis sends and verifies reboots on its own | Anyone with patch policies that reboot | [Deal with waiting reboots and pending approvals](#reboots-are-sent-automatically) |
 | Maintenance windows are read in their saved time zone | Anyone with scheduled update jobs and windows that cross midnight or carry a time zone | [Review your windows](#maintenance-windows) |
+| Recurring jobs run on the weekday their schedule says, not the day after | Anyone with recurring jobs that name a weekday | [Check weekday schedules](#recurring-job-weekdays) |
 | A job run that acted on no host is `skipped`, not `completed` | Anyone with `on_success` job chains or alerts on job outcomes | [Review chains and alerts](#job-outcomes) |
 | A different admin must approve a just-in-time access request | Anyone who uses access requests, in particular with a single admin account | [Arrange a second approver](#access-request-approval) |
 | Upstream mirror URLs that carry credentials are no longer synced | Mirror operators | [Find and replace them](#mirrors) |
@@ -88,6 +89,68 @@ in UTC, as before.
   is never open, so a job that relied on one now skips its hosts.
 - Windows you bind to a patch policy are still read in UTC. See
   [patch windows](guide-patch-windows.md).
+
+## Recurring job weekdays
+
+Earlier versions ran a numbered weekday one day late. A job saved as Sunday ran
+on Monday, Monday ran on Tuesday, and so on to Saturday, which ran on Sunday.
+From `1.1.0` the job runs on the day its schedule names. This applies to
+existing jobs when the new backend starts, and their stored expressions are not
+changed.
+
+For an ordinary weekday schedule, with `*` for both the day of month and the
+month and no `#` in the weekday, the stored **Next Run** already showed the
+intended day, and the timer now agrees with it. Do not assume the same for other
+schedules; see the [known differences](#differences-from-next-run). The schedule
+label beside a job is separate: it understands one numbered day only, and can
+name the wrong day for a list, a range or a day name saved through the API.
+
+Before you upgrade, while the old version is still running:
+
+- A saved schedule such as `0 2 * * 7`, `1-7` or `sun-thu` could not be
+  registered and never ran. It starts running after the upgrade, unless it also
+  has a `#` or a stepped month name (see
+  [known differences](#differences-from-next-run)). To keep such a job from
+  running, **Pause** or delete it in `Automate > Scheduled Jobs` before you
+  restart into `1.1.0`, and check that it still shows as paused when you do.
+- Note the jobs where you picked an earlier day to make up for the delay, for
+  example Saturday to get a Sunday run. Check job templates with a weekly
+  schedule too.
+
+After the upgrade:
+
+- Edit the jobs you noted and pick the day you want.
+- Review recurring jobs created through the API. Numbered lists, ranges and
+  steps move as well: `1-5` ran Tuesday to Saturday and now runs Monday to
+  Friday. Day names such as `mon` or `mon-fri` already ran on the right days,
+  except with a step: `mon-fri/2` ignored the `/2`.
+- Check that each job's new day still falls inside the maintenance window it
+  needs.
+
+Schedules that run daily, or on a day of the month with no weekday, are
+unchanged.
+
+### Differences from Next Run
+
+Some schedules that can only be saved through the API run on other dates than
+**Next Run** shows. These are known cases, not a complete list:
+
+- A day of month together with a weekday runs only on dates that match both,
+  while **Next Run** is computed as matching either. `30 2 1-7 * 1` runs at
+  02:30 on the first Monday of each month (now Monday, earlier Tuesday), but
+  **Next Run** can show any date from the 1st to the 7th, or any Monday.
+- A `#` after a day name is ignored: `mon#2` runs every Monday, while **Next
+  Run** shows the second Monday. A weekday list containing `#` runs as it did
+  before, so a number in it still counts from Monday: `1,mon#2` runs every
+  Monday and Tuesday. Replace such a schedule if you need other days.
+- A step on a month name or named month range is still ignored.
+  `30 2 * jan-mar/2 1` runs on Mondays from January to March, February included: after 1 February
+  2026 it runs on 2 February, while **Next Run** shows 2 March. Its weekday is
+  corrected, and its months are the same as before. A combination that could not
+  be registered before, such as `30 2 * jan-mar/2 7`, still never runs.
+
+Mirror sync schedules are not changed and still number weekdays from Monday
+(`0` is Monday), so name the day (`sun`) in a mirror schedule to avoid doubt.
 
 ## Job outcomes
 
