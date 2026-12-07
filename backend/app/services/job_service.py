@@ -156,6 +156,13 @@ def _skip_summary(busy: int, outside_window: int, not_run: int) -> List[str]:
     return parts
 
 
+def _reconcile_timer(job_id: int, *, replace: bool = False) -> None:
+    """Apply a committed job change to the scheduler."""
+    from .scheduler_service import scheduler_service
+
+    scheduler_service.reconcile_job(job_id, replace=replace)
+
+
 class JobService:
     """Service for managing scheduled jobs."""
 
@@ -370,9 +377,19 @@ class JobService:
         return []
 
     def _validate_cron(self, expression: str) -> bool:
-        """Validate a cron expression. Raises ValueError if invalid."""
+        """Validate a cron expression. Raises ValueError if invalid.
+
+        The expression must also be one the scheduler can register; otherwise the
+        job would be saved with a schedule that never fires.
+        """
+        from .scheduler_service import cron_trigger
+
         if not croniter.is_valid(expression):
             raise ValueError(f"Invalid cron expression: {expression}")
+        try:
+            cron_trigger(expression)
+        except ValueError as e:
+            raise ValueError(f"Invalid cron expression: {expression}") from e
         return True
 
     def _calculate_next_run(self, cron_expression: str) -> datetime:
@@ -571,6 +588,7 @@ class JobService:
         self.db.add(job)
         self.db.commit()
         self.db.refresh(job)
+        _reconcile_timer(job.id)
 
         logger.info("Created job %d: %s", job.id, job.name)
 
@@ -587,7 +605,10 @@ class JobService:
         # PRA-281: caller must be able to see the job (out-of-scope → non-disclosing
         # not-found), and the resulting target must stay within scope so the job
         # cannot be repointed to execute out-of-scope.
+        from .scheduler_service import timer_inputs
+
         job = self._get_visible_job_or_raise(job_id)
+        previous_timer_inputs = timer_inputs(job)
         eff_target_type = data.get("target_type", job.target_type)
         if "target_ids" in data:
             eff_target_ids = data["target_ids"]
@@ -699,6 +720,7 @@ class JobService:
         job.updated_at = datetime.utcnow()
         self.db.commit()
         self.db.refresh(job)
+        _reconcile_timer(job.id, replace=timer_inputs(job) != previous_timer_inputs)
 
         logger.info("Updated job %d: %s", job.id, job.name)
 
@@ -715,6 +737,7 @@ class JobService:
 
         self.db.delete(job)
         self.db.commit()
+        _reconcile_timer(job_id)
 
         logger.info("Deleted job %d: %s", job_id, job_name)
 
@@ -836,6 +859,12 @@ class JobService:
         systems = self._resolve_target_systems(job)
         if not systems:
             raise ValueError(f"No active systems found for job '{job.name}'")
+        return self.open_run(job, systems).id
+
+    def open_run(self, job: Job, systems: Optional[List[System]] = None) -> JobHistory:
+        """Record a run of ``job`` as started and commit."""
+        if systems is None:
+            systems = self._resolve_target_systems(job)
         history = JobHistory(
             job_id=job.id,
             start_time=datetime.utcnow(),
@@ -848,7 +877,7 @@ class JobService:
         job.status = "running"
         self.db.commit()
         self.db.refresh(history)
-        return history.id
+        return history
 
     def run_job(
         self,
@@ -881,18 +910,7 @@ class JobService:
         )
         if not history:
             # Fallback: create one if called directly
-            history = JobHistory(
-                job_id=job.id,
-                start_time=datetime.utcnow(),
-                status="running",
-                systems_targeted=len(systems),
-                systems_completed=0,
-                systems_failed=0,
-            )
-            self.db.add(history)
-            job.status = "running"
-            self.db.commit()
-            self.db.refresh(history)
+            history = self.open_run(job, systems)
 
         # Register cancel event for this job (PRA-77)
         cancel_event = threading.Event()
@@ -1106,17 +1124,21 @@ class JobService:
         notes.extend(skip_notes)
         history.error_message = "; ".join(notes) or None
 
-        # Update job
-        if cancelled:
-            job.status = "scheduled" if job.is_recurring else "cancelled"
-        else:
-            job.status = "scheduled" if job.is_recurring else "completed"
+        # Update job. It may have been edited while the run was in progress, so
+        # settle it from its saved state, and leave a paused job paused.
+        self.db.refresh(job, with_for_update=True)
+        if job.status != "paused":
+            if job.is_recurring:
+                job.status = "scheduled"
+            else:
+                job.status = "cancelled" if cancelled else "completed"
         job.last_run = datetime.utcnow()
         if job.is_recurring and job.schedule:
             job.next_run = self._calculate_next_run(job.schedule)
 
         self.db.commit()
         self.db.refresh(history)
+        _reconcile_timer(job.id)
 
         # Create notification (PRA-78)
         if cancelled:
@@ -1499,6 +1521,7 @@ class JobService:
             severity="warning",
             related_job_id=job.id,
         )
+        _reconcile_timer(job_id)
 
         logger.info("Cancelled job %d: %s", job_id, job.name)
 

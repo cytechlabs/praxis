@@ -4,9 +4,11 @@ Uses APScheduler with BackgroundScheduler for sync SQLAlchemy sessions.
 """
 
 import logging
+import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -22,9 +24,37 @@ from .scheduler_lock import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover
+    from sqlalchemy.orm import Session
+
     from ..db.models import MirrorRepo
 
 logger = logging.getLogger(__name__)
+
+# Job statuses under which a recurring job keeps a cron timer. ``running`` is
+# included because a run is transient: the job needs its timer when it ends.
+_TIMER_STATUSES = ("scheduled", "completed", "running")
+
+
+def cron_trigger(expression: str) -> CronTrigger:
+    """The trigger a job schedule is registered with. Raises ``ValueError``
+    for an expression the scheduler cannot run."""
+    return CronTrigger.from_crontab(expression, timezone="UTC")
+
+
+def timer_inputs(job: Job) -> tuple:
+    """What a job's registration depends on. A saved change to any of these ends
+    the current registration, even if a later change restores the values."""
+    return (bool(job.is_recurring), job.schedule, job.status in _TIMER_STATUSES)
+
+
+def _wants_timer(job: Optional[Job]) -> bool:
+    """Whether the saved state of ``job`` calls for a cron timer."""
+    return bool(
+        job is not None
+        and job.is_recurring
+        and job.schedule
+        and job.status in _TIMER_STATUSES
+    )
 
 
 def _guarded(job_id: str) -> Callable:
@@ -114,6 +144,9 @@ class SchedulerService:
                 "misfire_grace_time": 300,
             }
         )
+        # Serializes "read the saved job, then apply it to the timer" so the
+        # last committed change is also the last one applied.
+        self._reconcile_lock = threading.Lock()
 
     def start(self):
         """Load all recurring jobs from DB and start the scheduler."""
@@ -124,7 +157,7 @@ class SchedulerService:
                 .filter(
                     Job.is_recurring.is_(True),
                     Job.schedule.isnot(None),
-                    Job.status.in_(["scheduled", "completed"]),
+                    Job.status.in_(_TIMER_STATUSES),
                 )
                 .all()
             )
@@ -464,13 +497,41 @@ class SchedulerService:
             self.scheduler.shutdown(wait=False)
             logger.info("Scheduler stopped")
 
+    def reconcile_job(self, job_id: int, *, replace: bool = False) -> None:
+        """Make this process's timer for a job match its committed state.
+
+        Call after the change is committed, with ``replace`` when it changed
+        ``timer_inputs``: the old registration is then dropped before the job is
+        read, so its queued deliveries are void. Never raises: the change has already
+        been saved, and a delivery from a timer left behind is rejected against
+        the saved state.
+        """
+        try:
+            with self._reconcile_lock:
+                if replace:
+                    self.unschedule_job(job_id)
+                db = SessionLocal()
+                try:
+                    job = db.query(Job).filter(Job.id == job_id).first()
+                    if _wants_timer(job):
+                        self.schedule_job(job)
+                    else:
+                        self.unschedule_job(job_id)
+                finally:
+                    db.close()
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("Failed to reconcile the timer for job %d: %s", job_id, e)
+
     def schedule_job(self, job: Job):
         """Add or update a job's cron trigger in the scheduler."""
         job_scheduler_id = f"job_{job.id}"
 
-        # Remove existing schedule if present
         existing = self.scheduler.get_job(job_scheduler_id)
         if existing:
+            # An unchanged schedule keeps its timer, so an unrelated edit cannot
+            # drop a tick that is about to be delivered.
+            if tuple(existing.args[:2]) == (job.id, job.schedule):
+                return
             self.scheduler.remove_job(job_scheduler_id)
 
         if not job.schedule:
@@ -478,12 +539,12 @@ class SchedulerService:
             return
 
         try:
-            trigger = CronTrigger.from_crontab(job.schedule, timezone="UTC")
             self.scheduler.add_job(
                 self._execute_job,
-                trigger=trigger,
+                trigger=cron_trigger(job.schedule),
                 id=job_scheduler_id,
-                args=[job.id],
+                # A delivery names the registration it was queued from.
+                args=[job.id, job.schedule, uuid.uuid4().hex],
                 name=f"Job: {job.name}",
                 replace_existing=True,
             )
@@ -503,6 +564,16 @@ class SchedulerService:
         if existing:
             self.scheduler.remove_job(job_scheduler_id)
             logger.info("Unscheduled job %d", job_id)
+
+    def _delivery_is_current(
+        self, job: Optional[Job], schedule: str, registration: str
+    ) -> bool:
+        """Whether a delivery comes from the registration now in force and the
+        saved job still asks for it."""
+        if not _wants_timer(job) or job.schedule != schedule:
+            return False
+        timer = self.scheduler.get_job(f"job_{job.id}")
+        return timer is not None and timer.args[2] == registration
 
     @_guarded("fleet_health_check")
     def _run_fleet_health_check(self):
@@ -1013,7 +1084,7 @@ class SchedulerService:
             elif outcome == "vanished":
                 logger.warning("mirror sweep: %s vanished during claim", mirror.slug)
 
-    def _execute_job(self, job_id: int):
+    def _execute_job(self, job_id: int, schedule: str, registration: str):
         """Callback that runs when a cron trigger fires.
 
         PRA-169: a DB-defined ``Job`` row's cron is registered in
@@ -1032,27 +1103,43 @@ class SchedulerService:
         underneath uses ``SCHEDULER_USER_JOB_NAMESPACE`` + the
         row's id, structurally non-colliding with recurring-sweep
         keys.
-        """
-        with claim_user_job_tick(job_id) as acquired:
-            if not acquired:
-                logger.info(
-                    "Cron trigger for user job %d: another worker already "
-                    "claimed this tick — skipping",
-                    job_id,
-                )
-                return
-            self._execute_job_body(job_id)
 
-    def _execute_job_body(self, job_id: int):
+        The job row is locked before the delivery is checked and stays locked
+        until the run is recorded as started. No change can commit between the
+        check and the claim, so an obsolete delivery never takes the cooldown
+        that its replacement needs.
+        """
+        db = SessionLocal()
+        try:
+            job = db.query(Job).filter(Job.id == job_id).with_for_update().first()
+            if not self._delivery_is_current(job, schedule, registration):
+                logger.info("Job %d: ignoring delivery from an obsolete timer", job_id)
+                self.reconcile_job(job_id)
+                return
+
+            with claim_user_job_tick(job_id) as acquired:
+                if not acquired:
+                    logger.info(
+                        "Cron trigger for user job %d: another worker already "
+                        "claimed this tick - skipping",
+                        job_id,
+                    )
+                    return
+                self._execute_job_body(job_id, db)
+        finally:
+            db.close()
+
+    def _execute_job_body(self, job_id: int, db: Optional["Session"] = None):
         """Inner body of ``_execute_job`` — runs only after the
-        cross-worker claim has been acquired."""
+        cross-worker claim has been acquired. ``db`` is the session already
+        holding the job row lock."""
         from .job_service import JobService, history_status_for_chaining
 
         logger.info("Cron trigger fired for job %d", job_id)
 
-        db = SessionLocal()
+        db = db or SessionLocal()
         try:
-            job = db.query(Job).filter(Job.id == job_id).first()
+            job = db.query(Job).filter(Job.id == job_id).with_for_update().first()
             if not job:
                 logger.error("Job %d not found, unscheduling", job_id)
                 self.unschedule_job(job_id)
@@ -1098,6 +1185,7 @@ class SchedulerService:
                     return
 
             service = JobService(db)
+            service.open_run(job)
             result = service.run_job(job_id, job.created_by)
             logger.info(
                 "Cron execution of job %d completed: %s",
