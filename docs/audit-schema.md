@@ -295,6 +295,35 @@ exception text.
 | `airgap.import_trust.added` | Import-side public key trust pin is added | `airgap_import_trust` | `key_id`, `fingerprint`, `key_uid` |
 | `airgap.import_trust.removed` | Import-side public key trust pin is soft-deleted | `airgap_import_trust` | `key_id`, `fingerprint`, `key_uid` |
 
+### Refused airgap import and export requests
+
+These events cover structured refusals, which carry a refusal `code`, from two
+stages only: import preflight and export planning. One more case is included: a
+queued import that is refused because another attempt holds the lock on the same
+bundle. The refusal returned to the caller is more detailed than the event, which
+carries no paths, bundle content, key material or error text, and no request
+value other than a bundle id.
+
+Requests turned away before those stages record neither action. That includes a
+`403` for a caller without tenant-wide access or the required role, and a `422`
+for a request whose body does not have the required shape. A planning or
+preflight refusal can also answer `422`; its body carries a `code`.
+
+| Action | When it fires | `target.kind` | `context` keys |
+|---|---|---|---|
+| `airgap_import.refused` | Import preflight refuses a request, or a queued import cannot take the bundle lock | `airgap_import_request` | `reason_code`, and `bundle_id` when known and UUID-shaped |
+| `airgap_export.refused` | Export planning refuses a request | `airgap_export_request` | `reason_code`, and `parent_bundle_id` when the refusal names a UUID-shaped parent |
+
+`outcome` is `denied` when a check refused the request. It is `failure` when
+something needed for the check could not be read: `tar_io_error` for the bundle
+file, or `descriptor_unreadable` for the stored descriptor of a delta's parent.
+
+`reason_code` is the specific reason where there is one (for example
+`force_refused_on_completed_import` or `pin_run_not_ok`) and otherwise the
+refusal code in the response (for example `tar_path_outside_staging` or `unknown_profile`).
+`target.id` is an opaque 32-character digest that groups repeats: of the recorded
+context for imports, and of the request for exports.
+
 ### Compliance remediation requests
 
 Non-executing workflow that captures operator intent to remediate a failing compliance evidence row plus the approval-gate state. Approval flips the request state only: no host mutation, no command execution, no dispatch.

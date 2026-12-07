@@ -97,13 +97,6 @@ windows. The hold behaviours are not new in 1.1; the `skipped` run status is. Di
 remediation wait only for a window that is bound to their policy or plan; see
 [other work and windows](jobs-and-scheduling.md#other-work).
 
-## Recurring job schedules are read at startup
-
-A recurring job that is created or rescheduled while the backend is running, or
-that was paused at startup and resumed later, does not fire on its new schedule
-until the backend restarts. This is not new in 1.1. See
-[jobs and scheduling](jobs-and-scheduling.md).
-
 ## Direct updates have bounded coverage
 
 [Direct and bulk updates](packages.md#direct-and-bulk-updates) are governed by

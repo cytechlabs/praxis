@@ -25,7 +25,7 @@ A **Job** is a defined unit of work that runs against one or more systems. Every
 
 Toggle `is_recurring` off for a one-shot job. Saving it does not run it; start it with **Run now**, which ignores maintenance windows.
 
-> **Restart the backend after changing a recurring schedule.** The scheduler registers recurring jobs when the backend starts. A recurring job you create or reschedule afterwards does not fire on the new schedule until the next backend restart, even though a next run time is shown; a rescheduled job keeps its old timing until then. The same applies to a job that was paused when the backend started and is resumed later. After a restart, confirm the first run in **Job History**.
+Creating, editing, removing, pausing or resuming a recurring job takes effect without a backend restart: once the change is saved, the scheduler is brought into line with it. A firing that is already queued is discarded only if its timer has since been removed or replaced, for example because you changed the schedule or turned recurrence off. Renaming a job leaves a queued, valid firing eligible to run. This applies to the supported deployment of one backend with one worker (`UVICORN_WORKERS=1`). After changing a schedule, confirm the first run in **Job History**.
 
 Reboots queued by patch update plans are not jobs. A background worker sends and verifies them inside the policy's reboot window; see [reboot scheduling](patch-workflows.md#reboot-scheduling).
 
@@ -101,7 +101,7 @@ A host is skipped when another package operation holds it (busy), or, for a sche
 
 Job History, the Fleet Dashboard recent jobs, the activity feed and the jobs CSV export show the number of skipped hosts beside the status (`systems_skipped`; the export column is blank when the run recorded no per-system results). Job History has a **Skipped** filter and count. Runs recorded before the upgrade are read the same way without being rewritten: a host recorded as busy is counted as skipped and not also as failed, and a host recorded as skipped with the message `Cancelled before execution` is counted as not run. A run that an earlier version recorded as `completed` with a stored count of zero successful hosts is treated as `skipped` when it is used to decide a chain; one with no stored count keeps its recorded status.
 
-A job you run once (not recurring) is `completed` afterwards, or `cancelled` if cancelled, whatever its run's status was. A recurring job returns to `scheduled` and runs again at its next time.
+A job you run once (not recurring) that was not paused during the run is `completed` afterwards, or `cancelled` if cancelled, whatever its run's status was. A recurring job returns to `scheduled` and runs again at its next time, unless you saved a change while it was running: a job you paused stays paused, a changed schedule is the one honored, and turning recurrence off leaves no timer for the job.
 
 ## Failed jobs
 

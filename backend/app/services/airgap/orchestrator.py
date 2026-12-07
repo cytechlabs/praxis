@@ -24,7 +24,7 @@ Slice #2 surface (descriptor-ready → ok):
 
 Locks (PRA-160 design conversation):
   * Planner refusals do **not** create an ``airgap_bundles`` row;
-    they emit ``airgap_export_refused`` audit only. Row creation is
+    they emit ``airgap_export.refused`` audit only. Row creation is
     gated on a successful plan.
   * Failure between row insert and ``descriptor_ready`` transitions
     the row to ``status='failed'`` with structured ``error_text`` so
@@ -58,6 +58,7 @@ from ..audit_event_service import safe_emit
 from ..vault_service import VaultService
 from .descriptor_signer import sign_and_write_descriptor
 from .planner import AirgapPlanner, PlannerRefusal, serialize_request_for_audit
+from .refusal_audit import refusal_event
 from .schema import deserialize_descriptor
 from .signing_key_service import AirgapBundleSigningKeyService
 from .tar_assembler import (
@@ -138,33 +139,24 @@ class AirgapExportOrchestrator:
                 bundle_signing_fingerprint=signing_key.gpg_fingerprint,
             )
         except PlannerRefusal as exc:
-            # Audit on a fresh session — the refusal isn't tied to any
+            # Audit on a fresh session: the refusal isn't tied to any
             # particular DB transaction and shouldn't be lost if the
-            # caller's session rolls back later. Use
-            # ``airgap_export_request`` with a deterministic hash of
-            # the canonical request body as ``target_id`` so two
-            # identical refusals share an audit identity (groupable
-            # in dashboards) and audit-by-target queries work without
-            # the placeholder ``-``.
-            # 32 hex chars (128 bits) is wide enough for
-            # forensic searches in a busy fleet without being
-            # unwieldy in audit views. 16 hex was statistically fine
-            # for "this distinct request" identity but felt thin for
-            # ops at scale.
+            # caller's session rolls back later. ``target_id`` is a hash of
+            # the canonical request, so identical requests share an audit
+            # identity without the request itself being recorded.
             request_hash = hashlib.sha256(
                 request_audit_payload.encode("utf-8")
             ).hexdigest()[:32]
             safe_emit(
-                action="airgap_export_refused",
-                actor_user_id=actor_user_id,
-                target_kind="airgap_export_request",
-                target_id=request_hash,
-                context={
-                    "code": exc.code,
-                    "message": str(exc),
-                    "request": request_audit_payload,
-                    **exc.context,
-                },
+                **refusal_event(
+                    action="airgap_export.refused",
+                    target_kind="airgap_export_request",
+                    actor_user_id=actor_user_id,
+                    code=exc.code,
+                    refusal_context=exc.context,
+                    identifier="parent_bundle_id",
+                    target_id=request_hash,
+                )
             )
             raise
 
