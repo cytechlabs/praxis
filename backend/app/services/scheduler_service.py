@@ -17,6 +17,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from ..db.models import Job, JobHistory
 from ..db.session import SessionLocal
 from . import patch_reboot_settings
+from .job_timers import TIMER_STATUSES, cron_trigger, register_reconciler, wants_timer
 from .scheduler_lock import (
     SCHEDULER_JOB_KEYS,
     claim_recurring_tick,
@@ -29,32 +30,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..db.models import MirrorRepo
 
 logger = logging.getLogger(__name__)
-
-# Job statuses under which a recurring job keeps a cron timer. ``running`` is
-# included because a run is transient: the job needs its timer when it ends.
-_TIMER_STATUSES = ("scheduled", "completed", "running")
-
-
-def cron_trigger(expression: str) -> CronTrigger:
-    """The trigger a job schedule is registered with. Raises ``ValueError``
-    for an expression the scheduler cannot run."""
-    return CronTrigger.from_crontab(expression, timezone="UTC")
-
-
-def timer_inputs(job: Job) -> tuple:
-    """What a job's registration depends on. A saved change to any of these ends
-    the current registration, even if a later change restores the values."""
-    return (bool(job.is_recurring), job.schedule, job.status in _TIMER_STATUSES)
-
-
-def _wants_timer(job: Optional[Job]) -> bool:
-    """Whether the saved state of ``job`` calls for a cron timer."""
-    return bool(
-        job is not None
-        and job.is_recurring
-        and job.schedule
-        and job.status in _TIMER_STATUSES
-    )
 
 
 def _guarded(job_id: str) -> Callable:
@@ -157,7 +132,7 @@ class SchedulerService:
                 .filter(
                     Job.is_recurring.is_(True),
                     Job.schedule.isnot(None),
-                    Job.status.in_(_TIMER_STATUSES),
+                    Job.status.in_(TIMER_STATUSES),
                 )
                 .all()
             )
@@ -513,7 +488,7 @@ class SchedulerService:
                 db = SessionLocal()
                 try:
                     job = db.query(Job).filter(Job.id == job_id).first()
-                    if _wants_timer(job):
+                    if wants_timer(job):
                         self.schedule_job(job)
                     else:
                         self.unschedule_job(job_id)
@@ -570,7 +545,7 @@ class SchedulerService:
     ) -> bool:
         """Whether a delivery comes from the registration now in force and the
         saved job still asks for it."""
-        if not _wants_timer(job) or job.schedule != schedule:
+        if not wants_timer(job) or job.schedule != schedule:
             return False
         timer = self.scheduler.get_job(f"job_{job.id}")
         return timer is not None and timer.args[2] == registration
@@ -1045,8 +1020,6 @@ class SchedulerService:
         per-mirror lock supports for installs with multiple due
         mirrors at the same tick.
         """
-        from datetime import datetime
-
         from .mirror_sweep import (
             claim_and_sync_one_mirror,
             sweep_eligible_mirrors_query,
@@ -1204,3 +1177,11 @@ class SchedulerService:
 
 # Singleton instance
 scheduler_service = SchedulerService()
+
+
+def _reconcile_current(job_id: int, *, replace: bool = False) -> None:
+    """Reconcile on whichever instance ``scheduler_service`` names now."""
+    scheduler_service.reconcile_job(job_id, replace=replace)
+
+
+register_reconciler(_reconcile_current)

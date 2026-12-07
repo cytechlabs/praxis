@@ -24,6 +24,7 @@ from ..db.models import (
     system_tag,
 )
 from ..db.session import SessionLocal
+from .job_timers import cron_trigger, reconcile_timer, timer_inputs
 from .notification_service import create_notification
 
 logger = logging.getLogger(__name__)
@@ -154,13 +155,6 @@ def _skip_summary(busy: int, outside_window: int, not_run: int) -> List[str]:
     if not_run:
         parts.append(f"{not_run} systems not run (cancelled)")
     return parts
-
-
-def _reconcile_timer(job_id: int, *, replace: bool = False) -> None:
-    """Apply a committed job change to the scheduler."""
-    from .scheduler_service import scheduler_service
-
-    scheduler_service.reconcile_job(job_id, replace=replace)
 
 
 class JobService:
@@ -382,8 +376,6 @@ class JobService:
         The expression must also be one the scheduler can register; otherwise the
         job would be saved with a schedule that never fires.
         """
-        from .scheduler_service import cron_trigger
-
         if not croniter.is_valid(expression):
             raise ValueError(f"Invalid cron expression: {expression}")
         try:
@@ -588,7 +580,7 @@ class JobService:
         self.db.add(job)
         self.db.commit()
         self.db.refresh(job)
-        _reconcile_timer(job.id)
+        reconcile_timer(job.id)
 
         logger.info("Created job %d: %s", job.id, job.name)
 
@@ -605,8 +597,6 @@ class JobService:
         # PRA-281: caller must be able to see the job (out-of-scope → non-disclosing
         # not-found), and the resulting target must stay within scope so the job
         # cannot be repointed to execute out-of-scope.
-        from .scheduler_service import timer_inputs
-
         job = self._get_visible_job_or_raise(job_id)
         previous_timer_inputs = timer_inputs(job)
         eff_target_type = data.get("target_type", job.target_type)
@@ -720,7 +710,7 @@ class JobService:
         job.updated_at = datetime.utcnow()
         self.db.commit()
         self.db.refresh(job)
-        _reconcile_timer(job.id, replace=timer_inputs(job) != previous_timer_inputs)
+        reconcile_timer(job.id, replace=timer_inputs(job) != previous_timer_inputs)
 
         logger.info("Updated job %d: %s", job.id, job.name)
 
@@ -737,7 +727,7 @@ class JobService:
 
         self.db.delete(job)
         self.db.commit()
-        _reconcile_timer(job_id)
+        reconcile_timer(job_id)
 
         logger.info("Deleted job %d: %s", job_id, job_name)
 
@@ -1138,7 +1128,7 @@ class JobService:
 
         self.db.commit()
         self.db.refresh(history)
-        _reconcile_timer(job.id)
+        reconcile_timer(job.id)
 
         # Create notification (PRA-78)
         if cancelled:
@@ -1521,7 +1511,7 @@ class JobService:
             severity="warning",
             related_job_id=job.id,
         )
-        _reconcile_timer(job_id)
+        reconcile_timer(job_id)
 
         logger.info("Cancelled job %d: %s", job_id, job.name)
 
