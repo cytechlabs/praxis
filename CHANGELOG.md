@@ -10,7 +10,7 @@ released under the `vX.Y.Z` tag (images `ghcr.io/cytechlabs/praxis-backend` and
 `agent-vX.Y.Z` tag. See [docs/maintainers/release-checklist.md](docs/maintainers/release-checklist.md)
 for the release runbook.
 
-## 1.1.0 - unreleased
+## 1.1.0 - 2026-12-09
 
 A feature release. It keeps distribution advisories current from the
 publishers, ranks and remediates the resulting findings through patch policy,
@@ -137,8 +137,42 @@ means restoring the backup taken before the upgrade. See
 
 ### Security findings
 
-Scan results and any accepted findings for 1.1.0 are not recorded yet. This
-section is completed from release qualification.
+The publication gate fails on any CRITICAL finding that has an available fix.
+The full report also lists unfixed findings, so it counts more than the gate
+does. In the [preliminary validation run](https://github.com/cytechlabs/praxis/actions/runs/48375377516),
+all six gates (three images on two architectures) passed with zero fixable
+CRITICAL findings.
+
+The table counts package and advisory rows in the full report, per
+architecture, for that run:
+
+| Image | CRITICAL | HIGH |
+| --- | --- | --- |
+| Backend | 5 | 122 |
+| Frontend | 1 | 8 |
+| OpenBao runtime | 1 | 7 |
+
+- One `util-linux` advisory, reported across eight binary packages, appeared in
+  each of the backend and frontend images. A Debian package update cleared it,
+  independent of the Python and Node security fixes.
+- Six OpenBao rows (the CRITICAL row and five HIGH rows) are against one Go
+  module and are version-matching errors: OpenBao 2.6.6 contains the fixes. The
+  MiniZip finding does not apply, because the affected code is not present in
+  the images.
+
+Findings that remain are carried as documented residuals, not dismissed:
+
+- Two HIGH `go-jose` findings in the OpenBao runtime.
+- Findings in SQLite, GLib, XML libraries and other Debian packages.
+- Expat bundled with CPython, and Undici vendored by Next.js.
+
+Whether each is reachable in a given deployment is not established here. The
+carry is conditional on trusted HTTPS package mirrors, enabled signature
+verification, and the OpenBao JWT and OIDC auth methods left disabled, and is
+reassessed on 2026-12-15. Confirming these results on the final candidate
+images is a separate condition that must pass before the release is tagged. The
+release workflow produces the scan reports as build artifacts, and the public
+release index links to them.
 
 ### Known limitations
 
