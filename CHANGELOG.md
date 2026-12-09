@@ -124,6 +124,9 @@ behave differently.
   2.11.9.
 - Frontend and documentation build dependencies are refreshed, including Vite,
   source-map-js, Zod, Astro and KaTeX.
+- The backend production image moves to Python 3.14.11 in both build stages,
+  and the frontend production image moves to Node 24.24.0 across the
+  dependency, build, and runtime stages.
 
 ### Upgrade notes
 

@@ -34,14 +34,15 @@ REQUIRED_STAGES = ("builder", "runtime")
 EXPECTED_VARIANT = "slim-bookworm"
 
 # Lowest Python patch release supported by the production image.
-MINIMUM_PYTHON = (3, 14, 7)
+MINIMUM_PYTHON = (3, 14, 11)
 
 FROM_PATTERN = re.compile(
     r"^FROM\s+(?P<image>\S+)\s+AS\s+(?P<stage>\S+)\s*$",
     re.IGNORECASE,
 )
 PYTHON_TAG_PATTERN = re.compile(
-    r"^python:(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-(?P<variant>[a-z0-9.-]+)$"
+    r"^python:(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-(?P<variant>[a-z0-9.-]+)"
+    r"@sha256:(?P<digest>[0-9a-f]{64})$"
 )
 
 if not DOCKERFILE.exists():  # pragma: no cover - layout guard
@@ -89,7 +90,7 @@ def test_every_python_stage_pins_an_exact_patch_release():
         match = PYTHON_TAG_PATTERN.match(image)
         assert match, (
             f"stage '{stage}' uses '{image}'; the prod image must pin a fully "
-            "qualified python:X.Y.Z-<variant> tag, not a floating tag"
+            "qualified python:X.Y.Z-<variant>@sha256:<index digest> reference, not a floating tag"
         )
         assert match.group("variant") == EXPECTED_VARIANT, (
             f"stage '{stage}' uses variant '{match.group('variant')}'; the prod "
