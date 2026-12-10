@@ -31,6 +31,9 @@ from app.services import patch_update_plan_service as plans
 from app.services.advisory_feeds import sync as feed_sync
 from tests.helpers.enrichment_lab import Lab
 from tests.helpers.pra460_apt import AptHost, grant_plan_hosts
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import GLIBC, advisory, compute, listing
 
 PLAIN = "CVE-2099-2001"
