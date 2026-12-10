@@ -155,6 +155,72 @@ describe('ApplicationHostsTable', () => {
     expect(screen.getByText('Guided upgrade')).toBeTruthy();
   });
 
+  describe('without any release notices', () => {
+    const held = { count: 0, unverified_imports: 0, newest_published: null, last_observed: null };
+    const empty = { held, released: null, corroborated: [], problems: [], disputed: [] };
+    const withNotices = (notices: unknown, over: Partial<ApplicationAssessment> = {}) => {
+      const base = assessment(over);
+      return report({
+        servers: [
+          {
+            system_id: 7,
+            hostname: 'app-1',
+            items: [hostApp({ assessment: { ...base, vendor: { ...base.vendor, notices } as never } })],
+          },
+        ],
+      });
+    };
+
+    it('renders a package update with a complete but empty review and claims nothing', () => {
+      render(<ApplicationHostsTable report={withNotices(empty)} onChanged={vi.fn()} />);
+      expect(screen.getByTestId('assessment')).toBeTruthy();
+      expect(screen.getByText('Pinned package update')).toBeTruthy();
+      expect(screen.queryByTestId('notice-confirmed')).toBeNull();
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('renders when the server sent only the held count', () => {
+      render(<ApplicationHostsTable report={withNotices({ held })} onChanged={vi.fn()} />);
+      expect(screen.getByTestId('fix-reason').textContent).toContain('the vendor fixed this branch');
+      expect(screen.queryByTestId('notice-confirmed')).toBeNull();
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('renders a guided upgrade with its reasons when no notices are held', () => {
+      const guided = {
+        route: 'guided_upgrade' as const,
+        guided_upgrade: {
+          reasons: [{ code: 'topology_unknown', message: 'no declaration says this is single-node' }],
+          next_required_stop: '5.2.3',
+          required_stops: [],
+          reference: 'https://docs.example.com/upgrade',
+          steps: [],
+        },
+      };
+      render(<ApplicationHostsTable report={withNotices({ held }, guided)} onChanged={vi.fn()} />);
+      expect(screen.getByText('Guided upgrade')).toBeTruthy();
+      expect(screen.getByTestId('guided-upgrade').textContent).toContain('Next required stop: 5.2.3');
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('still reports a populated comparison that does not confirm the records', () => {
+      const populated = {
+        held: { ...held, count: 2 },
+        released: null,
+        corroborated: [],
+        problems: [
+          { cve_id: 'CVE-2024-6530', reason: 'a release notice names CVE-2024-6530 and no record covers it' },
+          { cve_id: null, reason: 'second' },
+        ],
+        disputed: [],
+      };
+      render(<ApplicationHostsTable report={withNotices(populated)} onChanged={vi.fn()} />);
+      const problems = screen.getByTestId('notice-problems').textContent;
+      expect(problems).toContain('CVE-2024-6530');
+      expect(problems).toContain('(and 1 more)');
+    });
+  });
+
   it('lists excluded components and the installation types that are not observed', () => {
     render(
       <ApplicationHostsTable
