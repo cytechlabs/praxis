@@ -2539,27 +2539,79 @@ def refresh_items(
 WINDOW_TZ = "UTC"
 
 
-def _open_now(schedule: Dict[str, Any], now: datetime) -> Optional[datetime]:
-    """When the window that is open at ``now`` closes, or ``None`` when closed."""
-    days = schedule.get("day_of_week") or []
+_DAY_MINUTES = 24 * 60
+
+
+def _clock_minutes(value: Any) -> Optional[int]:
+    """Minutes after midnight for ``HH:MM``; ``24:00`` is the end of the day."""
     try:
-        sh, sm = map(int, str(schedule.get("start_time", "00:00")).split(":"))
-        eh, em = map(int, str(schedule.get("end_time", "00:00")).split(":"))
+        hours, minutes = map(int, str(value).split(":"))
     except ValueError:
         return None
-    start = sh * 60 + sm
-    end = eh * 60 + em
+    total = hours * 60 + minutes
+    if hours < 0 or not 0 <= minutes <= 59 or total > _DAY_MINUTES:
+        return None
+    return total
+
+
+_UTC_NAMES = frozenset({"UTC", "Z", "ETC/UTC"})
+
+
+def _is_utc_name(value: Any) -> bool:
+    return isinstance(value, str) and value.upper() in _UTC_NAMES
+
+
+def _schedule_problem(schedule: Any) -> Optional[str]:
+    """Why a window schedule cannot be evaluated in UTC, or ``None``.
+
+    Checked before any opening is computed so a malformed record fails closed:
+    the schedule must be an object, its weekdays integers 0-6 (JSON booleans
+    compare equal to 0 and 1 but are not weekdays), its ``end_time`` supported,
+    and its time zone absent (``null`` or an empty string) or a UTC name. Any
+    other value, including ``false`` and ``0``, is a declared zone."""
+    unreadable = (
+        "the schedule cannot be evaluated or has no opening in the next 14 days"
+    )
+    if not isinstance(schedule, dict):
+        return unreadable
+    days = schedule.get("day_of_week")
+    if (
+        not isinstance(days, list)
+        or any(isinstance(d, bool) or not isinstance(d, int) for d in days)
+        or any(not 0 <= d <= 6 for d in days)
+    ):
+        return unreadable
+    declared = schedule.get("timezone")
+    if declared is not None and declared != "" and not _is_utc_name(declared):
+        return (
+            f"the schedule declares timezone {declared}, but windows "
+            "are evaluated in UTC"
+        )
+    if _clock_minutes(schedule.get("end_time", "00:00")) is None:
+        return unreadable
+    return None
+
+
+def _open_now(schedule: Dict[str, Any], now: datetime) -> Optional[datetime]:
+    """When the window that is open at ``now`` closes, or ``None`` when closed.
+
+    Closing times are calendar arithmetic from midnight so an ``end_time`` of
+    ``24:00`` closes at the start of the next day."""
+    days = schedule.get("day_of_week") or []
+    start = _clock_minutes(schedule.get("start_time", "00:00"))
+    end = _clock_minutes(schedule.get("end_time", "00:00"))
+    if start is None or end is None:
+        return None
     minutes = now.hour * 60 + now.minute
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if start <= end:
         if now.weekday() in days and start <= minutes < end:
-            return now.replace(hour=eh, minute=em, second=0, microsecond=0)
+            return midnight + timedelta(minutes=end)
         return None
     if now.weekday() in days and minutes >= start:
-        return (now + timedelta(days=1)).replace(
-            hour=eh, minute=em, second=0, microsecond=0
-        )
+        return midnight + timedelta(days=1, minutes=end)
     if (now - timedelta(days=1)).weekday() in days and minutes < end:
-        return now.replace(hour=eh, minute=em, second=0, microsecond=0)
+        return midnight + timedelta(minutes=end)
     return None
 
 
@@ -2601,19 +2653,11 @@ def window_decision(
             "message": "the maintenance window is disabled",
         }
     schedule = patch_reboot_service.parse_window_schedule(window.schedule)
-    declared = (schedule or {}).get("timezone") if schedule else None
-    if declared and str(declared).upper() not in ("UTC", "Z", "ETC/UTC"):
-        return {
-            **base,
-            "state": "unusable",
-            "usable": False,
-            "message": f"the schedule declares timezone {declared}, but windows "
-            "are evaluated in UTC",
-        }
-    next_start = (
-        patch_reboot_service.next_window_start(window, now=now) if schedule else None
-    )
-    if not schedule or next_start is None:
+    problem = _schedule_problem(schedule)
+    if problem:
+        return {**base, "state": "unusable", "usable": False, "message": problem}
+    next_start = patch_reboot_service.next_window_start(window, now=now)
+    if next_start is None:
         return {
             **base,
             "state": "unusable",
