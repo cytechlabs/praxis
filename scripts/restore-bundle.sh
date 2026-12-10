@@ -357,9 +357,12 @@ db_ready() {
     # a hung compose exec or a query that never answers cannot stall the wait.
     # The exit status is checked before the output, so stdout alone is not trusted.
     local out
-    out="$(timeout -k 5 10 docker compose "${ENV_ARGS[@]}" -p "${PROJECT}" "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" exec -T db sh -c \
-        'PGPASSWORD="${POSTGRES_PASSWORD:-}" PGCONNECT_TIMEOUT=3 PGOPTIONS="-c statement_timeout=3000" psql -X -qAtw -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}" -c "SELECT 1"' \
-        2>/dev/null)" || return 1
+    # The container-side program travels on stdin through a quoted here-document,
+    # so nothing in it is expanded on the host.
+    out="$(timeout -k 5 10 docker compose "${ENV_ARGS[@]}" -p "${PROJECT}" "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" exec -T db sh -s 2>/dev/null <<'PROBE'
+PGPASSWORD=$POSTGRES_PASSWORD PGCONNECT_TIMEOUT=3 PGOPTIONS="-c statement_timeout=3000" exec psql -X -qAtw -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}" -c "SELECT 1"
+PROBE
+    )" || return 1
     [[ "${out}" == "1" ]]
 }
 for _ in $(seq 1 60); do
