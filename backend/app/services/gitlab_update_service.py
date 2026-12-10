@@ -760,7 +760,7 @@ def _vendor_findings(
         "unresolved": [],
         "offered_affected": [],
         "identity": identity,
-        "notices": {"held": notices.summary(db)},
+        "notices": _empty_notice_review(db),
         "claimed": False,
     }
     if scheme is None or installed_up is None:
@@ -1049,6 +1049,18 @@ def _require_announcement(
         )
 
 
+def _empty_notice_review(db: Session) -> Dict[str, Any]:
+    """The notice review before any comparison, with every field present so an
+    assessment that stops early reports the same shape as a completed one."""
+    return {
+        "held": notices.summary(db),
+        "released": None,
+        "corroborated": [],
+        "problems": [],
+        "disputed": [],
+    }
+
+
 def _notice_review(
     db: Session,
     *,
@@ -1073,13 +1085,7 @@ def _notice_review(
     all problems; none of them is resolved in favour of the fix. ``disputed``
     lists the CVEs whose record and notice disagree, so their fixed version is
     never shown."""
-    review: Dict[str, Any] = {
-        "held": notices.summary(db),
-        "released": None,
-        "corroborated": [],
-        "problems": [],
-        "disputed": [],
-    }
+    review = _empty_notice_review(db)
     problems: List[Dict[str, Optional[str]]] = review["problems"]
     if claim and not review["held"]["count"]:
         problems.append(

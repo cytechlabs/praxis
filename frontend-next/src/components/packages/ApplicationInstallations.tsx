@@ -101,18 +101,21 @@ const errorText = (e: unknown): string => (e instanceof Error ? e.message : Stri
 
 /** What the official release notices say about this host's fix, beside the vendor records. */
 const NoticeEvidence: React.FC<{ review: NoticeReview }> = ({ review }) => {
-  if (review.problems.length > 0) {
+  // A server may send only the held count when it could not compare anything.
+  const problems = review.problems ?? [];
+  const corroborated = review.corroborated ?? [];
+  if (problems.length > 0) {
     return (
       <div className="text-xs text-content-muted" data-testid="notice-problems">
-        Release notices do not confirm the records: {review.problems[0].reason}
-        {review.problems.length > 1 && ` (and ${review.problems.length - 1} more)`}
+        Release notices do not confirm the records: {problems[0].reason}
+        {problems.length > 1 && ` (and ${problems.length - 1} more)`}
       </div>
     );
   }
-  if (review.corroborated.length === 0 && !review.released) return null;
+  if (corroborated.length === 0 && !review.released) return null;
   return (
     <div className="text-xs text-content-muted" data-testid="notice-confirmed">
-      Release notice confirms {review.corroborated.length > 0 ? review.corroborated.join(', ') : 'the release'}
+      Release notice confirms {corroborated.length > 0 ? corroborated.join(', ') : 'the release'}
       {review.released && (
         <>
           {': '}
