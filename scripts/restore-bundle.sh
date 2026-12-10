@@ -372,9 +372,11 @@ done
 db_ready || { echo "ERR: db never became ready" >&2; exit 1; }
 # pg_restore --clean --if-exists into the (fresh, empty) app DB. Stream the dump
 # in over stdin so no host path is translated / no dump lingers in a volume.
-compose exec -T db sh -c \
-    'pg_restore --clean --if-exists -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}"' \
-    < "${STAGING}/components/postgres.dump"
+# The single quotes are deliberate: ${POSTGRES_USER} and ${POSTGRES_DB} must be
+# expanded by the shell inside the db container (the env-file values live
+# there), never by this host shell. Stdin carries the dump, so the program
+# cannot be sent on stdin as the readiness probe is.
+compose exec -T db sh -c 'pg_restore --clean --if-exists -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}"' < "${STAGING}/components/postgres.dump" # skipcq: SH-2016
 
 # ------------------------------------------------------------------ 8. start the rest + health
 echo "==> starting the full stack"
