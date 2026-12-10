@@ -82,7 +82,7 @@ if [[ ${#COMPOSE_FILES[@]} -eq 0 ]]; then
     COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.prod.yml)
 fi
 
-for tool in docker openssl tar sha256sum; do
+for tool in docker openssl tar sha256sum timeout; do
     command -v "$tool" >/dev/null 2>&1 || { echo "ERR: '$tool' not on PATH" >&2; exit 1; }
 done
 [[ -n "${PRAXIS_BACKUP_PASSPHRASE:-}" ]] || { echo "ERR: PRAXIS_BACKUP_PASSPHRASE must be set to decrypt the bundle." >&2; exit 1; }
@@ -347,13 +347,26 @@ compose up -d --pull never --no-build db
 # container, so a customer whose custom role/name lives only in the env file
 # restores against the right role/database instead of the postgres/praxis
 # defaults.
-# Wait for postgres to accept connections.
+# The image's bootstrap server listens on the Unix socket only and is replaced
+# by the permanent server, so pg_isready on the socket can pass and then the
+# server vanish. Ready means an authenticated SELECT 1 on the permanent TCP
+# loopback endpoint as the configured role and database. The password is read
+# from the db container's own environment, never from an argument list.
+db_ready() {
+    # The host-side timeout (with a finite kill-after) bounds the whole probe, so
+    # a hung compose exec or a query that never answers cannot stall the wait.
+    # The exit status is checked before the output, so stdout alone is not trusted.
+    local out
+    out="$(timeout -k 5 10 docker compose "${ENV_ARGS[@]}" -p "${PROJECT}" "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" exec -T db sh -c \
+        'PGPASSWORD="${POSTGRES_PASSWORD:-}" PGCONNECT_TIMEOUT=3 PGOPTIONS="-c statement_timeout=3000" psql -X -qAtw -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-praxis}" -c "SELECT 1"' \
+        2>/dev/null)" || return 1
+    [[ "${out}" == "1" ]]
+}
 for _ in $(seq 1 60); do
-    if compose exec -T db sh -c 'pg_isready -U "${POSTGRES_USER:-postgres}"' >/dev/null 2>&1; then break; fi
+    if db_ready; then break; fi
     sleep 2
 done
-compose exec -T db sh -c 'pg_isready -U "${POSTGRES_USER:-postgres}"' >/dev/null 2>&1 \
-    || { echo "ERR: db never became ready" >&2; exit 1; }
+db_ready || { echo "ERR: db never became ready" >&2; exit 1; }
 # pg_restore --clean --if-exists into the (fresh, empty) app DB. Stream the dump
 # in over stdin so no host path is translated / no dump lingers in a volume.
 compose exec -T db sh -c \
