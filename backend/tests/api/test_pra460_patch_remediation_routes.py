@@ -453,7 +453,8 @@ def test_a_rule_preview_groups_cves_per_change_with_candidates_and_outcomes(
 ):
     rule = authed_client.post(f"{BASE}/rules", json={**RULE, "mode": "stage"}).json()
     preview = authed_client.post(f"{BASE}/rules/{rule['id']}/preview").json()
-    change = next(m for m in preview["matches"] if m["package_name"] == "libc6")
+    change = next((m for m in preview["matches"] if m["package_name"] == "libc6"), None)
+    assert change is not None
     assert change["candidate_version"]
     assert change["architectures"] == [
         {
