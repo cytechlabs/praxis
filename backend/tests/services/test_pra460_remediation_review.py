@@ -38,6 +38,9 @@ from app.services import patch_update_plan_service as plans
 from app.services.advisory_feeds import sync as feed_sync
 from tests.helpers.enrichment_lab import Lab
 from tests.helpers.pra460_apt import AptHost, grant_plan_hosts
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import (
     GLIBC,
     compute,
@@ -151,7 +154,9 @@ def stage_manual(db, admin_user, host_ids):
 
 def finding_for(db, host):
     snap = findings.build_snapshot(db, {host.id})
-    return next(f for f in snap.findings if f["package"]["name"] == "libc6")
+    found = next((f for f in snap.findings if f["package"]["name"] == "libc6"), None)
+    assert found is not None
+    return found
 
 
 def recollect(db, host, package, version):
@@ -834,7 +839,8 @@ def test_plan_ids_follow_whole_plan_visibility_in_every_view(db, lab, admin_user
     host_b, _ = make_host(db, lab, "b")
     result = stage_manual(db, admin_user, [host_a.id, host_b.id])
     assert len(result["plans"]) == 1
-    item = next(i for i in result["items"] if i.system_id == host_a.id)
+    item = next((i for i in result["items"] if i.system_id == host_a.id), None)
+    assert item is not None
     item.waiting = {"code": "x", "message": "m", "approval_id": 5, "detail": "plan 9"}
     item.rationale = {**item.rationale, "approval_id": 5}
     db.flush()
@@ -927,7 +933,8 @@ def test_why_waiting_reports_a_host_held_behind_the_canary(
     db.flush()
     plans.approve_directly(db, plan.id, actor_user_id=admin_user.id)
     executions.start_execution(db, plan_id=plan.id, actor_user_id=admin_user.id)
-    item_b = next(i for i in result["items"] if i.system_id == host_b.id)
+    item_b = next((i for i in result["items"] if i.system_id == host_b.id), None)
+    assert item_b is not None
     rem.refresh_item(db, item_b)
     assert item_b.waiting["code"] == "awaiting_canary"
     out = rem.why_waiting(db, finding_for(db, host_b), scope=None)
