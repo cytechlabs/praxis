@@ -10,6 +10,9 @@ from app.services import patch_execution_service as executions
 from app.services import patch_remediation_reconcile_service as recon
 from app.services import patch_remediation_service as rem
 from app.services import patch_update_plan_service as plans
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra460_remediation_review import (  # noqa: F401; pylint: disable=unused-import
     kev,
     lab,

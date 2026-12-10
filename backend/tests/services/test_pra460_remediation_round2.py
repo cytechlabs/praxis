@@ -29,6 +29,9 @@ from app.services import patch_remediation_rules_service as rules
 from app.services import patch_remediation_service as rem
 from app.services import patch_update_plan_service as plans
 from tests.helpers.pra460_apt import grant_plan_hosts
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import GLIBC
 from tests.services.test_pra460_remediation_review import (  # noqa: F401
     after_first_batch,

@@ -896,3 +896,151 @@ def test_an_execution_stopped_by_another_session_never_has_a_host_claimed(
         assert run.mutation_intent is None
     check.close()
     work.close()
+
+
+# -- a probe over the real SSH path never commits a deferred host's claim -----------------------
+
+
+# Every day from midnight to the last minute, judged at a fixed noon, so the
+# window is open whatever the wall clock says when the test runs.
+ALWAYS_OPEN = {
+    "day_of_week": [0, 1, 2, 3, 4, 5, 6],
+    "start_time": "00:00",
+    "end_time": "23:59",
+    "timezone": "UTC",
+}
+NOON = datetime(2026, 12, 9, 12, 0, 0)
+
+
+class _FakeSSHClient:
+    """The paramiko client behind the real transport: answers the package
+    probes from the inventory and records any other command as a mutation."""
+
+    def __init__(self, sessions, apt):
+        self.sessions = sessions
+        self.apt = apt
+
+    def exec_command(self, cmd_str, timeout=None):
+        import shlex
+        from types import SimpleNamespace
+
+        reader = self.sessions()
+        try:
+            result = self.apt(
+                reader, SimpleNamespace(id=self.system_id), shlex.split(cmd_str)
+            )
+        finally:
+            reader.close()
+
+        class _Stream:
+            def __init__(self, data=b""):
+                self.data = data
+                self.channel = SimpleNamespace(
+                    recv_exit_status=lambda: result.exit_code
+                )
+
+            def write(self, _data):
+                pass
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+            def read(self):
+                return self.data
+
+        return (
+            _Stream(),
+            _Stream((result.stdout or "").encode()),
+            _Stream((result.stderr or "").encode()),
+        )
+
+
+def _real_ssh_path(sessions, monkeypatch, apt):
+    """Run the real ``default_dispatch`` and ``SSHService`` over a fake paramiko
+    client. A successful connection records its state and commits, as the real
+    one does on whichever session the service was built on."""
+    from app.services import ssh_service as ssh
+
+    client = _FakeSSHClient(sessions, apt)
+
+    def get_connection(self, system_id):
+        client.system_id = system_id
+        system = self.db.query(ssh.System).filter(ssh.System.id == system_id).one()
+        self._update_system_connection_status(system, "connected")
+        return client, False
+
+    monkeypatch.setattr(ssh.SSHService, "get_connection", get_connection)
+    monkeypatch.setattr(ssh.SSHService, "close_all_connections", lambda self: None)
+
+
+def test_a_probe_over_the_real_ssh_path_never_commits_the_claim_of_a_deferred_host(
+    sessions, monkeypatch
+):
+    ids = seed(sessions, "sshdefer")
+    work = sessions()
+    work.get(rem.System, ids["host"]).transport_preference = "ssh"
+    # Known starting state, so the probe's own commit is a real transition.
+    work.query(SystemMetadata).filter_by(
+        system_id=ids["host"]
+    ).one().connection_status = "disconnected"
+    policy_id = work.query(PatchPolicy.id).scalar()
+    _closed_window(work, ids["admin"], policy_id)
+    work.close()
+    work, execution_id = _approved_manual(sessions, ids)
+    apt = AptHost(work)
+    _real_ssh_path(sessions, monkeypatch, apt)
+    seen = []
+    real_recheck = recon.host_recheck
+
+    def watched(*args, **kwargs):
+        # Another connection, at the moment of the last check: the probe has run.
+        other = sessions()
+        try:
+            run = other.query(PatchUpdateExecutionHost).one()
+            seen.append((run.state, run.started_at))
+        finally:
+            other.close()
+        return real_recheck(*args, **kwargs)
+
+    monkeypatch.setattr(recon, "host_recheck", watched)
+    summary = dispatch.dispatch_next_batch(
+        work, execution_id, actor_user_id=ids["admin"]
+    )
+    work.close()
+    assert apt.probes, "the live probe must have gone through the real SSH path"
+    assert seen == [("pending", None)]
+    assert summary.pause_reason == dispatch.PAUSE_REASON_RECHECK_FAILED
+    assert apt.calls == []  # nothing mutated the host
+
+    after = sessions()
+    run = after.query(PatchUpdateExecutionHost).one()
+    assert run.state == "pending" and run.started_at is None
+    assert run.mutation_intent is None
+    # The probe's own housekeeping is kept: disconnected -> connected, committed
+    # on its own transaction while the claim was rolled back.
+    assert (
+        after.query(SystemMetadata).filter_by(system_id=ids["host"]).one()
+    ).connection_status == "connected"
+
+    # The window opens: the same host is dispatched, once.
+    import json
+
+    from app.db.models import MaintenanceWindow
+
+    after.query(MaintenanceWindow).one().schedule = json.dumps(ALWAYS_OPEN)
+    after.commit()
+    summary = dispatch.dispatch_next_batch(
+        after, execution_id, actor_user_id=ids["admin"], clock=lambda: NOON
+    )
+    assert summary.no_pending is False
+    assert len(apt.calls) == 1
+    # The finished execution takes no second dispatch, so nothing is sent twice.
+    with pytest.raises(executions.PatchUpdateExecutionError):
+        dispatch.dispatch_next_batch(after, execution_id, actor_user_id=ids["admin"])
+    assert len(apt.calls) == 1
+    after.expire_all()
+    assert after.query(PatchUpdateExecutionHost).one().state == "succeeded"
+    after.close()
