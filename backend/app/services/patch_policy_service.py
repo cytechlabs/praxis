@@ -158,14 +158,15 @@ READINESS_NO_ENABLED_RINGS = "no_enabled_rings"
 # ---------------------------------------------------------------------------
 
 
-def _parse_hhmm(value) -> bool:
+def _parse_hhmm(value, *, end_of_day: bool = False) -> bool:
     """Validate ``HH:MM`` shape and ranges the runtime consumes.
 
     ``maintenance_window_service`` parses via ``int().split(":")`` and
     silently skips bad shapes — which is exactly the trap a policy
     can fall into if we accept anything that "looks JSON-ish." Mirror
     the runtime's parser strictly here so a bound window is
-    guaranteed-active at apply time.
+    guaranteed-active at apply time. ``24:00`` is the end of the day and is
+    accepted only where ``end_of_day`` is set (an ``end_time``).
     """
     if not isinstance(value, str):
         return False
@@ -177,6 +178,8 @@ def _parse_hhmm(value) -> bool:
         minutes = int(parts[1])
     except (TypeError, ValueError):
         return False
+    if end_of_day and hours == 24 and minutes == 0:
+        return True
     if not (0 <= hours <= 23):
         return False
     if not (0 <= minutes <= 59):
@@ -194,7 +197,8 @@ def _parse_schedule(schedule_text: Optional[str]) -> bool:
       An empty list silently disables the window at runtime, which
       would be a no-op bind.
     * ``start_time`` / ``end_time`` — present, ``HH:MM`` string,
-      hours ``[0..23]``, minutes ``[0..59]``. The runtime's
+      hours ``[0..23]``, minutes ``[0..59]`` (an ``end_time`` may also be
+      ``24:00``, the end of the day). The runtime's
       ``int().split(":")`` parser silently skips any other shape,
       which would also produce a no-op bind.
 
@@ -222,7 +226,7 @@ def _parse_schedule(schedule_text: Optional[str]) -> bool:
 
     if not _parse_hhmm(parsed.get("start_time")):
         return False
-    if not _parse_hhmm(parsed.get("end_time")):
+    if not _parse_hhmm(parsed.get("end_time"), end_of_day=True):
         return False
 
     return True
