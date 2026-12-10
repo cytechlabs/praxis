@@ -2557,6 +2557,10 @@ def _clock_minutes(value: Any) -> Optional[int]:
 _UTC_NAMES = frozenset({"UTC", "Z", "ETC/UTC"})
 
 
+def _is_utc_name(value: Any) -> bool:
+    return isinstance(value, str) and value.upper() in _UTC_NAMES
+
+
 def _schedule_problem(schedule: Any) -> Optional[str]:
     """Why a window schedule cannot be evaluated in UTC, or ``None``.
 
@@ -2578,12 +2582,11 @@ def _schedule_problem(schedule: Any) -> Optional[str]:
     ):
         return unreadable
     declared = schedule.get("timezone")
-    if declared is not None and declared != "":
-        if not isinstance(declared, str) or declared.upper() not in _UTC_NAMES:
-            return (
-                f"the schedule declares timezone {declared}, but windows "
-                "are evaluated in UTC"
-            )
+    if declared is not None and declared != "" and not _is_utc_name(declared):
+        return (
+            f"the schedule declares timezone {declared}, but windows "
+            "are evaluated in UTC"
+        )
     if _clock_minutes(schedule.get("end_time", "00:00")) is None:
         return unreadable
     return None
