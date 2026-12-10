@@ -416,13 +416,16 @@ def update_policy(
     # rings, reject the update. Disabled-staged is a legal draft state.
     new_enabled = updates.get("enabled", policy.enabled)
     new_cadence = updates.get("rollout_cadence", policy.rollout_cadence)
-    if new_enabled and new_cadence == "staged":
-        if _enabled_ring_count_for_policy(db, policy.id) == 0:
-            raise PatchPolicyError(
-                f"cannot leave enabled staged policy {policy.slug!r} "
-                "with no enabled bound rings; bind an enabled ring "
-                "first or keep the policy disabled until ready"
-            )
+    if (
+        new_enabled
+        and new_cadence == "staged"
+        and _enabled_ring_count_for_policy(db, policy.id) == 0
+    ):
+        raise PatchPolicyError(
+            f"cannot leave enabled staged policy {policy.slug!r} "
+            "with no enabled bound rings; bind an enabled ring "
+            "first or keep the policy disabled until ready"
+        )
 
     # Slice 3 staged-to-immediate guard: rolling a policy back to
     # ``immediate`` while it still has ring bindings would orphan the
@@ -450,6 +453,13 @@ def update_policy(
 
     db.commit()
     db.refresh(policy)
+    # Field names only, never values; the route layer owns authorization.
+    logger.info(
+        "patch policy id=%s updated by user id=%s (fields: %s)",
+        policy_id,
+        actor_user_id,
+        ", ".join(sorted(updates)),
+    )
     _recompute_patch_smart_groups(db)
     return policy
 
