@@ -790,12 +790,14 @@ def _emit_unrecorded_wave_completions(
                 elif row.state == patch_reboot_service.REBOOT_STATE_SKIPPED:
                     actions.append(patch_reboot_service.AUDIT_REBOOT_SKIPPED)
                 for action in [] if direct else actions:
-                    patch_reboot_service._emit_reboot_audit(
-                        action=action,
-                        row=row,
-                        actor_user_id=actor_user_id,
-                        actor_username=actor_username,
-                        actor_ip=actor_ip,
+                    safe_emit(
+                        **patch_reboot_service.reboot_audit_event(
+                            action=action,
+                            row=row,
+                            actor_user_id=actor_user_id,
+                            actor_username=actor_username,
+                            actor_ip=actor_ip,
+                        )
                     )
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(
@@ -1223,7 +1225,7 @@ def _preflight_versions_for_host(
         .filter(PatchUpdatePlanPreflightSnapshot.plan_host_id == plan_host_id)
         .all()
     )
-    return {pkg: ver for pkg, ver in rows}
+    return dict(rows)
 
 
 def _policy_path(db: Session, sp: PatchUpdatePlanSelectedPackage) -> str:
