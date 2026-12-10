@@ -286,6 +286,12 @@ if args[:1] == ["volume"]:
     sys.exit(0)
 if args[:1] == ["compose"]:
     rest = args[1:]
+    # The database readiness probe is a SELECT 1 program on stdin (exec ... sh -s)
+    # and is answered the way a ready database answers; every other operation
+    # still succeeds silently.
+    if "exec" in rest and rest[-2:] == ["sh", "-s"] and "SELECT 1" in sys.stdin.read():
+        print("1")
+        sys.exit(0)
     if "config" not in rest:
         sys.exit(0)
     flags = profile_flags(rest)
