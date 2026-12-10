@@ -15,7 +15,7 @@ from app.services import patch_execution_dispatch_service as dispatch
 
 
 @pytest.fixture(autouse=True)
-def probes_on_the_fixture_connection(monkeypatch, db):
+def probes_on_the_fixture_connection(monkeypatch):
     monkeypatch.setattr(
         dispatch,
         "_isolated_session",

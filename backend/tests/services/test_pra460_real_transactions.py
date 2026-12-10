@@ -10,6 +10,7 @@ transactional would show.
 
 from __future__ import annotations
 
+import io
 import os
 import socket
 import subprocess
@@ -920,7 +921,7 @@ class _FakeSSHClient:
         self.sessions = sessions
         self.apt = apt
 
-    def exec_command(self, cmd_str, timeout=None):
+    def exec_command(self, cmd_str, **_options):
         import shlex
         from types import SimpleNamespace
 
@@ -932,24 +933,14 @@ class _FakeSSHClient:
         finally:
             reader.close()
 
-        class _Stream:
+        class _Stream(io.BytesIO):
+            """A real in-memory stream with the channel paramiko attaches."""
+
             def __init__(self, data=b""):
-                self.data = data
+                super().__init__(data)
                 self.channel = SimpleNamespace(
                     recv_exit_status=lambda: result.exit_code
                 )
-
-            def write(self, _data):
-                pass
-
-            def flush(self):
-                pass
-
-            def close(self):
-                pass
-
-            def read(self):
-                return self.data
 
         return (
             _Stream(),

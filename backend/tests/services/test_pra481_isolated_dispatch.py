@@ -27,7 +27,7 @@ from tests.services.test_pra460_real_transactions import (  # noqa: F401; pylint
 
 def _claimed_host(sessions_factory, ids):
     """A session holding a flushed, uncommitted claim on the execution's host."""
-    work, execution_id = _approved_manual(sessions_factory, ids)
+    work, _ = _approved_manual(sessions_factory, ids)
     run = work.query(PatchUpdateExecutionHost).one()
     run.state = dispatch.EXECUTION_HOST_STATE_RUNNING
     work.flush()
@@ -46,7 +46,7 @@ def test_the_dispatch_runs_on_its_own_session_with_the_system_loaded_in_it(
     sessions, monkeypatch
 ):
     ids = seed(sessions, "iso")
-    work, run = _claimed_host(sessions, ids)
+    work, _ = _claimed_host(sessions, ids)
     system = work.get(System, ids["host"])
     seen = {}
 
@@ -173,11 +173,11 @@ def test_a_session_bound_to_one_open_connection_is_isolated_on_its_engine(
     runs on a different connection from the same engine, and its commit neither
     sees nor persists that claim."""
     ids = seed(sessions, "iso-conn")
-    _work, _execution = _approved_manual(sessions, ids)
-    _work.close()
+    held_work, _ = _approved_manual(sessions, ids)
+    held_work.close()
     seen = {}
 
-    def spy(db, target, cmd):
+    def spy(db, target, _cmd):
         seen["db"] = db
         seen["target_id"] = target.id
         seen["claim_visible"] = (

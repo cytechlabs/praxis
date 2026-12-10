@@ -2808,8 +2808,8 @@ def dispatch_next_batch(
 
     probe_callable: Optional[DispatchCallable] = None
     if dispatch_callable is None:
-        dispatch_callable = lambda system, cmd: default_dispatch(db, system, cmd)
-        probe_callable = lambda system, cmd: isolated_default_dispatch(db, system, cmd)
+        dispatch_callable = functools.partial(default_dispatch, db)
+        probe_callable = functools.partial(isolated_default_dispatch, db)
 
     audit_actor = {
         "actor_user_id": actor_user_id,
