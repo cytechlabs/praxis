@@ -72,7 +72,8 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import func, null
-from sqlalchemy.orm import Session
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, joinedload
 
 from ..db.models import (
     Package,
@@ -375,6 +376,60 @@ def default_dispatch(db: Session, system: System, cmd: List[str]) -> DispatchRes
             await broker_client.__aexit__(None, None, None)
 
     return _run_async_from_sync(_run())
+
+
+def _isolated_session(db: Session) -> Session:
+    """A session on its own connection from the engine ``db`` is bound to, even
+    when ``db`` is bound to one open connection. It is configured as the
+    application sessions are, so a commit does not expire what was validated."""
+    bind = db.get_bind()
+    return Session(
+        bind=bind.engine if isinstance(bind, Connection) else bind,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+
+def _route(system: System) -> Tuple[Any, ...]:
+    metadata = system.system_metadata
+    return (
+        system.id,
+        system.hostname,
+        str(system.ip_address),
+        system.transport_preference,
+        system.credentials_id,
+        metadata.ssh_port if metadata is not None else None,
+    )
+
+
+def isolated_default_dispatch(
+    db: Session, system: System, cmd: List[str]
+) -> DispatchResult:
+    """:func:`default_dispatch` for a read-only probe made while ``db`` holds an
+    uncommitted claim, on a session of its own.
+
+    The SSH service commits its connection housekeeping, which on ``db`` would
+    also persist the claim. Here the system is loaded in the probe's own
+    session and must be the target the claim was made on; a changed route or
+    credential is refused unsent, never rebound. Commands that change the host
+    are sent on ``db`` with :func:`default_dispatch`.
+
+    The probe holds a second connection while it runs. If none is free within
+    the pool timeout the call raises, the revalidation records a failed probe,
+    and the host is failed with ``candidate_revalidation_failed``; it is not
+    deferred."""
+    own = _isolated_session(db)
+    try:
+        target = own.get(System, system.id)
+        if target is None or _route(target) != _route(system):
+            return DispatchResult(
+                exit_code=-1,
+                error=ERROR_CODE_TRANSPORT_UNAVAILABLE,
+                stderr="the target is not the one the host was claimed on",
+            )
+        return default_dispatch(own, target, cmd)
+    finally:
+        own.close()
 
 
 def _run_async_from_sync(coro: Awaitable) -> Any:
@@ -735,12 +790,14 @@ def _emit_unrecorded_wave_completions(
                 elif row.state == patch_reboot_service.REBOOT_STATE_SKIPPED:
                     actions.append(patch_reboot_service.AUDIT_REBOOT_SKIPPED)
                 for action in [] if direct else actions:
-                    patch_reboot_service._emit_reboot_audit(
-                        action=action,
-                        row=row,
-                        actor_user_id=actor_user_id,
-                        actor_username=actor_username,
-                        actor_ip=actor_ip,
+                    safe_emit(
+                        **patch_reboot_service.reboot_audit_event(
+                            action=action,
+                            row=row,
+                            actor_user_id=actor_user_id,
+                            actor_username=actor_username,
+                            actor_ip=actor_ip,
+                        )
                     )
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(
@@ -1168,7 +1225,7 @@ def _preflight_versions_for_host(
         .filter(PatchUpdatePlanPreflightSnapshot.plan_host_id == plan_host_id)
         .all()
     )
-    return {pkg: ver for pkg, ver in rows}
+    return dict(rows)
 
 
 def _policy_path(db: Session, sp: PatchUpdatePlanSelectedPackage) -> str:
@@ -2103,6 +2160,7 @@ def _dispatch_target(
     if turn.execution_host.system_id_snapshot is not None:
         system = (
             db.query(System)
+            .options(joinedload(System.system_metadata))
             .filter(System.id == turn.execution_host.system_id_snapshot)
             .first()
         )
@@ -2483,6 +2541,7 @@ def _process_host(
     actor_username: Optional[str],
     actor_ip: Optional[str],
     dispatch_callable: DispatchCallable,
+    probe_callable: Optional[DispatchCallable] = None,
     clock: Optional[Callable[[], datetime]] = None,
     automatic: bool = False,
 ) -> Dict[str, Any]:
@@ -2539,7 +2598,7 @@ def _process_host(
             db,
             system=system,
             selected_packages=selected_packages,
-            dispatch_callable=dispatch_callable,
+            dispatch_callable=probe_callable or dispatch_callable,
             actor=actor,
         )
     if failures:
@@ -2749,8 +2808,10 @@ def dispatch_next_batch(
             f"'{EXECUTION_STATE_RUNNING}' executions may dispatch"
         )
 
+    probe_callable: Optional[DispatchCallable] = None
     if dispatch_callable is None:
-        dispatch_callable = lambda system, cmd: default_dispatch(db, system, cmd)
+        dispatch_callable = functools.partial(default_dispatch, db)
+        probe_callable = functools.partial(isolated_default_dispatch, db)
 
     audit_actor = {
         "actor_user_id": actor_user_id,
@@ -2812,6 +2873,7 @@ def dispatch_next_batch(
                 actor_username=actor_username,
                 actor_ip=actor_ip,
                 dispatch_callable=dispatch_callable,
+                probe_callable=probe_callable,
                 clock=clock,
                 automatic=automatic,
             )

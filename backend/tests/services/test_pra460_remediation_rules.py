@@ -31,6 +31,9 @@ from app.services import patch_update_plan_service as plans
 from app.services.advisory_feeds import sync as feed_sync
 from tests.helpers.enrichment_lab import Lab
 from tests.helpers.pra460_apt import AptHost, grant_plan_hosts
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import GLIBC, advisory, compute, listing
 
 PLAIN = "CVE-2099-2001"
@@ -454,9 +457,15 @@ def test_an_approved_automatic_plan_is_dispatched_and_verified_from_evidence(
         "patch_remediation.status_changed",
     ):
         assert expected in actions, actions
-    approved = next(e for e in events if e["action"] == "patch_update_plan.approved")
+    approved = next(
+        (e for e in events if e["action"] == "patch_update_plan.approved"), None
+    )
+    assert approved is not None
     assert approved["actor_user_id"] == admin_user.id
-    staged = next(e for e in events if e["action"] == "patch_remediation.staged")
+    staged = next(
+        (e for e in events if e["action"] == "patch_remediation.staged"), None
+    )
+    assert staged is not None
     assert staged["context"]["rule_ids"] == [rule.id]
     assert staged["context"]["cves"][0]["cve_id"] == GLIBC
 

@@ -26,6 +26,9 @@ from app.services import patch_remediation_service as rem
 from app.services import patch_update_plan_service as plans
 from app.services.advisory_feeds import sync as feed_sync
 from tests.helpers.enrichment_lab import Lab
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import GLIBC, load_catalog
 from tests.services.test_pra460_remediation_rules import host_with_cve, make_policy
 
@@ -450,7 +453,8 @@ def test_a_rule_preview_groups_cves_per_change_with_candidates_and_outcomes(
 ):
     rule = authed_client.post(f"{BASE}/rules", json={**RULE, "mode": "stage"}).json()
     preview = authed_client.post(f"{BASE}/rules/{rule['id']}/preview").json()
-    change = next(m for m in preview["matches"] if m["package_name"] == "libc6")
+    change = next((m for m in preview["matches"] if m["package_name"] == "libc6"), None)
+    assert change is not None
     assert change["candidate_version"]
     assert change["architectures"] == [
         {

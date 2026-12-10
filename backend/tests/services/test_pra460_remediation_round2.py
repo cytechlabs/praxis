@@ -29,6 +29,9 @@ from app.services import patch_remediation_rules_service as rules
 from app.services import patch_remediation_service as rem
 from app.services import patch_update_plan_service as plans
 from tests.helpers.pra460_apt import grant_plan_hosts
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.services.test_pra207_patch_findings import GLIBC
 from tests.services.test_pra460_remediation_review import (  # noqa: F401
     after_first_batch,
@@ -311,8 +314,10 @@ def test_a_failed_attempt_stays_unreconciled_until_fresh_inventory_arrives(
     assert not (item.verification or {}).get("reconciled")
     # The same package cannot be retried on the old inventory.
     proposal = next(
-        p for p in rem.build_proposals(db, {host.id}) if p["package_name"] == "libc6"
+        (p for p in rem.build_proposals(db, {host.id}) if p["package_name"] == "libc6"),
+        None,
     )
+    assert proposal is not None
     assert proposal["state"] == "blocked"
     assert proposal["blocking"][0]["code"] == rem.BLOCK_EVIDENCE_AFTER_FAILURE
 
@@ -386,7 +391,8 @@ def test_the_waiting_explanation_for_a_scoped_viewer_is_neutral_about_other_host
 
     host_a, host_b = _leak_probe(db, lab, admin_user, kev)
     snap = findings.build_snapshot(db, {host_a.id})
-    finding = next(f for f in snap.findings if f["package"]["name"] == "libc6")
+    finding = next((f for f in snap.findings if f["package"]["name"] == "libc6"), None)
+    assert finding is not None
     waiting = rem.why_waiting(db, finding, scope={host_a.id})
     text = json.dumps(waiting, default=str)
     assert "hidden-b-secret" not in text and f"host {host_b.id}" not in text

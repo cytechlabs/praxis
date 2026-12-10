@@ -18,6 +18,9 @@ from app.db.models import Credential, Group, HostFacts, PackageUpdate, System
 from app.services import patch_execution_dispatch_service as dispatch
 from app.services import patch_policy_service
 from app.services.ssh_service import SSHService
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "third_party"
 REPO = "http://127.0.0.1:8001"

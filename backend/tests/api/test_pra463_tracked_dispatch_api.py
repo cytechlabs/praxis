@@ -19,6 +19,9 @@ from tests.helpers.grafana import (  # noqa: F401; pylint: disable=unused-import
     refusals_in_test_transaction,
     vendor_repository,
 )
+from tests.helpers.probe_session import (  # noqa: F401; pylint: disable=unused-import
+    probes_on_the_fixture_connection,
+)
 from tests.helpers.third_party import (  # noqa: F401; pylint: disable=unused-import
     cred,
     group,
