@@ -145,7 +145,10 @@ def _ensure_metadata(db: Session, system: System) -> SystemMetadata:
 
 
 def is_host_cooling_down(
-    db: Session, system: System, *, now: Optional[datetime] = None
+    db: Session,  # positional (db, system) contract kept for callers; skipcq: PYL-W0613
+    system: System,
+    *,
+    now: Optional[datetime] = None,
 ) -> Optional[float]:
     """Seconds remaining in an active cooldown, or ``None`` if the host is not
     cooling down (never tripped, or the window elapsed)."""
@@ -510,6 +513,7 @@ def configure_host_key_policy(
         security_policy is not None
         and security_policy.require_host_key_verification is False
     ):
+        # Reached only when a persisted policy disables verification; skipcq: BAN-B507
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         return
 
@@ -1020,8 +1024,9 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
     # ephemeral (reconcile/provisioning) SSHService instances never orphan a
     # Paramiko client — which showed up as long-lived `sshd: praxis@notty`
     # sessions piling up on managed hosts.
+    @staticmethod
     def _close_client_quietly(
-        self, client: paramiko.SSHClient, hostname: str, *, reason: str
+        client: paramiko.SSHClient, hostname: str, *, reason: str
     ) -> None:
         """Close a Paramiko client (transport + socket), swallowing errors."""
         try:
@@ -1209,7 +1214,8 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
             )
             return False, str(e)
 
-    def validate_ssh_key(self, ssh_key: str, passphrase: Optional[str] = None) -> bool:
+    @staticmethod
+    def validate_ssh_key(ssh_key: str, passphrase: Optional[str] = None) -> bool:
         """True when ``ssh_key`` is a usable credential private key.
 
         Applies the same format and algorithm-appropriate strength rules as the
@@ -1311,7 +1317,8 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Failed to fire host_key_changed notification: %s", e)
 
-    def _build_disabled_algorithms(self, system: System) -> Dict[str, List[str]]:
+    @staticmethod
+    def _build_disabled_algorithms(system: System) -> Dict[str, List[str]]:
         """The system's algorithm policy, as paramiko's ``disabled_algorithms``.
 
         A system without a policy still gets the retired-algorithm floor, so
@@ -2054,6 +2061,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
 
         return results
 
+    # One patchable channel loop owns deadline, caps and cleanup; skipcq: PYL-R0201, PY-R1000
     def _run_bounded_command(
         self,
         client: paramiko.SSHClient,
@@ -2080,6 +2088,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         chan = transport.open_session()
         try:
             chan.settimeout(0.0)  # non-blocking recv; we drive the deadline
+            # Execution primitive; command governance is enforced by callers; skipcq: BAN-B601
             chan.exec_command(command)
             if stdin_data is not None:
                 try:
@@ -2256,6 +2265,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         )
         return result
 
+    # Instance method kept for the service's self-call contract; skipcq: PYL-R0201
     def _connect_outcome(self, err: Exception) -> str:
         """Operator-readable outcome for a failed CONNECT."""
         if isinstance(err, HostCoolingDownError):
@@ -2337,6 +2347,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
             except Exception:  # pylint: disable=broad-except
                 pass
 
+    # Each sudo method, its Vault secret and the run record share one path; skipcq: PY-R1000
     def execute_privileged_command(
         self,
         system_id: int,

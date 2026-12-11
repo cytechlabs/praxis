@@ -645,6 +645,7 @@ class PackageService:
             "Supported: Ubuntu, Debian, CentOS, RHEL, Rocky, Alma, Fedora, Oracle."
         )
 
+    # Instance method kept for the service's self-call and patch contract; skipcq: PYL-R0201
     def _get_commands(self, pkg_manager: str) -> Dict[str, str]:
         """Get the command set for a package manager."""
         commands = PKG_COMMANDS.get(pkg_manager)

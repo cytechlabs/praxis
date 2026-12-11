@@ -269,6 +269,7 @@ class JobService:
         if not resolved or not resolved.issubset(self.scope):
             raise ValueError("resolved target systems are outside your access scope")
 
+    # One branch per target type keeps target resolution in one place; skipcq: PY-R1000
     def _resolve_target_systems(self, job: Job) -> List[System]:
         """Convert target_type/target_ids to a list of System objects."""
         if job.target_type == "all":
@@ -384,7 +385,8 @@ class JobService:
 
         return []
 
-    def _validate_cron(self, expression: str) -> bool:
+    @staticmethod
+    def _validate_cron(expression: str) -> bool:
         """Validate a cron expression. Raises ValueError if invalid.
 
         The expression must also be one the scheduler can register; otherwise the
@@ -398,7 +400,8 @@ class JobService:
             raise ValueError(f"Invalid cron expression: {expression}") from e
         return True
 
-    def _calculate_next_run(self, cron_expression: str) -> datetime:
+    @staticmethod
+    def _calculate_next_run(cron_expression: str) -> datetime:
         """Calculate the next run time from a cron expression."""
         cron = croniter(cron_expression, datetime.utcnow())
         return cron.get_next(datetime)
@@ -455,7 +458,8 @@ class JobService:
 
         return result
 
-    def _history_to_dict(self, history: JobHistory) -> Dict[str, Any]:
+    @staticmethod
+    def _history_to_dict(history: JobHistory) -> Dict[str, Any]:
         """Convert a JobHistory model to a dictionary."""
         entries = json.loads(history.result) if history.result else None
         result = {
@@ -482,6 +486,7 @@ class JobService:
             result["job_type"] = "unknown"
         return result
 
+    # All inputs are validated together before the job is stored; skipcq: PY-R1000
     def create_job(self, data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
         """Create a new job."""
         valid_types = {"update", "security_update", "audit", "package_scan"}
@@ -604,6 +609,7 @@ class JobService:
             "job": self._job_to_dict(job),
         }
 
+    # The merged target and schedule are revalidated before any write; skipcq: PY-R1000
     def update_job(
         self, job_id: int, data: Dict[str, Any], user_id: int
     ) -> Dict[str, Any]:
@@ -883,6 +889,7 @@ class JobService:
         self.db.refresh(history)
         return history
 
+    # Window gating, per-host execution and run recording share one run; skipcq: PY-R1000
     def run_job(
         self,
         job_id: int,
@@ -985,7 +992,7 @@ class JobService:
 
                 mw_db = SessionLocal()
                 try:
-                    in_window, window_info = is_in_maintenance_window(mw_db, system_id)
+                    in_window, _ = is_in_maintenance_window(mw_db, system_id)
                     if not in_window:
                         next_win = get_next_window(mw_db, system_id)
                         next_msg = ""
@@ -1220,8 +1227,8 @@ class JobService:
             "history": self._history_to_dict(history),
         }
 
+    @staticmethod
     def _execute_on_system(
-        self,
         pkg_service: Any,
         job_type: str,
         system: System,
