@@ -32,7 +32,7 @@ def _is_type_disabled(db: Session, user_id: int, event_type: str) -> bool:
 
 def create_notification(
     db: Session,
-    type: str,  # noqa: A002 — matches model column name
+    type: str,  # noqa: A002; keyword matches the model column; skipcq: PYL-W0622
     title: str,
     message: str,
     severity: str = "info",

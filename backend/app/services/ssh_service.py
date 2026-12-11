@@ -145,7 +145,10 @@ def _ensure_metadata(db: Session, system: System) -> SystemMetadata:
 
 
 def is_host_cooling_down(
-    db: Session, system: System, *, now: Optional[datetime] = None
+    db: Session,  # positional (db, system) contract kept for callers; skipcq: PYL-W0613
+    system: System,
+    *,
+    now: Optional[datetime] = None,
 ) -> Optional[float]:
     """Seconds remaining in an active cooldown, or ``None`` if the host is not
     cooling down (never tripped, or the window elapsed)."""
@@ -510,6 +513,7 @@ def configure_host_key_policy(
         security_policy is not None
         and security_policy.require_host_key_verification is False
     ):
+        # Reached only when a persisted policy disables verification; skipcq: BAN-B507
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         return
 
@@ -2057,6 +2061,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
 
         return results
 
+    # One patchable channel loop owns deadline, caps and cleanup; skipcq: PYL-R0201, PY-R1000
     def _run_bounded_command(
         self,
         client: paramiko.SSHClient,
@@ -2083,6 +2088,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         chan = transport.open_session()
         try:
             chan.settimeout(0.0)  # non-blocking recv; we drive the deadline
+            # Execution primitive; command governance is enforced by callers; skipcq: BAN-B601
             chan.exec_command(command)
             if stdin_data is not None:
                 try:
@@ -2259,6 +2265,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         )
         return result
 
+    # Instance method kept for the service's self-call contract; skipcq: PYL-R0201
     def _connect_outcome(self, err: Exception) -> str:
         """Operator-readable outcome for a failed CONNECT."""
         if isinstance(err, HostCoolingDownError):
@@ -2340,6 +2347,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
             except Exception:  # pylint: disable=broad-except
                 pass
 
+    # Each sudo method, its Vault secret and the run record share one path; skipcq: PY-R1000
     def execute_privileged_command(
         self,
         system_id: int,

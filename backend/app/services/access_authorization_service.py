@@ -512,6 +512,7 @@ def resolve_desired_login_roles(
     }
 
 
+# Every applicable grant is weighed in one place for one auditable decision; skipcq: PY-R1000
 def authorize_action(
     db: Session,
     user: User,
@@ -638,7 +639,9 @@ def authorize_action(
 
 
 def has_fresh_totp(
-    db: Session, user_id: int, window_s: int = DEFAULT_TOTP_WINDOW_S
+    db: Session,
+    user_id: int,
+    window_s: int = DEFAULT_TOTP_WINDOW_S,  # expiry fixed when recorded; skipcq: PYL-W0613
 ) -> bool:
     """True when the user has a TotpChallenge row that hasn't yet expired."""
     now = datetime.utcnow()

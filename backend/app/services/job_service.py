@@ -269,6 +269,7 @@ class JobService:
         if not resolved or not resolved.issubset(self.scope):
             raise ValueError("resolved target systems are outside your access scope")
 
+    # One branch per target type keeps target resolution in one place; skipcq: PY-R1000
     def _resolve_target_systems(self, job: Job) -> List[System]:
         """Convert target_type/target_ids to a list of System objects."""
         if job.target_type == "all":
@@ -485,6 +486,7 @@ class JobService:
             result["job_type"] = "unknown"
         return result
 
+    # All inputs are validated together before the job is stored; skipcq: PY-R1000
     def create_job(self, data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
         """Create a new job."""
         valid_types = {"update", "security_update", "audit", "package_scan"}
@@ -607,6 +609,7 @@ class JobService:
             "job": self._job_to_dict(job),
         }
 
+    # The merged target and schedule are revalidated before any write; skipcq: PY-R1000
     def update_job(
         self, job_id: int, data: Dict[str, Any], user_id: int
     ) -> Dict[str, Any]:
@@ -886,6 +889,7 @@ class JobService:
         self.db.refresh(history)
         return history
 
+    # Window gating, per-host execution and run recording share one run; skipcq: PY-R1000
     def run_job(
         self,
         job_id: int,

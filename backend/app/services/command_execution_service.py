@@ -77,6 +77,7 @@ class CommandExecutionService:
         self._active_executions = {}  # execution_id -> execution_info
         self._execution_lock = threading.RLock()
 
+    # Validation, approval gate, execution and recording form one ordered path; skipcq: PY-R1000
     def execute_command(  # pylint: disable=too-many-locals
         self,
         system_id: int,
@@ -548,6 +549,7 @@ class CommandExecutionService:
                     pass
 
                 # Check resource limits (simplified for SSH execution)
+                # Deliberate no-op: memory limits need remote monitoring; skipcq: PTC-W0047
                 if resource_limits and resource_limits.max_memory_bytes:
                     # Note: Resource monitoring for SSH commands is limited
                     # This would require additional tools on the remote system
