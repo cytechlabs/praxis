@@ -645,6 +645,7 @@ class PackageService:
             "Supported: Ubuntu, Debian, CentOS, RHEL, Rocky, Alma, Fedora, Oracle."
         )
 
+    # Instance method kept for the service's self-call and patch contract; skipcq: PYL-R0201
     def _get_commands(self, pkg_manager: str) -> Dict[str, str]:
         """Get the command set for a package manager."""
         commands = PKG_COMMANDS.get(pkg_manager)
@@ -1322,6 +1323,7 @@ class PackageService:
                 )
             ),
             severity="warning" if unverified else "info",
+            scope_system_id=system.id,
         )
 
     @staticmethod
@@ -2054,6 +2056,7 @@ class PackageService:
                 title=f"Security updates available: {system.hostname}",
                 message=f"{updates_found} security update(s) found",
                 severity="warning",
+                scope_system_id=system.id,
             )
 
         return self._security_scan_summary(

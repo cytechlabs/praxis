@@ -74,9 +74,9 @@ from .scheduler_models import (  # noqa: F401; pylint: disable=unused-import
 )
 
 # Import SSH security models to make them available for relationships
-from .ssh_security_models import SSHHostKey  # pylint: disable=unused-import
-from .ssh_security_models import SSHSecurityLog  # pylint: disable=unused-import
 from .ssh_security_models import (  # noqa: F401; pylint: disable=unused-import
+    SSHHostKey,
+    SSHSecurityLog,
     SSHSecurityPolicy,
 )
 
@@ -4582,11 +4582,91 @@ class Notification(Base):  # pylint: disable=too-few-public-methods
         nullable=True,
         index=True,
     )
+    # The host a notification is about, when it is about one. ``host_scoped``
+    # marks a row that may be shown only to readers whose fleet scope covers
+    # that host. The id is deliberately not a foreign key: a notification must
+    # outlive its host, and the id of a deleted host is never in a reader's
+    # scope, so such a row is then shown to tenant-wide readers only. A row is
+    # never given a host by reading its text.
+    system_id = Column(Integer, nullable=True, index=True)
+    # The credential a notification reports on. A credential notification is
+    # also read through the credential's current links; the reference is cleared
+    # (not left dangling) when the credential is deleted, and
+    # ``credential_scoped`` keeps the notification closed after that.
+    credential_id = Column(
+        Integer,
+        ForeignKey("credentials.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # Set for every notification that names a credential. It outlives the
+    # reference: once the credential is gone, the notification can no longer be
+    # read through it and is shown to tenant-wide readers only.
+    credential_scoped = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    host_scoped = Column(Boolean, nullable=False, default=False, server_default="false")
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
     user = relationship("User")
     job = relationship("Job")
+
+
+class NotificationHost(Base):  # pylint: disable=too-few-public-methods
+    """One host a multi-host notification (a job run, a bulk operation, a
+    credential) concerns, as it stood when the notification was raised.
+
+    A host-scoped notification with hosts is shown to a reader only while every
+    one of its hosts is inside the reader's current fleet scope, the same rule
+    that governs the resource itself. The id is not a foreign key, so the record
+    outlives a deleted host (which is then in no one's scope).
+    """
+
+    __tablename__ = "notification_hosts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notification_id = Column(
+        Integer, ForeignKey("notifications.id", ondelete="CASCADE"), nullable=False
+    )
+    system_id = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("notification_id", "system_id", name="uq_notification_hosts"),
+        Index("ix_notification_hosts_system", "system_id"),
+    )
+
+
+class NotificationRead(Base):  # pylint: disable=too-few-public-methods
+    """One reader's read mark on a notification addressed to every user.
+
+    A notification addressed to one user keeps its state in
+    ``Notification.is_read``. A broadcast has many readers, so each reader's
+    mark is its own row here; ``Notification.is_read`` on a broadcast only
+    carries a mark made before per-reader state existed.
+    """
+
+    __tablename__ = "notification_reads"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    notification_id = Column(
+        Integer, ForeignKey("notifications.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    read_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("notification_id", "user_id", name="uq_notification_reads"),
+        Index("ix_notification_reads_user", "user_id"),
+    )
 
 
 class OperatorNotice(Base):  # pylint: disable=too-few-public-methods
@@ -4810,7 +4890,7 @@ class AlertHistory(Base):  # pylint: disable=too-few-public-methods
     event_type = Column(String(50), nullable=False)
     message = Column(Text, nullable=True)
     sent_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    # pending, sent, failed, dead_letter (PRA-125)
+    # Delivery status values, not code: pending, sent, failed, dead_letter; skipcq: PY-W0069
     status = Column(String(20), nullable=False)
     error_message = Column(Text, nullable=True)
     response_code = Column(Integer, nullable=True)

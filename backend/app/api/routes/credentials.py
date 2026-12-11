@@ -26,7 +26,10 @@ from app.api.schemas.credentials import (
 from app.core.auth import get_current_user, require_role
 from app.db.models import Credential, System, User
 from app.db.session import get_db
-from app.services.access_authorization_service import scoped_system_ids
+from app.services.access_authorization_service import (
+    credential_visible_to_scope,
+    scoped_system_ids,
+)
 from app.services.notification_service import create_notification
 from app.services.vault_service import VaultConnectionError, VaultService
 
@@ -36,20 +39,15 @@ router = APIRouter(tags=["credentials"])
 
 
 def _credential_visible_to_scope(credential: Credential, scope) -> bool:
-    """PRA-281: a credential is host-derived through the systems it is linked to.
+    """PRA-281: see ``access_authorization_service.credential_visible_to_scope``,
+    the one rule for credentials and the records that name them."""
+    return credential_visible_to_scope(credential, scope)
 
-    Admin (scope ``None``) sees all. A scoped caller may see/reveal/mutate a
-    credential only when it is linked to at least one system AND EVERY linked
-    system is in scope. This fails closed for:
-      * mixed usage (some linked systems out of scope) — returning a partial
-        ``systems`` list would leak that other, hidden hosts share the secret;
-      * unattached credentials (no linked systems) — tenant-wide secret inventory
-        that a scoped caller has no host-derived claim on.
-    """
-    if scope is None:
-        return True
-    linked = {s.id for s in credential.systems}
-    return bool(linked) and linked.issubset(scope)
+
+def _linked_system_ids(credential: Credential) -> set:
+    """The systems a credential is linked to now, the hosts a notification about
+    it concerns; none leaves it to tenant-wide readers, as the credential is."""
+    return {s.id for s in credential.systems}
 
 
 def _generate_vault_path(name: str) -> str:
@@ -203,6 +201,8 @@ async def reveal_credential_secret(
             title=f"Credential secret revealed: {credential.name}",
             message=f"User '{current_user.username}' revealed secret for credential '{credential.name}'",
             severity="warning",
+            scope_system_ids=_linked_system_ids(credential),
+            credential_id=credential.id,
         )
         _emit_credential_audit(
             db,
@@ -226,6 +226,7 @@ async def reveal_credential_secret(
 
 
 @router.post("", response_model=CredentialResponse, status_code=status.HTTP_201_CREATED)
+# Scope check, validation, Vault write and audit stay one ordered request; skipcq: PY-R1000
 async def create_credential(
     credential_data: CredentialCreate,
     request: Request,
@@ -345,6 +346,8 @@ async def create_credential(
         title=f"Credential created: {credential.name}",
         message=f"New {credential.auth_method} credential '{credential.name}' added",
         severity="info",
+        scope_system_ids=_linked_system_ids(credential),
+        credential_id=credential.id,
     )
     _emit_credential_audit(
         db,
@@ -364,6 +367,7 @@ async def create_credential(
 
 
 @router.put("/{credential_id}", response_model=CredentialResponse)
+# Scope check, validation, Vault update and audit stay one ordered request; skipcq: PY-R1000
 async def update_credential(
     credential_id: int,
     credential_data: CredentialUpdate,
@@ -447,6 +451,8 @@ async def update_credential(
         title=f"Credential updated: {credential.name}",
         message=f"Credential '{credential.name}' was modified",
         severity="info",
+        scope_system_ids=_linked_system_ids(credential),
+        credential_id=credential.id,
     )
     _emit_credential_audit(
         db,
@@ -521,6 +527,8 @@ async def delete_credential(
         title=f"Credential deleted: {cred_name}",
         message=f"Credential '{cred_name}' was removed",
         severity="info",
+        scope_system_ids=[],
+        credential_bound=True,
     )
     _emit_credential_audit(
         db,

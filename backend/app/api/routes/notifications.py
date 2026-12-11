@@ -2,31 +2,18 @@
 API routes for in-app notifications (PRA-78, PRA-100).
 """
 
-import json
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ...core.auth import get_current_user
-from ...db.models import Notification, NotificationPreference, User
+from ...db.models import Notification, User
 from ...db.session import get_db
+from ...services import notification_access_service as access
 from ...services import operator_notice_service
 
 router = APIRouter(redirect_slashes=False)
-
-
-def _get_disabled_types(db: Session, user_id: int) -> list[str]:
-    """Return the list of event types the user has disabled."""
-    prefs = (
-        db.query(NotificationPreference)
-        .filter(NotificationPreference.user_id == user_id)
-        .first()
-    )
-    if not prefs:
-        return []
-    return json.loads(prefs.disabled_types)
 
 
 def _utc_iso(dt):
@@ -37,10 +24,11 @@ def _utc_iso(dt):
 
 
 def _notification_to_dict(
-    n: Notification, text: Optional[tuple] = None
+    n: Notification, text: Optional[tuple] = None, is_read: Optional[bool] = None
 ) -> Dict[str, Any]:
     """Convert a Notification model to a dictionary. ``text`` is the title and
-    message of a fleet-state notice as its reader may see it now."""
+    message of a fleet-state notice as its reader may see it now; ``is_read`` is the
+    reader's own read state."""
     title, message = text if text is not None else (n.title, n.message)
     return {
         "id": n.id,
@@ -48,7 +36,7 @@ def _notification_to_dict(
         "title": title,
         "message": message,
         "severity": n.severity,
-        "is_read": n.is_read,
+        "is_read": n.is_read if is_read is None else is_read,
         "user_id": n.user_id,
         "related_job_id": n.related_job_id,
         "created_at": _utc_iso(n.created_at),
@@ -65,29 +53,25 @@ async def list_notifications(
 ):
     """List notifications for the current user (unread first, newest first)."""
     try:
-        query = db.query(Notification).filter(
-            or_(
-                Notification.user_id == current_user.id,
-                Notification.user_id.is_(None),
-            )
-        )
+        query = db.query(Notification).filter(access.addressed_to(current_user))
 
         # PRA-100: exclude event types the user has disabled
-        disabled = _get_disabled_types(db, current_user.id)
+        disabled = access.disabled_types(db, current_user.id)
         if disabled:
             query = query.filter(Notification.type.notin_(disabled))
 
-        # A fleet-state notice is shown only while a host it concerns is in the
-        # reader's current fleet scope.
-        query = query.filter(operator_notice_service.visible_clause(db, current_user))
+        # A notification about a host, or a fleet-state notice, is shown only
+        # while that host is in the reader's current fleet scope.
+        query = query.filter(access.visible_clause(db, current_user))
 
         if is_read is not None:
-            query = query.filter(Notification.is_read == is_read)
+            unread = access.unread_clause(current_user)
+            query = query.filter(~unread if is_read else unread)
 
         total = query.count()
         notifications = (
             query.order_by(
-                Notification.is_read.asc(),
+                access.read_order(current_user),
                 Notification.created_at.desc(),
             )
             .offset(offset)
@@ -96,6 +80,7 @@ async def list_notifications(
         )
 
         projected = operator_notice_service.project(db, current_user, notifications)
+        read = access.read_ids(db, current_user, notifications)
         shown = [n for n in notifications if projected.get(n.id, True) is not None]
         return {
             "status": "success",
@@ -103,7 +88,8 @@ async def list_notifications(
             "limit": limit,
             "offset": offset,
             "notifications": [
-                _notification_to_dict(n, projected.get(n.id)) for n in shown
+                _notification_to_dict(n, projected.get(n.id), n.id in read)
+                for n in shown
             ],
         }
     except Exception as e:
@@ -120,19 +106,7 @@ async def get_unread_count(
 ):
     """Get count of unread notifications for the current user."""
     try:
-        query = db.query(Notification).filter(
-            or_(
-                Notification.user_id == current_user.id,
-                Notification.user_id.is_(None),
-            ),
-            Notification.is_read == False,  # noqa: E712
-        )
-
-        # PRA-100: exclude disabled types from count
-        disabled = _get_disabled_types(db, current_user.id)
-        if disabled:
-            query = query.filter(Notification.type.notin_(disabled))
-        query = query.filter(operator_notice_service.visible_clause(db, current_user))
+        query = access.unread_query(db, current_user)
 
         count = query.count()
         return {"status": "success", "unread_count": count}
@@ -153,23 +127,7 @@ async def mark_all_as_read(
     A fleet-state notice outside the reader's current fleet scope is not theirs
     to act on: it stays as it is, as it would on the list."""
     try:
-        visible = (
-            db.query(Notification.id)
-            .filter(
-                or_(
-                    Notification.user_id == current_user.id,
-                    Notification.user_id.is_(None),
-                ),
-                Notification.is_read == False,  # noqa: E712
-                operator_notice_service.visible_clause(db, current_user),
-            )
-            .scalar_subquery()
-        )
-        updated = (
-            db.query(Notification)
-            .filter(Notification.id.in_(visible))
-            .update({"is_read": True}, synchronize_session="fetch")
-        )
+        updated = access.mark_all_read(db, current_user)
         db.commit()
 
         return {
@@ -196,18 +154,15 @@ async def mark_as_read(
             db.query(Notification)
             .filter(
                 Notification.id == notification_id,
-                or_(
-                    Notification.user_id == current_user.id,
-                    Notification.user_id.is_(None),
-                ),
-                operator_notice_service.visible_clause(db, current_user),
+                access.addressed_to(current_user),
+                access.visible_clause(db, current_user),
             )
             .first()
         )
         if not notification:
             raise HTTPException(status_code=404, detail="Notification not found")
 
-        notification.is_read = True
+        access.mark_read(db, current_user, notification)
         db.commit()
         db.refresh(notification)
 
@@ -218,6 +173,7 @@ async def mark_as_read(
                 operator_notice_service.project(db, current_user, [notification]).get(
                     notification.id
                 ),
+                True,
             ),
         }
     except HTTPException:

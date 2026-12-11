@@ -136,6 +136,7 @@ def _notify(
             message=msg,
             severity="info" if event == "command_approved" else "warning",
             user_id=approval.requested_by,
+            scope_system_id=approval.system_id,
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error("approval notification failed: %s", e)
@@ -191,6 +192,7 @@ def _expire(db: Session, approval: CommandApproval) -> None:
             message=f"Your approval request expired without decision: {approval.command}",
             severity="warning",
             user_id=approval.requested_by,
+            scope_system_id=approval.system_id,
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error("approval expiration notification failed: %s", e)
