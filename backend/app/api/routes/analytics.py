@@ -16,7 +16,6 @@ from ...db.models import (
     FleetOperation,
     FleetOperationResult,
     JobHistory,
-    Notification,
     Package,
     PackageHistory,
     System,
@@ -24,6 +23,7 @@ from ...db.models import (
     User,
 )
 from ...db.session import get_db
+from ...services import notification_access_service
 from ...services.access_authorization_service import scoped_system_ids
 
 router = APIRouter(redirect_slashes=False)
@@ -361,16 +361,10 @@ async def overview_stats(
             or 0
         )
 
-    # active_alerts: unread in-app notifications. Notifications carry no system_id
-    # (they are job/user-scoped) and a bare unread count cannot reveal system or
-    # fleet inventory, so it stays global per the PRA-281 inventory's documented
-    # non-system-count exception.
-    active_alerts = (
-        db.query(func.count(Notification.id))
-        .filter(Notification.is_read.is_(False))
-        .scalar()
-        or 0
-    )
+    # active_alerts: the caller's own unread in-app notifications, the count the
+    # notification bell shows: addressed to them or everyone, inside their
+    # current fleet scope, not read by them and not switched off.
+    active_alerts = notification_access_service.unread_query(db, current_user).count()
 
     return {
         "total_systems": total_systems,

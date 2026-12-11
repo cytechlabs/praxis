@@ -23,11 +23,17 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from sqlalchemy.orm import Session
 
-from ..db.models import PatchApproval, PatchApprovalVote, User
+from ..db.models import (
+    PatchApproval,
+    PatchApprovalVote,
+    PatchUpdateExecutionRollback,
+    User,
+)
+from . import patch_scope
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +286,30 @@ def _expire(db: Session, approval: PatchApproval) -> None:
     db.commit()
 
 
+def _subject_hosts(db: Session, approval: PatchApproval) -> Optional[Set[int]]:
+    """The hosts the approved subject concerns, from the records that materialize
+    its targets, or ``None`` for a subject that concerns the whole fleet.
+
+    A plan concerns its resolved hosts and a rollback the hosts of the execution
+    it reverses. A policy is a fleet-wide object, so its outcome is not limited
+    to hosts. A subject whose hosts cannot be established gives an empty set,
+    which leaves the notice to tenant-wide readers."""
+    if approval.subject_kind == "plan":
+        return patch_scope.plan_target_system_ids(db, approval.subject_id)
+    if approval.subject_kind == "rollback":
+        rollback = (
+            db.query(PatchUpdateExecutionRollback)
+            .filter(PatchUpdateExecutionRollback.id == approval.subject_id)
+            .first()
+        )
+        if rollback is None:
+            return set()
+        return patch_scope.execution_target_system_ids(db, rollback.execution_id)
+    if approval.subject_kind == "policy":
+        return None
+    return set()
+
+
 def _notify(
     db: Session,
     approval: PatchApproval,
@@ -306,6 +336,7 @@ def _notify(
             message=msg,
             severity="info" if event == "patch_approval_approved" else "warning",
             user_id=approval.requested_by,
+            scope_system_ids=_subject_hosts(db, approval),
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error("patch approval notification failed: %s", e)

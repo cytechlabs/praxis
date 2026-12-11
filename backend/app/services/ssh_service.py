@@ -1306,6 +1306,7 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
                     "Review and re-verify in SSH Security > Host Keys."
                 ),
                 severity="warning",
+                scope_system_id=system.id,
             )
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Failed to fire host_key_changed notification: %s", e)
