@@ -476,8 +476,8 @@ class CommandExecutionService:
                 if execution_id in self._active_executions:
                     del self._active_executions[execution_id]
 
+    @staticmethod
     def _monitor_execution(  # pylint: disable=too-many-branches
-        self,
         stdout,
         stderr,
         timeout_seconds: int,
@@ -715,7 +715,8 @@ class CommandExecutionService:
 
         return resource_limits
 
-    def _normalize_command(self, command: str) -> str:
+    @staticmethod
+    def _normalize_command(command: str) -> str:
         """Normalize command for consistent storage and comparison."""
         # Remove extra whitespace
         normalized = " ".join(command.split())

@@ -1020,8 +1020,9 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
     # ephemeral (reconcile/provisioning) SSHService instances never orphan a
     # Paramiko client — which showed up as long-lived `sshd: praxis@notty`
     # sessions piling up on managed hosts.
+    @staticmethod
     def _close_client_quietly(
-        self, client: paramiko.SSHClient, hostname: str, *, reason: str
+        client: paramiko.SSHClient, hostname: str, *, reason: str
     ) -> None:
         """Close a Paramiko client (transport + socket), swallowing errors."""
         try:
@@ -1209,7 +1210,8 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
             )
             return False, str(e)
 
-    def validate_ssh_key(self, ssh_key: str, passphrase: Optional[str] = None) -> bool:
+    @staticmethod
+    def validate_ssh_key(ssh_key: str, passphrase: Optional[str] = None) -> bool:
         """True when ``ssh_key`` is a usable credential private key.
 
         Applies the same format and algorithm-appropriate strength rules as the
@@ -1311,7 +1313,8 @@ class SSHService:  # pylint: disable=too-many-instance-attributes
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Failed to fire host_key_changed notification: %s", e)
 
-    def _build_disabled_algorithms(self, system: System) -> Dict[str, List[str]]:
+    @staticmethod
+    def _build_disabled_algorithms(system: System) -> Dict[str, List[str]]:
         """The system's algorithm policy, as paramiko's ``disabled_algorithms``.
 
         A system without a policy still gets the retired-algorithm floor, so

@@ -384,7 +384,8 @@ class JobService:
 
         return []
 
-    def _validate_cron(self, expression: str) -> bool:
+    @staticmethod
+    def _validate_cron(expression: str) -> bool:
         """Validate a cron expression. Raises ValueError if invalid.
 
         The expression must also be one the scheduler can register; otherwise the
@@ -398,7 +399,8 @@ class JobService:
             raise ValueError(f"Invalid cron expression: {expression}") from e
         return True
 
-    def _calculate_next_run(self, cron_expression: str) -> datetime:
+    @staticmethod
+    def _calculate_next_run(cron_expression: str) -> datetime:
         """Calculate the next run time from a cron expression."""
         cron = croniter(cron_expression, datetime.utcnow())
         return cron.get_next(datetime)
@@ -455,7 +457,8 @@ class JobService:
 
         return result
 
-    def _history_to_dict(self, history: JobHistory) -> Dict[str, Any]:
+    @staticmethod
+    def _history_to_dict(history: JobHistory) -> Dict[str, Any]:
         """Convert a JobHistory model to a dictionary."""
         entries = json.loads(history.result) if history.result else None
         result = {
@@ -985,7 +988,7 @@ class JobService:
 
                 mw_db = SessionLocal()
                 try:
-                    in_window, window_info = is_in_maintenance_window(mw_db, system_id)
+                    in_window, _ = is_in_maintenance_window(mw_db, system_id)
                     if not in_window:
                         next_win = get_next_window(mw_db, system_id)
                         next_msg = ""
@@ -1220,8 +1223,8 @@ class JobService:
             "history": self._history_to_dict(history),
         }
 
+    @staticmethod
     def _execute_on_system(
-        self,
         pkg_service: Any,
         job_type: str,
         system: System,
