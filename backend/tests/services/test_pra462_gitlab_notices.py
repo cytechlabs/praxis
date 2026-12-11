@@ -453,7 +453,8 @@ def test_the_official_fetch_asks_only_the_fixed_address():
     asked = []
 
     class Fake:
-        def get(self, url, **kw):
+        @staticmethod
+        def get(url, **kw):
             asked.append((url, kw))
 
             class Result:

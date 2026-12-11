@@ -162,7 +162,9 @@ const ReleaseNoticePanel: React.FC<{
           type="button"
           className="underline"
           disabled={busy}
-          onClick={() => void refresh()}
+          onClick={() => {
+            refresh();
+          }}
           data-testid="refresh-notices"
         >
           {busy ? 'Loading' : 'Load from the vendor'}
@@ -437,7 +439,7 @@ const HostCheckAction: React.FC<{
   );
   useEffect(() => {
     if (!runningElsewhere) return;
-    void track((options) => followHostCheck(systemId, mappingId, runningElsewhere, options));
+    track((options) => followHostCheck(systemId, mappingId, runningElsewhere, options));
   }, [runningElsewhere, systemId, mappingId, track]);
 
   if (!item.assessment?.host_check) return null;
@@ -454,7 +456,9 @@ const HostCheckAction: React.FC<{
         size="sm"
         variant="secondary"
         disabled={busy}
-        onClick={() => void track((options) => checkApplicationHost(systemId, mappingId, options))}
+        onClick={() => {
+          track((options) => checkApplicationHost(systemId, mappingId, options));
+        }}
       >
         Check this host before planning
       </Button>
@@ -647,7 +651,7 @@ export const ApplicationInstallations: React.FC<{ mappings: ApplicationMapping[]
   }, [ids]);
 
   useEffect(() => {
-    void load();
+    load();
   }, [load]);
 
   if (assessed.length === 0) return null;
