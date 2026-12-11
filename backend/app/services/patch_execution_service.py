@@ -853,6 +853,13 @@ def _build_progress_summary(db: Session, execution_id: int) -> Dict[str, Any]:
     # happen, so it cannot be re-derived from host rows. It must
     # survive a rebuild until a clean reconcile pass clears it.
     preserved_reboot_reconciliation = existing_summary.get("reboot_reconciliation")
+    # What a completed execution has still to do after its terminal commit
+    # (notification, CVE status, reboot queue) lives only here until done.
+    preserved_completion_followup = existing_summary.get("completion_followup")
+    # Why the next wave is held for earlier waves' reboots. Only the
+    # dispatcher's own gate check clears it (or the run ending), so a rebuild
+    # by any other writer must not hide it while hosts still wait.
+    preserved_gate_blocker = existing_summary.get("wave_reboot_gate_blocker")
 
     rows: List[PatchUpdateExecutionHost] = (
         db.query(PatchUpdateExecutionHost)
@@ -929,6 +936,10 @@ def _build_progress_summary(db: Session, execution_id: int) -> Dict[str, Any]:
     }
     if preserved_reboot_reconciliation is not None:
         summary["reboot_reconciliation"] = preserved_reboot_reconciliation
+    if preserved_completion_followup is not None:
+        summary["completion_followup"] = preserved_completion_followup
+    if preserved_gate_blocker is not None:
+        summary["wave_reboot_gate_blocker"] = preserved_gate_blocker
     return summary
 
 
@@ -1205,31 +1216,13 @@ def cancel_execution(
     for host_row in pending_hosts:
         host_row.state = EXECUTION_HOST_STATE_CANCELED
         host_row.completed_at = now
+    # The cancel and its stop are committed on their own, before any wave
+    # bookkeeping, so nothing that bookkeeping fails on can undo them. A
+    # canceled run is no longer held for a reboot gate.
     db.flush()
-
-    # Slice 4: wave-completion reconciliation pass.
-    # Lazy import to avoid the circular reference (dispatch service
-    # imports from this module). The helper records newly-completed
-    # waves into ``execution.progress_summary.completed_wave_indexes``
-    # and emits ``patch_update_execution.wave_completed`` via
-    # ``safe_emit`` no ``db=`` per the established session-boundary
-    # lock. Idempotent across calls (already-recorded wave indexes
-    # are skipped).
-    from . import patch_execution_dispatch_service
-
-    patch_execution_dispatch_service._emit_unrecorded_wave_completions(
-        db,
-        execution=execution,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-    )
-    # Note: cancel does NOT call _maybe_finalize_execution. Slice 3's
-    # finalize transitions state to succeeded/failed; cancel owns
-    # the canceled terminal state and emits the cancel audit row
-    # below. Mixing them would double-emit terminal events.
-
-    execution.progress_summary = _build_progress_summary(db, execution.id)
+    summary = _build_progress_summary(db, execution.id)
+    summary.pop("wave_reboot_gate_blocker", None)
+    execution.progress_summary = summary
     db.commit()
     db.refresh(execution)
 
@@ -1249,6 +1242,32 @@ def cancel_execution(
         },
         related_system_ids=patch_scope.execution_target_system_ids(db, execution.id),
     )
+
+    # Slice 4: record and announce waves the canceled hosts completed. Each
+    # wave's marker commits with its ``wave_completed`` event, after the
+    # cancel; a wave whose event cannot be written is left unrecorded and
+    # the cancel stands. Lazy import: the dispatch service imports this
+    # module.
+    from . import patch_execution_dispatch_service
+
+    try:
+        patch_execution_dispatch_service._emit_unrecorded_wave_completions(
+            db,
+            execution=execution,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+        )
+    except Exception:  # pylint: disable=broad-except
+        db.rollback()
+        logger.exception(
+            "could not record completed waves of canceled execution %s",
+            execution.id,
+        )
+    # Note: cancel does NOT call _maybe_finalize_execution. Slice 3's
+    # finalize transitions state to succeeded/failed; cancel owns
+    # the canceled terminal state and its cancel audit row above.
+    # Mixing them would double-emit terminal events.
 
     # PRA-172 Slice 2: auto-reconcile the reboot queue after the cancel
     # commits and the cancel audit emits. Shares this session; the
