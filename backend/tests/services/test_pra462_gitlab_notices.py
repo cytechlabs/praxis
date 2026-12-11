@@ -480,6 +480,18 @@ def test_a_ce_host_is_corroborated_by_the_ce_ee_fix_and_not_by_the_ee_only_one(d
     assert review["released"]["url"].endswith(f"{POST}/")
 
 
+def test_an_unsettled_assessment_has_the_same_review_shape_as_a_compared_one(db):
+    import_official(db, "CVE-2024-9164", "CVE-2024-8970")
+    compared = findings(db, installed="17.4.1-ce.0", offered="17.4.2-ce.0")
+    unsettled = findings(db, installed="not a version")
+    assert unsettled["state"] == gitlab.INSUFFICIENT
+    assert set(unsettled["notices"]) == set(compared["notices"])
+    assert unsettled["notices"]["held"] == compared["notices"]["held"]
+    assert unsettled["notices"]["held"]["count"] > 0
+    assert unsettled["notices"]["problems"] == []
+    assert unsettled["notices"]["corroborated"] == []
+
+
 def test_an_ee_host_needs_both_fixes_corroborated(db):
     import_official(db, "CVE-2024-9164", "CVE-2024-8970")
     got = findings(db, installed="17.4.1-ee.0", offered="17.4.2-ee.0", edition="ee")

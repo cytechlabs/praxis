@@ -91,6 +91,31 @@ def test_the_fleet_report_shows_versions_exclusions_and_coverage(
     assert authed_client.get(f"{BASE}/applications/nope/hosts").status_code == 404
 
 
+def test_a_server_with_no_imported_records_or_notices_reports_a_complete_review(
+    authed_client, db, make_host
+):
+    host = make_host()
+    rpm_candidate(db, host)
+    body = authed_client.get(f"{BASE}/applications/gitlab/hosts").json()
+    assessment = body["servers"][0]["items"][0]["assessment"]
+    vendor = assessment["vendor"]
+    assert vendor["state"] == "insufficient_evidence" and vendor["claimed"] is False
+    assert vendor["records_considered"] == 0
+    assert vendor["notices"] == {
+        "held": {
+            "count": 0,
+            "unverified_imports": 0,
+            "newest_published": None,
+            "last_observed": None,
+        },
+        "released": None,
+        "corroborated": [],
+        "problems": [],
+        "disputed": [],
+    }
+    assert assessment["route"] in {"package_update", "guided_upgrade", "blocked"}
+
+
 def test_a_server_without_an_update_still_reports_its_state(
     authed_client, db, make_host
 ):

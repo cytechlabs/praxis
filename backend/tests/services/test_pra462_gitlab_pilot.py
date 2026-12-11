@@ -407,6 +407,23 @@ def test_no_imported_records_is_insufficient_evidence_not_a_clean_result(db):
     assert "no vendor-authored" in got["reason"]
 
 
+def test_an_assessment_without_records_or_notices_carries_the_whole_notice_review(db):
+    got = findings(db)
+    assert got["notices"] == {
+        "held": {
+            "count": 0,
+            "unverified_imports": 0,
+            "newest_published": None,
+            "last_observed": None,
+        },
+        "released": None,
+        "corroborated": [],
+        "problems": [],
+        "disputed": [],
+    }
+    assert got["claimed"] is False and got["findings"] == []
+
+
 def test_a_record_that_cannot_be_compared_is_insufficient_evidence(db):
     import_records(db, "CVE-2099-10005")
     got = findings(db)
