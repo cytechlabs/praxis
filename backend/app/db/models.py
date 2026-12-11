@@ -74,9 +74,9 @@ from .scheduler_models import (  # noqa: F401; pylint: disable=unused-import
 )
 
 # Import SSH security models to make them available for relationships
-from .ssh_security_models import SSHHostKey  # pylint: disable=unused-import
-from .ssh_security_models import SSHSecurityLog  # pylint: disable=unused-import
 from .ssh_security_models import (  # noqa: F401; pylint: disable=unused-import
+    SSHHostKey,
+    SSHSecurityLog,
     SSHSecurityPolicy,
 )
 
@@ -4890,7 +4890,7 @@ class AlertHistory(Base):  # pylint: disable=too-few-public-methods
     event_type = Column(String(50), nullable=False)
     message = Column(Text, nullable=True)
     sent_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    # pending, sent, failed, dead_letter (PRA-125)
+    # Delivery status values, not code: pending, sent, failed, dead_letter; skipcq: PY-W0069
     status = Column(String(20), nullable=False)
     error_message = Column(Text, nullable=True)
     response_code = Column(Integer, nullable=True)

@@ -60,7 +60,7 @@ async def system_health_trends(
         .group_by(System.status)
         .all()
     )
-    current_snapshot = {status: count for status, count in current_counts}
+    current_snapshot = dict(current_counts)
 
     # Try to derive historical from status_change audit entries. Scoped by
     # SystemAudit.system_id, so audits for out-of-scope (or system-less) rows are

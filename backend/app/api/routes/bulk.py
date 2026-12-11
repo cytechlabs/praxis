@@ -402,6 +402,7 @@ def bulk_delete_systems(
         ).scalar()
         if exists:
             db.execute(
+                # table_name comes from the fixed internal list above; skipcq: BAN-B608
                 text(f"DELETE FROM {table_name} WHERE system_id = ANY(:ids)"),
                 {"ids": ids},
             )

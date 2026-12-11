@@ -226,6 +226,7 @@ async def reveal_credential_secret(
 
 
 @router.post("", response_model=CredentialResponse, status_code=status.HTTP_201_CREATED)
+# Scope check, validation, Vault write and audit stay one ordered request; skipcq: PY-R1000
 async def create_credential(
     credential_data: CredentialCreate,
     request: Request,
@@ -366,6 +367,7 @@ async def create_credential(
 
 
 @router.put("/{credential_id}", response_model=CredentialResponse)
+# Scope check, validation, Vault update and audit stay one ordered request; skipcq: PY-R1000
 async def update_credential(
     credential_id: int,
     credential_data: CredentialUpdate,
