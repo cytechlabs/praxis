@@ -206,7 +206,7 @@ def _fleet_op_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
                 "parameters": (
                     _safe_json(o.parameters)
                     if scope is None
-                    else operation_parameters_for(feed.db, o, scope)
+                    else operation_parameters_for(o, scope)
                 ),
             },
         )

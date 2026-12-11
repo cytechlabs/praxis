@@ -209,7 +209,7 @@ class JobService:
         if job.target_type == "system" and job.target_ids:
             try:
                 hosts |= {int(i) for i in json.loads(job.target_ids)}
-            except (json.JSONDecodeError, TypeError, ValueError):
+            except (TypeError, ValueError):  # JSONDecodeError is a ValueError
                 pass
         return hosts
 

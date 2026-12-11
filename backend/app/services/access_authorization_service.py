@@ -836,7 +836,7 @@ def visible_fleet_operations(
 
 
 def operation_parameters_for(
-    db: Session, op: FleetOperation, scope: Optional[Set[int]]
+    op: FleetOperation, scope: Optional[Set[int]]
 ) -> Dict[str, Any]:
     """The parameters of ``op`` as a reader in ``scope`` may see them.
 
@@ -844,7 +844,6 @@ def operation_parameters_for(
     time; nothing durable shows it is the credential that id names now, so a
     scoped reader is never given it. Other fields are kept, and a tenant-wide
     reader sees the snapshot unchanged."""
-    del db  # the credential is not resolved: its original identity is unknown
     params = operation_parameters(op)
     if scope is None:
         return params

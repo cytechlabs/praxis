@@ -2,14 +2,13 @@
 API routes for in-app notifications (PRA-78, PRA-100).
 """
 
-import json
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from ...core.auth import get_current_user
-from ...db.models import Notification, NotificationPreference, User
+from ...db.models import Notification, User
 from ...db.session import get_db
 from ...services import notification_access_service as access
 from ...services import operator_notice_service

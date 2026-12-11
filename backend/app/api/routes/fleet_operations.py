@@ -36,13 +36,13 @@ def _parse_parameters(raw: Optional[str]) -> Any:
 
 
 def _serialize_operation(
-    db: Session, op: FleetOperation, username: Optional[str], scope
+    op: FleetOperation, username: Optional[str], scope
 ) -> Dict[str, Any]:
     # A scoped reader is not shown a credential they may not see now.
     parameters = (
         _parse_parameters(op.parameters)
         if scope is None
-        else operation_parameters_for(db, op, scope)
+        else operation_parameters_for(op, scope)
     )
     return {
         "id": op.id,
@@ -107,7 +107,7 @@ async def list_fleet_operations(
 
     return {
         "items": [
-            _serialize_operation(db, o, user_map.get(o.user_id), scope) for o in items
+            _serialize_operation(o, user_map.get(o.user_id), scope) for o in items
         ],
         "total": total,
         "page": page,
@@ -212,6 +212,6 @@ async def get_fleet_operation(
     ]
 
     return {
-        "operation": _serialize_operation(db, op, username, scope),
+        "operation": _serialize_operation(op, username, scope),
         "results": result_rows,
     }

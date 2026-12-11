@@ -296,7 +296,7 @@ def test_activity_feed_lists_only_hosts_in_scope(
     body = feed(ops.a)
     titles = {i["description"] for i in body["items"]}
     assert titles == {"h1", "wide", "mine-a"} and body["total"] == 3
-    host_item = next(i for i in body["items"] if i["description"] == "h1")
+    (host_item,) = [i for i in body["items"] if i["description"] == "h1"]
     assert host_item["system_id"] == hosts[0].id
     assert host_item["system_hostname"] == hosts[0].hostname
 
@@ -603,8 +603,6 @@ def test_separate_sessions_marking_the_same_row_are_idempotent(test_engine):
 
 
 def _job(db, user, system_ids, name="p483-job"):
-    import json
-
     from app.db.models import Job
 
     job = Job(
@@ -655,10 +653,8 @@ def test_job_notifications_follow_every_target_host(
     assert _titles(client, _headers(client, admin_user))[0] >= {"job-one", "job-both"}
     assert _unread(client, a) == 1
     # Grants are current: a second grant widens, a revoked one narrows.
-    from app.db.access_models import AccessGrant as G
-
     db.add(
-        G(
+        AccessGrant(
             user_id=ops.a.id,
             system_id=hosts[1].id,
             fleet_role_id=db.query(FleetRole).first().id,
@@ -667,7 +663,9 @@ def test_job_notifications_follow_every_target_host(
     )
     db.commit()
     assert _titles(client, a)[0] == {"job-one", "job-both"}
-    db.query(G).filter(G.user_id == ops.a.id, G.system_id == hosts[0].id).delete()
+    db.query(AccessGrant).filter(
+        AccessGrant.user_id == ops.a.id, AccessGrant.system_id == hosts[0].id
+    ).delete()
     db.commit()
     assert _titles(client, a)[0] == set()
 
@@ -1143,15 +1141,15 @@ def test_credential_assignment_records_follow_current_credential_policy(
 def test_credential_reveal_notice_follows_the_credential(
     client, db, hosts, ops, admin_user, monkeypatch
 ):
-    from types import SimpleNamespace as NS
-
     from app.api.routes import credentials as routes
 
     monkeypatch.setattr(notification_service, "send_alert", lambda *a, **kw: None)
     monkeypatch.setattr(
         routes,
         "VaultService",
-        lambda _db: NS(read_secret=lambda _path: {"password": "synthetic"}),
+        lambda _db: SimpleNamespace(
+            read_secret=lambda _path: {"password": "synthetic"}
+        ),
     )
     own = Credential(
         name="pra483-reveal",
