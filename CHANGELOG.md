@@ -131,7 +131,7 @@ behave differently.
 ### Upgrade notes
 
 The documented upgrade path is `1.0.2` to `1.1.0`; upgrade older 1.0 releases to
-`1.0.2` first. The upgrade applies twelve database migrations. Rolling back
+`1.0.2` first. The upgrade applies thirteen database migrations. Rolling back
 means restoring the backup taken before the upgrade. See
 [docs/upgrade-notes-1-1.md](docs/upgrade-notes-1-1.md).
 
