@@ -559,7 +559,7 @@ def bulk_credential_assign(
 
 
 @router.post("/import", status_code=status.HTTP_201_CREATED)
-def bulk_import_systems(
+def bulk_import_systems(  # joint row validation and one creation transaction; skipcq: PY-R1000
     payload: BulkImportRequest,
     current_user: User = Depends(require_role("admin", "maintainer")),
     db: Session = Depends(get_db),
