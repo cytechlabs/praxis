@@ -526,6 +526,7 @@ async def add_system(
             title=f"System added: {db_system.hostname}",
             message=f"New system '{db_system.hostname}' ({db_system.ip_address}) registered",
             severity="info",
+            scope_system_id=db_system.id,
         )
 
         return {
@@ -820,6 +821,7 @@ async def delete_system(
             title=f"System removed: {deleted_hostname}",
             message=f"System '{deleted_hostname}' was deleted from inventory",
             severity="warning",
+            host_scoped=True,
         )
 
         return None

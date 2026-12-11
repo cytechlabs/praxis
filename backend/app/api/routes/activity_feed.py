@@ -7,7 +7,7 @@ Unified chronological feed from multiple data sources.
 import dataclasses
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Query as OrmQuery
@@ -17,6 +17,7 @@ from ...core.auth import get_current_user, get_user_roles
 from ...core.timeutil import utc_iso
 from ...db.models import (
     FleetOperation,
+    Job,
     JobHistory,
     Notification,
     Package,
@@ -26,9 +27,14 @@ from ...db.models import (
     User,
 )
 from ...db.session import get_db
+from ...services import notification_access_service as access
 from ...services import operator_notice_service
-from ...services.access_authorization_service import scoped_system_ids
-from ...services.job_service import count_host_results, recorded_failures
+from ...services.access_authorization_service import (
+    operation_parameters_for,
+    scoped_system_ids,
+    visible_fleet_operations,
+)
+from ...services.job_service import JobService, count_host_results, recorded_failures
 
 router = APIRouter(redirect_slashes=False)
 
@@ -84,6 +90,26 @@ class _FeedQuery:
         if self.to_date:
             query = query.filter(column <= self.to_date)
         return query.order_by(column.desc()).limit(self.fetch_limit).all()
+
+    def newest_kept(
+        self, query: OrmQuery, column: Any, keep: Callable[[List[Any]], List[Any]]
+    ) -> List[Any]:
+        """Like :meth:`newest`, keeping only the rows ``keep`` returns from each
+        batch, until the page is full or the rows run out."""
+        if self.from_date:
+            query = query.filter(column >= self.from_date)
+        if self.to_date:
+            query = query.filter(column <= self.to_date)
+        query = query.order_by(column.desc())
+        shown: List[Any] = []
+        offset = 0
+        while len(shown) < self.fetch_limit:
+            batch = query.offset(offset).limit(200).all()
+            if not batch:
+                break
+            offset += len(batch)
+            shown.extend(keep(batch))
+        return shown[: self.fetch_limit]
 
 
 def _item(
@@ -151,6 +177,18 @@ def _fleet_op_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
     # fleet ops don't have a single system_id, skip filter if system_id set
     if feed.system_id is not None:
         q = q.filter(False)  # exclude fleet ops when filtering by system
+    scope = feed.allowed_system_ids
+    # The rule of the fleet-operation list and detail, and the parameters as a
+    # scoped reader may see them there.
+    rows = (
+        feed.newest(q, FleetOperation.created_at)
+        if scope is None
+        else feed.newest_kept(
+            q,
+            FleetOperation.created_at,
+            lambda batch: visible_fleet_operations(feed.db, batch, scope),
+        )
+    )
     return [
         _item(
             f"fleet_op-{o.id}",
@@ -165,11 +203,60 @@ def _fleet_op_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
                 "target_count": o.target_count,
                 "success_count": o.success_count,
                 "failure_count": o.failure_count,
-                "parameters": _safe_json(o.parameters),
+                "parameters": (
+                    _safe_json(o.parameters)
+                    if scope is None
+                    else operation_parameters_for(feed.db, o, scope)
+                ),
             },
         )
-        for o in feed.newest(q, FleetOperation.created_at)
+        for o in rows
     ]
+
+
+def _run_targets(run: JobHistory) -> set:
+    """The systems a run acted on, from the per-host entries it recorded, when
+    they account for every host it targeted: the target count is known and
+    positive, and there is one entry per target, each naming a different
+    system. A run that recorded none (still running, or older than the record),
+    an entry without a system, a repeated system, or a count that does not match
+    gives none: its coverage is not known."""
+    targeted = run.systems_targeted
+    if not isinstance(targeted, int) or isinstance(targeted, bool) or targeted < 1:
+        return set()
+    entries = _safe_json(run.result)
+    if not isinstance(entries, list):
+        return set()
+    ids = [e.get("system_id") if isinstance(e, dict) else None for e in entries]
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+        return set()
+    if len(ids) != targeted or len(set(ids)) != targeted:
+        return set()
+    return set(ids)
+
+
+def _visible_job_runs(feed: _FeedQuery, query: OrmQuery) -> List[Any]:
+    """The newest job runs the viewer may see. A scoped viewer sees a run only
+    when its recorded targets are complete and all in scope, and the job as it
+    resolves now is visible to them (a job that no longer exists is seen by no
+    one with a scope)."""
+    scope = feed.allowed_system_ids
+    if scope is None:
+        return feed.newest(query, JobHistory.start_time)
+    jobs = JobService(feed.db, scope=scope)
+
+    def keep(batch: List[Any]) -> List[Any]:
+        kept = []
+        for run in batch:
+            targets = _run_targets(run)
+            if not targets or not targets.issubset(scope):
+                continue
+            job = feed.db.get(Job, run.job_id) if run.job_id is not None else None
+            if job is not None and jobs.is_job_visible(job):
+                kept.append(run)
+        return kept
+
+    return feed.newest_kept(query, JobHistory.start_time, keep)
 
 
 def _job_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
@@ -177,7 +264,7 @@ def _job_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
     if feed.system_id is not None or feed.user_id is not None:
         q = q.filter(False)  # jobs don't have direct system/user FK
     items = []
-    for j in feed.newest(q, JobHistory.start_time):
+    for j in _visible_job_runs(feed, q):
         # Stored history is read as-is; a legacy busy host is reported once, as
         # skipped, instead of also as a failure.
         entries = _safe_json(j.result)
@@ -239,9 +326,9 @@ def _package_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
 
 def _notification_rows(
     feed: _FeedQuery,
-) -> Tuple[List[Any], Dict[int, Any]]:
+) -> Tuple[List[Any], Dict[int, Any], set]:
     """The newest notifications the viewer may list, with the text projected
-    for that viewer."""
+    for that viewer and the ids the viewer has read."""
     db = feed.db
     q = db.query(Notification)
     # A notification addressed to one operator can carry counts for that
@@ -255,21 +342,28 @@ def _notification_rows(
             (Notification.user_id == feed.user_id) | (Notification.user_id.is_(None))
         )
     if feed.system_id is not None:
-        q = q.filter(False)  # notifications don't have system_id
+        q = q.filter(Notification.system_id == feed.system_id)
     viewer = db.get(User, feed.viewer_id) if feed.viewer_id is not None else None
     if viewer is not None:
-        q = q.filter(operator_notice_service.visible_clause(db, viewer))
+        # A notification about a host is listed only while that host is in the
+        # viewer's current fleet scope.
+        q = q.filter(access.visible_clause(db, viewer))
     notifs = feed.newest(q, Notification.created_at)
     text = (
         operator_notice_service.project(db, viewer, notifs)
         if viewer is not None
         else {}
     )
-    return notifs, text
+    read = (
+        access.read_ids(db, viewer, notifs)
+        if viewer is not None
+        else {n.id for n in notifs if n.is_read}
+    )
+    return notifs, text, read
 
 
 def _notification_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
-    notifs, text = _notification_rows(feed)
+    notifs, text, read = _notification_rows(feed)
     items = []
     for n in notifs:
         if text.get(n.id, True) is None:
@@ -283,11 +377,13 @@ def _notification_items(feed: _FeedQuery) -> List[Dict[str, Any]]:
                 description=title,
                 user_id=n.user_id,
                 username=feed.username(n.user_id),
+                system_id=n.system_id,
+                system_hostname=feed.hostname(n.system_id),
                 timestamp=n.created_at,
                 details={
                     "message": message,
                     "severity": n.severity,
-                    "is_read": n.is_read,
+                    "is_read": n.id in read,
                 },
             )
         )
@@ -313,9 +409,11 @@ def _build_feed_items(
     (possibly empty). The ``package`` source is host-attributed operational data
     (system_id + hostname + package/version detail) and is restricted to that
     set. The ``audit`` source is intentionally tenant-wide for audit-read roles
-    (see ``_audit_items``). The remaining sources (``fleet_op``, ``job``,
-    ``notification``) are not per-host attributed (``system_id`` is always
-    ``None`` on their items).
+    (see ``_audit_items``). ``fleet_op`` and ``job`` items carry no
+    ``system_id`` but are shown to a scoped caller only under the rule of the
+    fleet-operation and job lists (every attributed system in scope), and a
+    ``notification`` item carries a ``system_id`` only when the notification is
+    about one host.
     """
     feed = _FeedQuery(
         db=db,

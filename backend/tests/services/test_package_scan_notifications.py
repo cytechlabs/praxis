@@ -91,6 +91,7 @@ def test_verified_package_scan_notifies_info(service_and_system, notices):
             "title": "Package scan complete: scan-notice-host",
             "message": "Found 2 packages, 2 updates available",
             "severity": "info",
+            "scope_system_id": system.id,
         }
     ]
 
@@ -118,6 +119,7 @@ def test_cached_package_scan_notifies_warning_and_keeps_candidates(
                 " (unverified: APT metadata was not refreshed)"
             ),
             "severity": "warning",
+            "scope_system_id": system.id,
         }
     ]
 
@@ -142,6 +144,7 @@ def test_security_scan_notifies_and_reports_verified_summary(
             "title": "Security updates available: scan-notice-host",
             "message": "1 security update(s) found",
             "severity": "warning",
+            "scope_system_id": system.id,
         }
     ]
 

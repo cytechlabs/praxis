@@ -199,6 +199,20 @@ class JobService:
         resolved = self._resolve_target_system_ids(job)
         return bool(resolved) and resolved.issubset(self.scope)
 
+    def notification_hosts(self, job: Job) -> Set[int]:
+        """The hosts a notification about ``job`` that has no run of its own (a
+        cancellation) concerns: the systems it targets now. A notification about
+        a run or a rollback records the hosts actually acted on instead. Empty
+        when none resolve, which leaves the notification to tenant-wide readers,
+        as a job with no resolvable target is."""
+        hosts = self._resolve_target_system_ids(job)
+        if job.target_type == "system" and job.target_ids:
+            try:
+                hosts |= {int(i) for i in json.loads(job.target_ids)}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        return hosts
+
     def is_job_visible(self, job: Job) -> bool:
         """Whether ``job`` is visible/operable in the caller's fleet scope.
 
@@ -1172,6 +1186,7 @@ class JobService:
             severity=notif_severity,
             related_job_id=job.id,
             user_id=user_id,
+            scope_system_ids={sys_row.id for sys_row in systems},
         )
 
         # PRA-81: Trigger dependent jobs (job chaining)
@@ -1408,6 +1423,7 @@ class JobService:
             severity="warning" if total_failed == 0 else "error",
             related_job_id=job.id,
             user_id=user_id,
+            scope_system_ids=set(by_system),
         )
 
         return {
@@ -1510,6 +1526,7 @@ class JobService:
             message="Job was cancelled by user",
             severity="warning",
             related_job_id=job.id,
+            scope_system_ids=self.notification_hosts(job),
         )
         reconcile_timer(job_id)
 

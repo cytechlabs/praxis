@@ -1129,6 +1129,7 @@ async def finish_draft(
                 f"New system '{system.hostname}' ({system.ip_address}) registered"
             ),
             severity="info",
+            scope_system_id=system.id,
         )
     except Exception:  # pylint: disable=broad-except
         logger.warning("could not raise the system-added notification")

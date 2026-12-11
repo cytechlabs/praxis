@@ -203,6 +203,7 @@ class CommandExecutionService:
                             title="Command approval requested",
                             message=(f"{username} requests approval to run: {command}"),
                             severity="warning",
+                            scope_system_id=system_id,
                         )
                     except Exception:  # pylint: disable=broad-except
                         pass
