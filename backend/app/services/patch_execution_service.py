@@ -1251,7 +1251,7 @@ def cancel_execution(
     from . import patch_execution_dispatch_service
 
     try:
-        patch_execution_dispatch_service._emit_unrecorded_wave_completions(
+        patch_execution_dispatch_service.record_completed_waves(
             db,
             execution=execution,
             actor_user_id=actor_user_id,
