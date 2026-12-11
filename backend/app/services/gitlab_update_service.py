@@ -1513,8 +1513,8 @@ def _ready_argv() -> List[str]:
 def pre_install_argvs(
     cfg: Dict[str, Any],
     *,
-    manager: Optional[str] = None,
-    candidate: Optional[Dict[str, Any]] = None,
+    manager: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
+    candidate: Optional[Dict[str, Any]] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> List[List[str]]:
     """Read-only commands run immediately before the install: service states,
     the recovery archives, unfinished background migrations, free disk space and
@@ -1735,7 +1735,7 @@ def evaluate_pre_install(
     installed_version: Optional[str] = None,
     manager: Optional[str] = None,
     name: Optional[str] = None,
-    offered_version: Optional[str] = None,
+    offered_version: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> List[Dict[str, str]]:
     """Blockers from the pre-install commands; empty only when the host confirms
     every role is running locally, a usable data and configuration backup exist,
@@ -1945,7 +1945,7 @@ def evaluate_verification(
     expected_epoch: Optional[int] = None,
     expected_architecture: Optional[str] = None,
     audited: Optional[Dict[str, Any]] = None,
-    manager: Optional[str] = None,
+    manager: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> Dict[str, Any]:
     """Whether the running service is the expected package revision and healthy.
 
