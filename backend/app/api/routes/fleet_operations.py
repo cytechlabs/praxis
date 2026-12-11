@@ -16,43 +16,14 @@ from ...core.auth import get_current_user
 from ...core.timeutil import utc_iso
 from ...db.models import FleetOperation, FleetOperationResult, User
 from ...db.session import get_db
-from ...services.access_authorization_service import scoped_system_ids
+from ...services.access_authorization_service import (
+    fleet_operation_visible,
+    operation_parameters_for,
+    scoped_system_ids,
+    visible_fleet_operations,
+)
 
 router = APIRouter(redirect_slashes=False)
-
-
-def _operation_result_system_ids(db: Session, op_ids) -> Dict[int, set]:
-    """Map each operation id -> the set of non-null result system ids.
-
-    PRA-281: a fleet operation is host-derived through its
-    ``FleetOperationResult`` rows. A result row with a NULL ``system_id`` cannot
-    be attributed to a system, so it does not count toward the in-scope set.
-    """
-    out: Dict[int, set] = {oid: set() for oid in op_ids}
-    if not op_ids:
-        return out
-    rows = (
-        db.query(
-            FleetOperationResult.fleet_operation_id,
-            FleetOperationResult.system_id,
-        )
-        .filter(FleetOperationResult.fleet_operation_id.in_(op_ids))
-        .all()
-    )
-    for op_id, sys_id in rows:
-        if sys_id is not None:
-            out.setdefault(op_id, set()).add(sys_id)
-    return out
-
-
-def _operation_visible_to_scope(members: set, scope) -> bool:
-    """Admin (scope ``None``) sees all. A scoped caller may see an operation only
-    when its resolved result systems are non-empty AND entirely in scope — empty,
-    mixed, and out-of-scope-only operations are hidden (fail closed), so no
-    out-of-scope hostname/error/count leaks."""
-    if scope is None:
-        return True
-    return bool(members) and members.issubset(scope)
 
 
 def _parse_parameters(raw: Optional[str]) -> Any:
@@ -64,7 +35,15 @@ def _parse_parameters(raw: Optional[str]) -> Any:
         return raw
 
 
-def _serialize_operation(op: FleetOperation, username: Optional[str]) -> Dict[str, Any]:
+def _serialize_operation(
+    op: FleetOperation, username: Optional[str], scope
+) -> Dict[str, Any]:
+    # A scoped reader is not shown a credential they may not see now.
+    parameters = (
+        _parse_parameters(op.parameters)
+        if scope is None
+        else operation_parameters_for(op, scope)
+    )
     return {
         "id": op.id,
         "operation_type": op.operation_type,
@@ -74,7 +53,7 @@ def _serialize_operation(op: FleetOperation, username: Optional[str]) -> Dict[st
         "success_count": op.success_count,
         "failure_count": op.failure_count,
         "status": op.status,
-        "parameters": _parse_parameters(op.parameters),
+        "parameters": parameters,
         "created_at": utc_iso(op.created_at),
         "completed_at": utc_iso(op.completed_at),
     }
@@ -106,7 +85,8 @@ async def list_fleet_operations(
         query = query.filter(FleetOperation.created_at <= to_date)
 
     # PRA-281: admins page efficiently in SQL; a scoped caller must filter by
-    # per-operation result-system visibility, so we resolve the filtered set,
+    # per-operation visibility (``fleet_operation_visible``), so we resolve the
+    # filtered set,
     # keep only fully-in-scope operations, then paginate in Python — the total
     # reflects the visible set (out-of-scope/mixed operations never leak).
     scope = scoped_system_ids(db, current_user)
@@ -115,13 +95,7 @@ async def list_fleet_operations(
         total = query.count()
         items = ordered.offset((page - 1) * page_size).limit(page_size).all()
     else:
-        all_ops = ordered.all()
-        sys_map = _operation_result_system_ids(db, [o.id for o in all_ops])
-        visible = [
-            o
-            for o in all_ops
-            if _operation_visible_to_scope(sys_map.get(o.id, set()), scope)
-        ]
+        visible = visible_fleet_operations(db, ordered.all(), scope)
         total = len(visible)
         items = visible[(page - 1) * page_size : page * page_size]
 
@@ -132,7 +106,9 @@ async def list_fleet_operations(
         user_map = {u.id: u.username for u in users}
 
     return {
-        "items": [_serialize_operation(o, user_map.get(o.user_id)) for o in items],
+        "items": [
+            _serialize_operation(o, user_map.get(o.user_id), scope) for o in items
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -167,16 +143,10 @@ async def get_filter_options(
         }
 
     # PRA-281: a scoped caller's filter vocabulary is derived only from the
-    # operations VISIBLE to them (result systems non-empty AND fully in scope),
+    # operations VISIBLE to them (``fleet_operation_visible``),
     # so no out-of-scope operation type, status, or operator username leaks.
     # Empty scope → empty option lists.
-    all_ops = db.query(FleetOperation).all()
-    sys_map = _operation_result_system_ids(db, [o.id for o in all_ops])
-    visible = [
-        o
-        for o in all_ops
-        if _operation_visible_to_scope(sys_map.get(o.id, set()), scope)
-    ]
+    visible = visible_fleet_operations(db, db.query(FleetOperation).all(), scope)
     operation_types = sorted({o.operation_type for o in visible if o.operation_type})
     statuses = sorted({o.status for o in visible if o.status})
     user_ids = {o.user_id for o in visible if o.user_id is not None}
@@ -205,21 +175,6 @@ async def get_fleet_operation(
     if not op:
         raise HTTPException(status_code=404, detail="Fleet operation not found")
 
-    # PRA-281: non-disclosing 404 for an operation not fully in scope, BEFORE any
-    # operation parameters, counts, username, result hostname, or error message is
-    # returned. Hidden/mixed/out-of-scope-only/empty operations are indistinct
-    # from nonexistent.
-    scope = scoped_system_ids(db, current_user)
-    if scope is not None:
-        members = _operation_result_system_ids(db, [op.id]).get(op.id, set())
-        if not _operation_visible_to_scope(members, scope):
-            raise HTTPException(status_code=404, detail="Fleet operation not found")
-
-    username = None
-    if op.user_id:
-        user = db.query(User).filter(User.id == op.user_id).first()
-        username = user.username if user else None
-
     results = (
         db.query(FleetOperationResult)
         .options(joinedload(FleetOperationResult.system))
@@ -227,6 +182,22 @@ async def get_fleet_operation(
         .order_by(FleetOperationResult.id.asc())
         .all()
     )
+
+    # PRA-281: non-disclosing 404 for an operation not fully in scope, BEFORE any
+    # operation parameters, counts, username, result hostname, or error message is
+    # returned. Hidden/mixed/out-of-scope-only/empty operations are indistinct
+    # from nonexistent. The check is made on the result rows loaded above, which
+    # are the ones returned.
+    scope = scoped_system_ids(db, current_user)
+    if scope is not None and not fleet_operation_visible(
+        op, [r.system_id for r in results], scope
+    ):
+        raise HTTPException(status_code=404, detail="Fleet operation not found")
+
+    username = None
+    if op.user_id:
+        user = db.query(User).filter(User.id == op.user_id).first()
+        username = user.username if user else None
 
     result_rows = [
         {
@@ -241,6 +212,6 @@ async def get_fleet_operation(
     ]
 
     return {
-        "operation": _serialize_operation(op, username),
+        "operation": _serialize_operation(op, username, scope),
         "results": result_rows,
     }

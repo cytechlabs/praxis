@@ -1322,6 +1322,7 @@ class PackageService:
                 )
             ),
             severity="warning" if unverified else "info",
+            scope_system_id=system.id,
         )
 
     @staticmethod
@@ -2054,6 +2055,7 @@ class PackageService:
                 title=f"Security updates available: {system.hostname}",
                 message=f"{updates_found} security update(s) found",
                 severity="warning",
+                scope_system_id=system.id,
             )
 
         return self._security_scan_summary(

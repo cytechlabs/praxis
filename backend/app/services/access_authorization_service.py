@@ -24,13 +24,20 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..db.access_models import AccessGrant, FleetRole, TotpChallenge
-from ..db.models import SmartGroupMembership, System, User
+from ..db.models import (
+    Credential,
+    FleetOperation,
+    FleetOperationResult,
+    SmartGroupMembership,
+    System,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -696,3 +703,148 @@ def enforce_action(
     if result.requires_approval:
         raise PermissionDenied("session approval required", code="approval_required")
     return result
+
+
+def credential_visible_to_scope(
+    credential: Credential, scope: Optional[Set[int]]
+) -> bool:
+    """PRA-281: a credential is host-derived through the systems it is linked to.
+
+    Admin (scope ``None``) sees all. A scoped caller may see a credential only
+    when it is linked to at least one system AND every linked system is in scope.
+    This fails closed for mixed usage (some linked systems out of scope) and for
+    an unattached credential (tenant-wide secret inventory)."""
+    if scope is None:
+        return True
+    linked = {s.id for s in credential.systems}
+    return bool(linked) and linked.issubset(scope)
+
+
+def _int_ids(value: Any) -> Optional[List[int]]:
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in value):
+        return None
+    return value
+
+
+_UNREADABLE = object()
+
+
+def _decoded_parameters(op: FleetOperation) -> Any:
+    """The input snapshot: a dict, ``None`` when none was recorded, or
+    ``_UNREADABLE`` when one was recorded but cannot be read as a mapping."""
+    if op.parameters is None:
+        return None
+    try:
+        value = json.loads(op.parameters)
+    except (TypeError, ValueError):
+        return _UNREADABLE
+    return value if isinstance(value, dict) else _UNREADABLE
+
+
+def operation_parameters(op: FleetOperation) -> Dict[str, Any]:
+    """The decoded input snapshot of a fleet operation (empty if unreadable)."""
+    value = _decoded_parameters(op)
+    return value if isinstance(value, dict) else {}
+
+
+def operation_results(db: Session, op_ids: List[int]) -> Dict[int, List[Optional[int]]]:
+    """Map each operation id to the system ids of its result rows (``None`` for a
+    result that names no system)."""
+    out: Dict[int, List[Optional[int]]] = {oid: [] for oid in op_ids}
+    if op_ids:
+        rows = db.query(
+            FleetOperationResult.fleet_operation_id, FleetOperationResult.system_id
+        ).filter(FleetOperationResult.fleet_operation_id.in_(op_ids))
+        for op_id, system_id in rows:
+            out.setdefault(op_id, []).append(system_id)
+    return out
+
+
+def _known_count(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def operation_intended_systems(
+    op: FleetOperation, results: List[Optional[int]]
+) -> Optional[Set[int]]:
+    """The systems a fleet operation was meant to act on, when that is known.
+
+    * Requested system ids recorded: the operation is attributed to them. The
+      target count must match the request, counted as given or with repeats
+      removed (a system requested twice is a valid request and counts once).
+      Results may still be missing while it runs.
+    * No request recorded at all (an import, which creates its systems, or an
+      older record): it is attributed to the systems its results name only when
+      the target count is known and equals both the number of results and the
+      number of distinct systems they name, none missing.
+    * A request that is present but empty, malformed or unreadable, or anything
+      else: it cannot be attributed, ``None``.
+    """
+    params = _decoded_parameters(op)
+    if params is _UNREADABLE:
+        return None
+    target_count = _known_count(op.target_count)
+    if params is not None and "system_ids" in params:
+        requested = _int_ids(params["system_ids"])
+        if requested is None or target_count is None:
+            return None
+        intended = set(requested)
+        if target_count not in (len(requested), len(intended)):
+            return None
+        return intended
+    if (
+        target_count is None
+        or None in results
+        or len(results) != target_count
+        or len(set(results)) != target_count
+    ):
+        return None
+    return set(results)
+
+
+def fleet_operation_visible(
+    op: FleetOperation, results: List[Optional[int]], scope: Optional[Set[int]]
+) -> bool:
+    """Whether a fleet operation is visible in ``scope`` (``None`` = tenant-wide).
+
+    A scoped reader sees an operation only when its intended systems are known
+    and all in scope, and every result is attributed to one of them. A result
+    that names no system, or a system outside the intended set, makes the
+    operation's attribution incoherent, so it is hidden (fail closed)."""
+    if scope is None:
+        return True
+    intended = operation_intended_systems(op, results)
+    if not intended:
+        return False
+    if None in results or not set(results).issubset(intended):
+        return False
+    return intended.issubset(scope)
+
+
+def visible_fleet_operations(
+    db: Session, ops: List[FleetOperation], scope: Optional[Set[int]]
+) -> List[FleetOperation]:
+    """``ops`` filtered by :func:`fleet_operation_visible`, order kept."""
+    if scope is None:
+        return list(ops)
+    results = operation_results(db, [o.id for o in ops])
+    return [o for o in ops if fleet_operation_visible(o, results[o.id], scope)]
+
+
+def operation_parameters_for(
+    op: FleetOperation, scope: Optional[Set[int]]
+) -> Dict[str, Any]:
+    """The parameters of ``op`` as a reader in ``scope`` may see them.
+
+    A recorded ``credential_id`` names the credential only by its id at the
+    time; nothing durable shows it is the credential that id names now, so a
+    scoped reader is never given it. Other fields are kept, and a tenant-wide
+    reader sees the snapshot unchanged."""
+    params = operation_parameters(op)
+    if scope is None:
+        return params
+    return {k: v for k, v in params.items() if k != "credential_id"}

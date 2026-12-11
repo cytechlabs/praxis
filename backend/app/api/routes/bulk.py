@@ -217,6 +217,7 @@ def bulk_status_update(
         title="Bulk status update complete",
         message=f"Updated {updated_count} systems to '{payload.status}', {error_count} errors",
         severity="info" if error_count == 0 else "warning",
+        scope_system_ids=payload.system_ids if error_count == 0 else [],
     )
 
     return {
@@ -313,6 +314,7 @@ def bulk_group_update(
         title="Bulk group update complete",
         message=f"Moved {updated} systems to group '{group.name}', {fail} errors",
         severity="info" if fail == 0 else "warning",
+        scope_system_ids=payload.system_ids if fail == 0 else [],
     )
 
     return {
@@ -430,6 +432,9 @@ def bulk_delete_systems(
         title="Bulk delete complete",
         message=f"Deleted {deleted} systems, {not_found} not found",
         severity="info" if not_found == 0 else "warning",
+        # Its operation records no system per result, so no reader with a scope
+        # can be shown it.
+        scope_system_ids=[],
     )
 
     return {
@@ -538,6 +543,9 @@ def bulk_credential_assign(
             f"{error_count} errors"
         ),
         severity="info" if error_count == 0 else "warning",
+        scope_system_ids=payload.system_ids if error_count == 0 else [],
+        # It names the credential, so it is read through that credential too.
+        credential_id=credential.id,
     )
 
     return {
@@ -551,7 +559,7 @@ def bulk_credential_assign(
 
 
 @router.post("/import", status_code=status.HTTP_201_CREATED)
-def bulk_import_systems(
+def bulk_import_systems(  # joint row validation and one creation transaction; skipcq: PY-R1000
     payload: BulkImportRequest,
     current_user: User = Depends(require_role("admin", "maintainer")),
     db: Session = Depends(get_db),
@@ -617,6 +625,7 @@ def bulk_import_systems(
     batch_ips = set()
 
     results = []
+    created_ids: list = []
     systems_to_create = []
 
     for sys_data in payload.systems:
@@ -852,9 +861,14 @@ def bulk_import_systems(
             new_value=snapshot_system(db_system),
         )
 
-        fleet_operation_service.record_result(fleet_op_id, db_system.id, "success")
+        created_ids.append(db_system.id)
 
     db.commit()
+
+    # The ledger writes through its own session and its rows reference the new
+    # systems, so they are recorded only once those systems are committed.
+    for system_id in created_ids:
+        fleet_operation_service.record_result(fleet_op_id, system_id, "success")
 
     created_count = sum(1 for r in results if r["status"] == "created")
     error_count = len(payload.systems) - created_count
@@ -867,6 +881,7 @@ def bulk_import_systems(
         title="Bulk import complete",
         message=f"Imported {created_count} systems, {error_count} errors",
         severity="info" if error_count == 0 else "warning",
+        scope_system_ids=created_ids if error_count == 0 else [],
     )
 
     return {
