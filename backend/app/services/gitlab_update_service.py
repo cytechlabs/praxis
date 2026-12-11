@@ -760,7 +760,7 @@ def _vendor_findings(
         "unresolved": [],
         "offered_affected": [],
         "identity": identity,
-        "notices": {"held": notices.summary(db)},
+        "notices": _empty_notice_review(db),
         "claimed": False,
     }
     if scheme is None or installed_up is None:
@@ -1049,6 +1049,18 @@ def _require_announcement(
         )
 
 
+def _empty_notice_review(db: Session) -> Dict[str, Any]:
+    """The notice review before any comparison, with every field present so an
+    assessment that stops early reports the same shape as a completed one."""
+    return {
+        "held": notices.summary(db),
+        "released": None,
+        "corroborated": [],
+        "problems": [],
+        "disputed": [],
+    }
+
+
 def _notice_review(
     db: Session,
     *,
@@ -1073,13 +1085,7 @@ def _notice_review(
     all problems; none of them is resolved in favour of the fix. ``disputed``
     lists the CVEs whose record and notice disagree, so their fixed version is
     never shown."""
-    review: Dict[str, Any] = {
-        "held": notices.summary(db),
-        "released": None,
-        "corroborated": [],
-        "problems": [],
-        "disputed": [],
-    }
+    review = _empty_notice_review(db)
     problems: List[Dict[str, Optional[str]]] = review["problems"]
     if claim and not review["held"]["count"]:
         problems.append(
@@ -1507,15 +1513,14 @@ def _ready_argv() -> List[str]:
 def pre_install_argvs(
     cfg: Dict[str, Any],
     *,
-    manager: Optional[str] = None,
-    candidate: Optional[Dict[str, Any]] = None,
+    manager: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
+    candidate: Optional[Dict[str, Any]] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> List[List[str]]:
     """Read-only commands run immediately before the install: service states,
     the recovery archives, unfinished background migrations, free disk space and
     the instance's readiness. Each exits zero so that a negative answer is judged
     here instead of surfacing as a failure. The commands are the same for every
     package manager and candidate."""
-    del manager, candidate
     spec = cfg.get("prerequisites") or {}
     data = shlex.quote(governed.safe_path(spec.get("backup_dir"), "backup_dir"))
     conf = shlex.quote(
@@ -1730,13 +1735,12 @@ def evaluate_pre_install(
     installed_version: Optional[str] = None,
     manager: Optional[str] = None,
     name: Optional[str] = None,
-    offered_version: Optional[str] = None,
+    offered_version: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> List[Dict[str, str]]:
     """Blockers from the pre-install commands; empty only when the host confirms
     every role is running locally, a usable data and configuration backup exist,
     no background migration is unfinished, free space is sufficient and the
     instance answers its readiness check. Anything missing or ambiguous refuses."""
-    del offered_version  # nothing the host reports depends on it
     if len(outputs) < 5:
         return [
             governed.fail(
@@ -1941,7 +1945,7 @@ def evaluate_verification(
     expected_epoch: Optional[int] = None,
     expected_architecture: Optional[str] = None,
     audited: Optional[Dict[str, Any]] = None,
-    manager: Optional[str] = None,
+    manager: Optional[str] = None,  # callback keyword; skipcq: PYL-W0613
 ) -> Dict[str, Any]:
     """Whether the running service is the expected package revision and healthy.
 
@@ -1953,7 +1957,6 @@ def evaluate_verification(
     and the upstream version alone does not identify a packaging revision. Any
     check that cannot be made is ``unknown`` and leaves the result pending; a
     check that is made and fails is ``fail``."""
-    del manager  # the checks read the same on every package manager
     spec = cfg.get("verification") or {}
     checks: List[Dict[str, str]] = []
 

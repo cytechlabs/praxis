@@ -155,6 +155,72 @@ describe('ApplicationHostsTable', () => {
     expect(screen.getByText('Guided upgrade')).toBeTruthy();
   });
 
+  describe('without any release notices', () => {
+    const held = { count: 0, unverified_imports: 0, newest_published: null, last_observed: null };
+    const empty = { held, released: null, corroborated: [], problems: [], disputed: [] };
+    const withNotices = (notices: unknown, over: Partial<ApplicationAssessment> = {}) => {
+      const base = assessment(over);
+      return report({
+        servers: [
+          {
+            system_id: 7,
+            hostname: 'app-1',
+            items: [hostApp({ assessment: { ...base, vendor: { ...base.vendor, notices } as never } })],
+          },
+        ],
+      });
+    };
+
+    it('renders a package update with a complete but empty review and claims nothing', () => {
+      render(<ApplicationHostsTable report={withNotices(empty)} onChanged={vi.fn()} />);
+      expect(screen.getByTestId('assessment')).toBeTruthy();
+      expect(screen.getByText('Pinned package update')).toBeTruthy();
+      expect(screen.queryByTestId('notice-confirmed')).toBeNull();
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('renders when the server sent only the held count', () => {
+      render(<ApplicationHostsTable report={withNotices({ held })} onChanged={vi.fn()} />);
+      expect(screen.getByTestId('fix-reason').textContent).toContain('the vendor fixed this branch');
+      expect(screen.queryByTestId('notice-confirmed')).toBeNull();
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('renders a guided upgrade with its reasons when no notices are held', () => {
+      const guided = {
+        route: 'guided_upgrade' as const,
+        guided_upgrade: {
+          reasons: [{ code: 'topology_unknown', message: 'no declaration says this is single-node' }],
+          next_required_stop: '5.2.3',
+          required_stops: [],
+          reference: 'https://docs.example.com/upgrade',
+          steps: [],
+        },
+      };
+      render(<ApplicationHostsTable report={withNotices({ held }, guided)} onChanged={vi.fn()} />);
+      expect(screen.getByText('Guided upgrade')).toBeTruthy();
+      expect(screen.getByTestId('guided-upgrade').textContent).toContain('Next required stop: 5.2.3');
+      expect(screen.queryByTestId('notice-problems')).toBeNull();
+    });
+
+    it('still reports a populated comparison that does not confirm the records', () => {
+      const populated = {
+        held: { ...held, count: 2 },
+        released: null,
+        corroborated: [],
+        problems: [
+          { cve_id: 'CVE-2024-6530', reason: 'a release notice names CVE-2024-6530 and no record covers it' },
+          { cve_id: null, reason: 'second' },
+        ],
+        disputed: [],
+      };
+      render(<ApplicationHostsTable report={withNotices(populated)} onChanged={vi.fn()} />);
+      const problems = screen.getByTestId('notice-problems').textContent;
+      expect(problems).toContain('CVE-2024-6530');
+      expect(problems).toContain('(and 1 more)');
+    });
+  });
+
   it('lists excluded components and the installation types that are not observed', () => {
     render(
       <ApplicationHostsTable
@@ -620,16 +686,17 @@ describe('RepositoryUpdates with an assessed application', () => {
   }
 
   it('claims a fix only from the vendor record and loads the per-host view', async () => {
-    fetchMock.mockImplementation(async (url: string) => {
+    const answer = (status: number, body: unknown) => Promise.resolve(json(status, body));
+    fetchMock.mockImplementation((url: string) => {
       const requested = String(url);
       if (requested.includes('/candidates')) {
-        return json(200, { items: [candidate()], total: 1, limit: 50, offset: 0 });
+        return answer(200, { items: [candidate()], total: 1, limit: 50, offset: 0 });
       }
-      if (requested.includes('/applications/app/hosts')) return json(200, report());
-      if (requested.includes('/origins/observed')) return json(200, []);
-      if (requested.includes('/origins/trusted')) return json(200, []);
-      if (requested.includes('/mappings')) return json(200, [mapping]);
-      return json(404, {});
+      if (requested.includes('/applications/app/hosts')) return answer(200, report());
+      if (requested.includes('/origins/observed')) return answer(200, []);
+      if (requested.includes('/origins/trusted')) return answer(200, []);
+      if (requested.includes('/mappings')) return answer(200, [mapping]);
+      return answer(404, {});
     });
     render(<RepositoryUpdates isAdmin={false} />);
     const row = await screen.findByTestId('candidate-row');
@@ -753,13 +820,15 @@ describe('the host check an offered update needs', () => {
   /** A check that outlasts its request and ends with the given record. */
   const slow = (ending: Record<string, unknown>) => {
     let done = false;
-    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
-      if (init?.method === 'POST') return proxyGaveUp();
-      return json(
-        200,
-        done
-          ? { operation_id: 'o', state: 'finished', ...ending }
-          : { operation_id: 'o', state: 'running' },
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return Promise.resolve(proxyGaveUp());
+      return Promise.resolve(
+        json(
+          200,
+          done
+            ? { operation_id: 'o', state: 'finished', ...ending }
+            : { operation_id: 'o', state: 'running' },
+        ),
       );
     });
     return () => {
@@ -768,15 +837,17 @@ describe('the host check an offered update needs', () => {
   };
 
   it('shows a refusal with its reason', async () => {
-    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
-      init?.method === 'POST'
-        ? json(409, { detail: 'no update is offered' })
-        : json(200, {
-            operation_id: 'o',
-            state: 'finished',
-            status_code: 409,
-            detail: 'no update is offered',
-          }),
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'POST'
+          ? json(409, { detail: 'no update is offered' })
+          : json(200, {
+              operation_id: 'o',
+              state: 'finished',
+              status_code: 409,
+              detail: 'no update is offered',
+            }),
+      ),
     );
     show(hostApp({ assessment: required }));
     fireEvent.click(screen.getByText('Check this host before planning'));
@@ -823,8 +894,10 @@ describe('the host check an offered update needs', () => {
   ])(
     'says unconfirmed and reads the host again when %s and a restart lost the record',
     async (_name, send, saw) => {
-      fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
-        init?.method === 'POST' ? send() : json(200, { operation_id: 'o', state: 'unknown' }),
+      fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+        init?.method === 'POST'
+          ? send()
+          : Promise.resolve(json(200, { operation_id: 'o', state: 'unknown' })),
       );
       const onChanged = vi.fn();
       show(hostApp({ assessment: required }), onChanged);
@@ -840,10 +913,12 @@ describe('the host check an offered update needs', () => {
 
   it('says the same when the record disappears while it is being followed', async () => {
     let reads = 0;
-    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
-      if (init?.method === 'POST') return proxyGaveUp();
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return Promise.resolve(proxyGaveUp());
       reads += 1;
-      return json(200, { operation_id: 'o', state: reads < 3 ? 'running' : 'unknown' });
+      return Promise.resolve(
+        json(200, { operation_id: 'o', state: reads < 3 ? 'running' : 'unknown' }),
+      );
     });
     const onChanged = vi.fn();
     show(hostApp({ assessment: required }), onChanged);
@@ -856,10 +931,12 @@ describe('the host check an offered update needs', () => {
   });
 
   it('shows a refusal the API answered as it is, without calling it unconfirmed', async () => {
-    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
-      init?.method === 'POST'
-        ? json(403, { detail: 'not permitted for this host' })
-        : json(200, { operation_id: 'o', state: 'unknown' }),
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'POST'
+          ? json(403, { detail: 'not permitted for this host' })
+          : json(200, { operation_id: 'o', state: 'unknown' }),
+      ),
     );
     const onChanged = vi.fn();
     show(hostApp({ assessment: required }), onChanged);
