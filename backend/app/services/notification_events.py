@@ -30,7 +30,7 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
-from . import notification_service
+from . import notification_service, patch_scope
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ def _safe_emit(
     severity: str,
     user_id: Optional[int] = None,
     system_id: Optional[int] = None,
+    execution_scope: Optional[int] = None,
 ) -> None:
     """Emit one notification without raising.
 
@@ -118,6 +119,17 @@ def _safe_emit(
     Host-scoped emitters MUST pass it; execution-scoped emitters
     (e.g. ``patch.executed`` which spans multiple hosts) may leave
     it ``None`` so non-scoped configs still receive the event.
+
+    ``execution_scope`` names the execution an execution-level event reports
+    on; its in-app row concerns that execution's materialized target hosts, so
+    it is shown only to readers who can see every one of them. A single-host
+    event never passes it: one whose host is unknown is not widened to the whole
+    execution, and stays with tenant-wide readers.
+
+    Every event here concerns a host or the hosts of an execution, so its
+    in-app row is always host-scoped: with a host it follows that host's
+    grants, and without one (an execution, an unknown or deleted host) it is
+    shown to tenant-wide readers only.
     """
     try:
         notification_service.create_notification(
@@ -128,6 +140,12 @@ def _safe_emit(
             severity=severity,
             user_id=user_id,
             system_id=system_id,
+            host_scoped=True,
+            scope_system_ids=(
+                patch_scope.execution_target_system_ids(db, execution_scope)
+                if execution_scope is not None
+                else None
+            ),
         )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(
@@ -185,6 +203,7 @@ def emit_patch_executed(
     _safe_emit(
         db,
         event_type=EVENT_PATCH_EXECUTED,
+        execution_scope=execution_id,
         title=title,
         message=message,
         severity=severity,
@@ -286,6 +305,7 @@ def emit_patch_reboot_reconcile_failed(
     _safe_emit(
         db,
         event_type=EVENT_PATCH_REBOOT_REQUIRED,
+        execution_scope=execution_id,
         title=f"Reboot queue incomplete: execution #{execution_id}",
         message=message,
         severity="error",
@@ -331,6 +351,7 @@ def emit_patch_rollback_started(
     _safe_emit(
         db,
         event_type=EVENT_PATCH_ROLLBACK_STARTED,
+        execution_scope=execution_id,
         title=f"Rollback started: execution #{execution_id}",
         message=(
             f"Rollback dispatch started for patch execution #{execution_id} "
@@ -358,6 +379,7 @@ def emit_patch_rollback_completed(
     _safe_emit(
         db,
         event_type=EVENT_PATCH_ROLLBACK_COMPLETED,
+        execution_scope=execution_id,
         title=f"Rollback {state}: execution #{execution_id}",
         message=(
             f"Rollback dispatch for patch execution #{execution_id} "

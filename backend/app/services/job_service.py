@@ -199,6 +199,20 @@ class JobService:
         resolved = self._resolve_target_system_ids(job)
         return bool(resolved) and resolved.issubset(self.scope)
 
+    def notification_hosts(self, job: Job) -> Set[int]:
+        """The hosts a notification about ``job`` that has no run of its own (a
+        cancellation) concerns: the systems it targets now. A notification about
+        a run or a rollback records the hosts actually acted on instead. Empty
+        when none resolve, which leaves the notification to tenant-wide readers,
+        as a job with no resolvable target is."""
+        hosts = self._resolve_target_system_ids(job)
+        if job.target_type == "system" and job.target_ids:
+            try:
+                hosts |= {int(i) for i in json.loads(job.target_ids)}
+            except (TypeError, ValueError):  # JSONDecodeError is a ValueError
+                pass
+        return hosts
+
     def is_job_visible(self, job: Job) -> bool:
         """Whether ``job`` is visible/operable in the caller's fleet scope.
 
@@ -255,6 +269,7 @@ class JobService:
         if not resolved or not resolved.issubset(self.scope):
             raise ValueError("resolved target systems are outside your access scope")
 
+    # One branch per target type keeps target resolution in one place; skipcq: PY-R1000
     def _resolve_target_systems(self, job: Job) -> List[System]:
         """Convert target_type/target_ids to a list of System objects."""
         if job.target_type == "all":
@@ -370,7 +385,8 @@ class JobService:
 
         return []
 
-    def _validate_cron(self, expression: str) -> bool:
+    @staticmethod
+    def _validate_cron(expression: str) -> bool:
         """Validate a cron expression. Raises ValueError if invalid.
 
         The expression must also be one the scheduler can register; otherwise the
@@ -384,7 +400,8 @@ class JobService:
             raise ValueError(f"Invalid cron expression: {expression}") from e
         return True
 
-    def _calculate_next_run(self, cron_expression: str) -> datetime:
+    @staticmethod
+    def _calculate_next_run(cron_expression: str) -> datetime:
         """Calculate the next run time from a cron expression."""
         cron = croniter(cron_expression, datetime.utcnow())
         return cron.get_next(datetime)
@@ -441,7 +458,8 @@ class JobService:
 
         return result
 
-    def _history_to_dict(self, history: JobHistory) -> Dict[str, Any]:
+    @staticmethod
+    def _history_to_dict(history: JobHistory) -> Dict[str, Any]:
         """Convert a JobHistory model to a dictionary."""
         entries = json.loads(history.result) if history.result else None
         result = {
@@ -468,6 +486,7 @@ class JobService:
             result["job_type"] = "unknown"
         return result
 
+    # All inputs are validated together before the job is stored; skipcq: PY-R1000
     def create_job(self, data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
         """Create a new job."""
         valid_types = {"update", "security_update", "audit", "package_scan"}
@@ -590,6 +609,7 @@ class JobService:
             "job": self._job_to_dict(job),
         }
 
+    # The merged target and schedule are revalidated before any write; skipcq: PY-R1000
     def update_job(
         self, job_id: int, data: Dict[str, Any], user_id: int
     ) -> Dict[str, Any]:
@@ -869,6 +889,7 @@ class JobService:
         self.db.refresh(history)
         return history
 
+    # Window gating, per-host execution and run recording share one run; skipcq: PY-R1000
     def run_job(
         self,
         job_id: int,
@@ -971,7 +992,7 @@ class JobService:
 
                 mw_db = SessionLocal()
                 try:
-                    in_window, window_info = is_in_maintenance_window(mw_db, system_id)
+                    in_window, _ = is_in_maintenance_window(mw_db, system_id)
                     if not in_window:
                         next_win = get_next_window(mw_db, system_id)
                         next_msg = ""
@@ -1172,6 +1193,7 @@ class JobService:
             severity=notif_severity,
             related_job_id=job.id,
             user_id=user_id,
+            scope_system_ids={sys_row.id for sys_row in systems},
         )
 
         # PRA-81: Trigger dependent jobs (job chaining)
@@ -1205,8 +1227,8 @@ class JobService:
             "history": self._history_to_dict(history),
         }
 
+    @staticmethod
     def _execute_on_system(
-        self,
         pkg_service: Any,
         job_type: str,
         system: System,
@@ -1408,6 +1430,7 @@ class JobService:
             severity="warning" if total_failed == 0 else "error",
             related_job_id=job.id,
             user_id=user_id,
+            scope_system_ids=set(by_system),
         )
 
         return {
@@ -1510,6 +1533,7 @@ class JobService:
             message="Job was cancelled by user",
             severity="warning",
             related_job_id=job.id,
+            scope_system_ids=self.notification_hosts(job),
         )
         reconcile_timer(job_id)
 
