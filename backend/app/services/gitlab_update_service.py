@@ -1521,7 +1521,6 @@ def pre_install_argvs(
     the instance's readiness. Each exits zero so that a negative answer is judged
     here instead of surfacing as a failure. The commands are the same for every
     package manager and candidate."""
-    del manager, candidate
     spec = cfg.get("prerequisites") or {}
     data = shlex.quote(governed.safe_path(spec.get("backup_dir"), "backup_dir"))
     conf = shlex.quote(
@@ -1742,7 +1741,6 @@ def evaluate_pre_install(
     every role is running locally, a usable data and configuration backup exist,
     no background migration is unfinished, free space is sufficient and the
     instance answers its readiness check. Anything missing or ambiguous refuses."""
-    del offered_version  # nothing the host reports depends on it
     if len(outputs) < 5:
         return [
             governed.fail(
@@ -1959,7 +1957,6 @@ def evaluate_verification(
     and the upstream version alone does not identify a packaging revision. Any
     check that cannot be made is ``unknown`` and leaves the result pending; a
     check that is made and fails is ``fail``."""
-    del manager  # the checks read the same on every package manager
     spec = cfg.get("verification") or {}
     checks: List[Dict[str, str]] = []
 
