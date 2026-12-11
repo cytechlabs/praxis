@@ -129,6 +129,13 @@ def actions(seen, execution_id=None):
     )
 
 
+def _hosts(ids, count):
+    """The seeded hosts' ids, exactly ``count`` of them."""
+    hosts = ids["hosts"]
+    assert len(hosts) == count, hosts
+    return tuple(hosts[n] for n in range(count))
+
+
 def interrupt(work, execution_id, system_ids):
     """Leave the hosts ``running`` as a dispatcher that died after claiming them
     would, long enough ago to count as interrupted."""
@@ -212,10 +219,14 @@ def test_a_reconciled_last_host_completes_its_execution_once(
     assert counts[dispatch.AUDIT_EXECUTION_WAVE_COMPLETED] == 1
     assert counts[dispatch.AUDIT_EXECUTION_COMPLETED] == 1
     completed = next(
-        kw
-        for action, _, kw in effects["audit"]
-        if action == dispatch.AUDIT_EXECUTION_COMPLETED
+        (
+            kw
+            for action, _, kw in effects["audit"]
+            if action == dispatch.AUDIT_EXECUTION_COMPLETED
+        ),
+        None,
     )
+    assert completed is not None
     assert completed["context"]["final_state"] == final
     assert completed["context"]["failed_terminal_hosts"] == int(final == "failed")
     assert completed["context"]["terminal_hosts"] == 1
@@ -244,7 +255,7 @@ def test_a_reconciled_last_host_completes_its_execution_once(
 
 def test_a_mixed_run_is_failed_with_the_counts_of_every_host(sessions, effects):
     ids = seed(sessions, "mixed", count=3)
-    a, b, c = ids["hosts"]
+    a, b, c = _hosts(ids, 3)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     # One host finished normally before the interruption, and two were cut off.
     done = (
@@ -269,10 +280,14 @@ def test_a_mixed_run_is_failed_with_the_counts_of_every_host(sessions, effects):
     assert counts[dispatch.AUDIT_EXECUTION_COMPLETED] == 1
     assert counts[dispatch.AUDIT_EXECUTION_WAVE_COMPLETED] == 1
     completed = next(
-        kw
-        for action, _, kw in effects["audit"]
-        if action == dispatch.AUDIT_EXECUTION_COMPLETED
+        (
+            kw
+            for action, _, kw in effects["audit"]
+            if action == dispatch.AUDIT_EXECUTION_COMPLETED
+        ),
+        None,
     )
+    assert completed is not None
     assert completed["context"]["failed_terminal_hosts"] == 1
     assert completed["context"]["terminal_hosts"] == 3
     assert effects["sent"] == []
@@ -283,7 +298,7 @@ def test_a_pending_host_keeps_the_execution_running_and_is_not_dispatched(
     sessions, effects
 ):
     ids = seed(sessions, "pending", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     interrupt(work, execution_id, [a])
     collect(work, a, FIXED)
@@ -305,7 +320,7 @@ def test_a_pending_host_keeps_the_execution_running_and_is_not_dispatched(
 
 def test_an_unresolved_host_keeps_the_execution_running(sessions, effects):
     ids = seed(sessions, "unresolved", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     interrupt(work, execution_id, [a, b])
     stale(work, b)  # nothing has been collected from b since the interruption
@@ -362,7 +377,7 @@ def test_a_pass_completes_an_execution_an_earlier_reconciliation_left_running(
     sessions, effects
 ):
     ids = seed(sessions, "stranded", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     interrupt(work, execution_id, [a, b])
     # Both hosts were settled without the execution being completed, and their
@@ -495,7 +510,7 @@ def test_two_workers_completing_the_same_execution_complete_it_once(
 def test_a_worker_that_cannot_take_the_lock_records_nothing(
     sessions, effects, monkeypatch
 ):
-    ids, execution_id = _settled_but_running(sessions, "busy")
+    _, execution_id = _settled_but_running(sessions, "busy")
     monkeypatch.setattr(dispatch, "LIFECYCLE_LOCK_TIMEOUT_MS", 200)
     holder = sessions()
     holder.execute(
@@ -593,7 +608,7 @@ def test_a_failure_while_another_worker_holds_the_lock_still_pauses_the_batch(
     sessions, effects, monkeypatch
 ):
     ids = seed(sessions, "busy-threshold", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     _threshold(work, execution_id, percent=0, parallel=2)
     apt = AptHost(work)
@@ -628,7 +643,7 @@ def test_a_reconciled_failure_with_pending_work_pauses_before_the_next_host(
     sessions, effects, monkeypatch
 ):
     ids = seed(sessions, "recon-threshold", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     _threshold(work, execution_id, percent=0)
     interrupt(work, execution_id, [a])
@@ -830,7 +845,7 @@ def test_a_two_wave_run_repairs_its_reboot_rows_and_completes_once(
     sessions, effects, monkeypatch
 ):
     ids = seed(sessions, "two-wave", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     setup = sessions()
     _policy(setup, "always")
     setup.close()
@@ -1023,7 +1038,7 @@ def test_a_drained_run_busy_elsewhere_does_not_hold_back_the_next_one(
     sessions, effects, monkeypatch
 ):
     ids = seed(sessions, "fair", count=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     runs = []
     for host in (a, b):
         work, execution_id = _approved_manual(sessions, ids, hosts=[host])
@@ -1032,7 +1047,7 @@ def test_a_drained_run_busy_elsewhere_does_not_hold_back_the_next_one(
         work.commit()
         work.close()
         runs.append(execution_id)
-    first, second = runs
+    first, second = runs[0], runs[1]
     monkeypatch.setattr(recon, "MAX_EXAMINED_PER_PASS", 1)
     # pylint: disable-next=protected-access
     monkeypatch.setitem(recon._DRAINED_SWEEP, "after", 0)
@@ -1136,7 +1151,7 @@ def test_public_reconciliation_completes_a_mixed_interrupted_run_once(
     sessions, effects, monkeypatch, origin
 ):
     ids = seed(sessions, f"pub-{origin}", count=4)
-    a, b, c, d = ids["hosts"]
+    a, b, c, d = _hosts(ids, 4)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     _origin(sessions, ids, execution_id, origin)
     _durable(sessions, monkeypatch)
@@ -1201,7 +1216,7 @@ def test_public_reconciliation_recovers_a_parent_an_earlier_release_stranded(
     sessions, effects, monkeypatch, origin
 ):
     ids = seed(sessions, f"old-{origin}", count=3)
-    a, b, c = ids["hosts"]
+    a, b, c = _hosts(ids, 3)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     _origin(sessions, ids, execution_id, origin)
     _settle_without_completing(work, execution_id, {a: True, b: True, c: False})
@@ -1261,7 +1276,7 @@ def test_a_reconciled_failure_and_its_pause_commit_together(
     sessions, effects, monkeypatch, interruption
 ):
     ids, work, execution_id = _failed_with_pending(sessions, f"pause-{interruption}")
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     _durable(sessions, monkeypatch)
     if interruption == "refused":
         with _insert_fails(sessions, "audit_events", dispatch.AUDIT_EXECUTION_PAUSED):
@@ -1303,7 +1318,7 @@ def test_a_dispatcher_racing_a_reconciled_failure_claims_no_further_host(
 ):
     # Two hosts may run at once, so only the threshold keeps the second back.
     ids, work, execution_id = _failed_with_pending(sessions, "pause-race", parallel=2)
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     apt = AptHost(work)
     monkeypatch.setattr(dispatch, "default_dispatch", apt)
     monkeypatch.setattr(dispatch, "isolated_default_dispatch", REAL_ISOLATED_DISPATCH)
@@ -1349,7 +1364,7 @@ def test_an_operator_resume_after_a_reconciled_breach_dispatches_the_next_host(
     sessions, effects, monkeypatch
 ):
     ids, work, execution_id = _failed_with_pending(sessions, "resume")
-    a, b = ids["hosts"]
+    a, b = _hosts(ids, 2)
     reconcile_now(work, execution_id)
     assert execution_row(sessions, execution_id)[0] == "paused"
     executions.resume_execution(work, execution_id, actor_user_id=ids["admin"])
@@ -1632,7 +1647,7 @@ def test_a_dispatcher_pause_the_database_refuses_blocks_every_claim_until_record
     sessions, effects, monkeypatch
 ):
     ids, work, execution_id, apt = _unpaused_failure(sessions, monkeypatch, "claim")
-    a, b, c = ids["hosts"]
+    a, b, c = _hosts(ids, 3)
 
     # The event can be written again: the next request records the pause for
     # the failure already committed, before claiming anything.
@@ -1821,7 +1836,7 @@ def test_the_reboot_gate_blocker_survives_reconciliation_until_it_clears(
     sessions, effects, monkeypatch, origin, ending
 ):
     ids = seed(sessions, f"gate-{origin}-{ending}", count=3)
-    a, b, c = ids["hosts"]
+    a, b, c = _hosts(ids, 3)
     setup = sessions()
     _policy(setup, "always")
     setup.close()
@@ -1885,7 +1900,7 @@ def test_a_cancel_stands_with_its_audit_when_wave_events_are_refused(
     sessions, effects, monkeypatch
 ):
     ids = seed(sessions, "cancel-wave", count=3)
-    a, b, c = ids["hosts"]
+    a, b, c = _hosts(ids, 3)
     work, execution_id = _approved_manual(sessions, ids, hosts=ids["hosts"])
     work.query(PatchUpdateExecutionHost).filter(
         PatchUpdateExecutionHost.system_id_snapshot == c
