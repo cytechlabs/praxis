@@ -95,6 +95,37 @@ def _bounded_message(value: str) -> str:
     return value[: MAX_MESSAGE_CHARS - 1] + "…"
 
 
+def _emit(
+    db: Session,
+    *,
+    event_type: str,
+    title: str,
+    message: str,
+    severity: str,
+    user_id: Optional[int] = None,
+    system_id: Optional[int] = None,
+    execution_scope: Optional[int] = None,
+) -> None:
+    """Emit one notification, raising when its row cannot be written. The row
+    is committed with whatever the caller's session holds; see ``_safe_emit``
+    for the scoping rules."""
+    notification_service.create_notification(
+        db,
+        type=event_type,
+        title=_bounded_title(title),
+        message=_bounded_message(message),
+        severity=severity,
+        user_id=user_id,
+        system_id=system_id,
+        host_scoped=True,
+        scope_system_ids=(
+            patch_scope.execution_target_system_ids(db, execution_scope)
+            if execution_scope is not None
+            else None
+        ),
+    )
+
+
 def _safe_emit(
     db: Session,
     *,
@@ -132,20 +163,15 @@ def _safe_emit(
     shown to tenant-wide readers only.
     """
     try:
-        notification_service.create_notification(
+        _emit(
             db,
-            type=event_type,
-            title=_bounded_title(title),
-            message=_bounded_message(message),
+            event_type=event_type,
+            title=title,
+            message=message,
             severity=severity,
             user_id=user_id,
             system_id=system_id,
-            host_scoped=True,
-            scope_system_ids=(
-                patch_scope.execution_target_system_ids(db, execution_scope)
-                if execution_scope is not None
-                else None
-            ),
+            execution_scope=execution_scope,
         )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(
@@ -168,8 +194,14 @@ def emit_patch_executed(
     plan_name: Optional[str],
     state: str,
     progress: Optional[Dict[str, Any]] = None,
+    strict: bool = False,
 ) -> None:
     """Emit when a patch update execution reaches a terminal state.
+
+    With ``strict`` a failure to write the notification raises instead of
+    being logged, and the row is committed together with whatever the
+    caller's session holds, so a caller can record that it was sent in the
+    same commit and try again when it was not.
 
     ``state`` is the execution's final ``state`` (``succeeded`` /
     ``failed`` / ``canceled``). Severity maps:
@@ -200,7 +232,7 @@ def emit_patch_executed(
     )
     if host_summary:
         message += f" Hosts: {host_summary}."
-    _safe_emit(
+    (_emit if strict else _safe_emit)(
         db,
         event_type=EVENT_PATCH_EXECUTED,
         execution_scope=execution_id,

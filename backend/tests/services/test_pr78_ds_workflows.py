@@ -2172,6 +2172,7 @@ def test_dispatch_remediation_pass_steps(
     monkeypatch.setattr(recon, "drive_execution", rec("drive", {"batches": 3}))
     monkeypatch.setattr(recon, "_scan_verifying", lambda *_a: None)
     monkeypatch.setattr(recon, "_scan_failed", lambda *_a, **_k: None)
+    monkeypatch.setattr(recon, "_complete_drained", lambda *_a: None)
     # The active items first, then the plan they belong to.
     responses = [_DispatchQuery(rows=[item]), _DispatchQuery(first=plan)]
     db = NS(
