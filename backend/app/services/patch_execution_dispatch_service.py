@@ -891,6 +891,26 @@ def _emit_unrecorded_wave_completions(
     return newly_completed
 
 
+def record_completed_waves(
+    db: Session,
+    *,
+    execution: PatchUpdateExecution,
+    actor_user_id: int,
+    actor_username: Optional[str],
+    actor_ip: Optional[str],
+) -> List[int]:
+    """Record and announce every wave of ``execution`` that is complete and not
+    yet recorded; see ``_emit_unrecorded_wave_completions``. For callers outside
+    the dispatcher, such as cancel."""
+    return _emit_unrecorded_wave_completions(
+        db,
+        execution=execution,
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        actor_ip=actor_ip,
+    )
+
+
 def _set_up_wave_reboots(
     db: Session,
     execution: PatchUpdateExecution,
@@ -1185,55 +1205,45 @@ def _clear_followup_step(
     return True
 
 
-def _run_completion_followup(
-    db: Session,
-    execution: PatchUpdateExecution,
-    audit_actor: Dict[str, Any],
-    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+def _finish_followup_step(
+    db: Session, execution: PatchUpdateExecution, step: str
 ) -> None:
-    """Do the follow-up steps the execution's marker still lists.
+    """Commit a step's removal from the marker once it is durably done."""
+    if _clear_followup_step(db, execution, step):
+        db.commit()
 
-    The notification row is committed together with its step's removal, so it
-    is sent once. The CVE status and the reboot queue are safe to repeat, and
-    their steps are removed once they report success. A step that fails is left
-    listed, and the attempt is counted on the marker. ``evidence_runner``
-    carries any reboot-required probe."""
-    steps = completion_followup_steps(execution)
-    if FOLLOWUP_NOTICE in steps and _clear_followup_step(
-        db, execution, FOLLOWUP_NOTICE
-    ):
-        plan_name = None
-        if execution.plan is not None:
-            plan_name = getattr(execution.plan, "name", None)
-        try:
-            notification_events.emit_patch_executed(
-                db,
-                execution_id=execution.id,
-                plan_id=execution.plan_id,
-                plan_name=plan_name,
-                state=execution.state,
-                progress=dict(execution.progress_summary or {}),
-                strict=True,
-            )
-            db.commit()
-        except Exception as exc:  # pylint: disable=broad-except
-            db.rollback()
-            logger.warning(
-                "completion notification for execution=%d failed: %s",
-                execution.id,
-                type(exc).__name__,
-            )
-    if FOLLOWUP_CVE_STATUS in steps and _record_cve_status(db, execution.id):
-        if _clear_followup_step(db, execution, FOLLOWUP_CVE_STATUS):
-            db.commit()
-    if (
-        FOLLOWUP_REBOOT_QUEUE in steps
-        and patch_reboot_service.auto_reconcile_on_terminal(
-            db, execution.id, evidence_runner=evidence_runner, **audit_actor
+
+def _send_completion_notice(db: Session, execution: PatchUpdateExecution) -> None:
+    """Send the ``patch.executed`` notification in the transaction that removes
+    its step from the marker, so it is sent once. A failure keeps the step."""
+    if not _clear_followup_step(db, execution, FOLLOWUP_NOTICE):
+        return
+    plan_name = None
+    if execution.plan is not None:
+        plan_name = getattr(execution.plan, "name", None)
+    try:
+        notification_events.emit_patch_executed(
+            db,
+            execution_id=execution.id,
+            plan_id=execution.plan_id,
+            plan_name=plan_name,
+            state=execution.state,
+            progress=dict(execution.progress_summary or {}),
+            strict=True,
         )
-    ):
-        if _clear_followup_step(db, execution, FOLLOWUP_REBOOT_QUEUE):
-            db.commit()
+        db.commit()
+    except Exception as exc:  # pylint: disable=broad-except
+        db.rollback()
+        logger.warning(
+            "completion notification for execution=%d failed: %s",
+            execution.id,
+            type(exc).__name__,
+        )
+
+
+def _count_followup_attempt(db: Session, execution: PatchUpdateExecution) -> None:
+    """Count an attempt on a marker that still lists steps and set when the
+    sweep may try it next, then commit."""
     summary = _lock_progress(db, execution)
     marker = summary.get(COMPLETION_FOLLOWUP_KEY)
     if isinstance(marker, dict):
@@ -1255,6 +1265,34 @@ def _run_completion_followup(
                 attempts,
             )
     db.commit()
+
+
+def _run_completion_followup(
+    db: Session,
+    execution: PatchUpdateExecution,
+    audit_actor: Dict[str, Any],
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> None:
+    """Do the follow-up steps the execution's marker still lists.
+
+    The notification row is committed together with its step's removal, so it
+    is sent once. The CVE status and the reboot queue are safe to repeat, and
+    their steps are removed once they report success. A step that fails is left
+    listed, and the attempt is counted on the marker. ``evidence_runner``
+    carries any reboot-required probe."""
+    steps = completion_followup_steps(execution)
+    if FOLLOWUP_NOTICE in steps:
+        _send_completion_notice(db, execution)
+    if FOLLOWUP_CVE_STATUS in steps and _record_cve_status(db, execution.id):
+        _finish_followup_step(db, execution, FOLLOWUP_CVE_STATUS)
+    if (
+        FOLLOWUP_REBOOT_QUEUE in steps
+        and patch_reboot_service.auto_reconcile_on_terminal(
+            db, execution.id, evidence_runner=evidence_runner, **audit_actor
+        )
+    ):
+        _finish_followup_step(db, execution, FOLLOWUP_REBOOT_QUEUE)
+    _count_followup_attempt(db, execution)
 
 
 def retry_completion_followup(
