@@ -1299,6 +1299,22 @@ def _operator_safe_reason(reason: Optional[str]) -> str:
     return redacted[:MAX_RECONCILIATION_REASON_CHARS]
 
 
+def _lock_summary(db: Session, execution_id: int) -> Optional[PatchUpdateExecution]:
+    """Lock the execution row and read its ``progress_summary`` as committed,
+    so a marker written or cleared here never puts back keys another session
+    changed meanwhile (wave markers, counts, pause context). The lock is the
+    one the dispatcher takes for its own summary writes; pending changes are
+    flushed first, since the row is read again."""
+    db.flush()
+    return (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution_id)
+        .with_for_update(key_share=True)
+        .populate_existing()
+        .first()
+    )
+
+
 def record_reconciliation_failure(
     db: Session,
     execution_id: int,
@@ -1326,11 +1342,7 @@ def record_reconciliation_failure(
         "failed_at": utc_iso(now or datetime.utcnow()),
     }
     try:
-        execution = (
-            db.query(PatchUpdateExecution)
-            .filter(PatchUpdateExecution.id == execution_id)
-            .first()
-        )
+        execution = _lock_summary(db, execution_id)
         if execution is None:
             return None
         summary = dict(execution.progress_summary or {})
@@ -1367,11 +1379,7 @@ def clear_reconciliation_failure(db: Session, execution_id: int) -> None:
     Shares the caller's session: the successful pass that clears the
     marker is the same unit of work that proved the queue is complete.
     """
-    execution = (
-        db.query(PatchUpdateExecution)
-        .filter(PatchUpdateExecution.id == execution_id)
-        .first()
-    )
+    execution = _lock_summary(db, execution_id)
     if execution is None:
         return
     summary = dict(execution.progress_summary or {})
@@ -1961,8 +1969,12 @@ def auto_reconcile_on_terminal(
     actor_username: Optional[str] = None,
     actor_ip: Optional[str] = None,
     evidence_runner: Optional[reboot_evidence_service.ProbeRunner] = None,
-) -> None:
+) -> bool:
     """Reconcile + promote a terminal execution's reboot queue.
+
+    Returns whether the queue was reconciled, so a caller that must see it done
+    can try again later; a pass is safe to repeat, since rows already queued
+    are refreshed rather than queued or announced again.
 
     Shares the caller's session. Per
     ``feedback_safe_emit_session_boundary``, the caller is expected
@@ -2003,14 +2015,14 @@ def auto_reconcile_on_terminal(
                 "auto_reconcile_on_terminal: execution id=%d not found",
                 execution_id,
             )
-            return
+            return False
         if execution.state not in TERMINAL_EXECUTION_STATES:
             logger.warning(
                 "auto_reconcile_on_terminal: execution id=%d state=%s is not terminal",
                 execution_id,
                 execution.state,
             )
-            return
+            return False
 
         # Snapshot existing row ids so we can tell newly-created rows
         # (queued / skipped audits) apart from pre-existing rows the
@@ -2074,6 +2086,8 @@ def auto_reconcile_on_terminal(
             actor_username=actor_username,
             actor_ip=actor_ip,
         )
+        return False
+    return True
 
 
 def surface_reconciliation_failure(
