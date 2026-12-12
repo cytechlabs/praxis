@@ -316,19 +316,35 @@ the control plane is confirmed healthy.
 
 ## Database changes
 
-The upgrade applies twelve migrations on top of the `1.0.2` schema. They add
+The upgrade applies thirteen migrations on top of the `1.0.2` schema. They add
 tables and columns for advisory feeds and their evidence, repository origin and
 trust, CVE enrichment, finding timelines and reviews, remediation, CVE status
 changes and notices, vendor release notices, governed installation records,
-direct update operations, and reboot automation.
+direct update operations, reboot automation, and notification access: the
+host and the credential a notification concerns, a flag that limits it to
+readers who may see that credential, the hosts a multi-host notification
+concerns, and per-reader read marks for notifications sent to every user.
 
-Existing data is changed in three places:
+Existing data is changed in five places:
 
 - advisory targets with no fixed version are marked as affected with no fix;
 - reboot rows that had already started are counted as one attempt;
-- the two version columns of the update history are widened.
+- the two version columns of the update history are widened;
+- existing notifications about a host or a job run that are not tied to an
+  operator notice, such as host key changes, job outcomes and credential
+  changes, are marked as host notifications. They recorded no host, and none is
+  filled in for them. Who a notification is addressed to still applies: one
+  sent to every user stays visible to tenant-wide administrators, and one sent
+  to a single user stays visible to that user only if they are a tenant-wide
+  administrator. A reader with a narrower fleet scope no longer sees them;
+- existing security and credential change notifications, including those tied
+  to an operator notice, are marked as credential notifications. They recorded
+  no credential, so a reader with a narrower fleet scope no longer sees them
+  either.
 
-New columns on existing rows otherwise start empty or at their default.
+A notification sent to every user that was already marked read stays read for
+everyone. New columns on existing rows otherwise start empty or at their
+default.
 
 ## Rolling back
 
