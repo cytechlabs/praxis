@@ -2,8 +2,9 @@
 
 One idempotent pass advances plans to the approval the patch policy requires,
 starts approved plans, continues running executions in bounded batches,
-resolves hosts an interruption left unresolved from fresh evidence, and asks
-for fresh evidence to verify finished runs.
+resolves hosts an interruption left unresolved from fresh evidence, completes
+the executions those hosts belong to, and asks for fresh evidence to verify
+finished runs.
 
 Immediately before each start the pass re-checks that the operator who enabled
 the rule still holds an operator role and fleet scope over the hosts, that every
@@ -20,6 +21,7 @@ import logging
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from sqlalchemy import DateTime, cast, or_
 from sqlalchemy.orm import Session
 
 from ..db.models import (
@@ -31,6 +33,7 @@ from ..db.models import (
     PatchUpdatePlanHost,
     PatchUpdatePlanSelectedPackage,
     System,
+    User,
 )
 from . import patch_execution_dispatch_service as dispatch
 from . import patch_execution_service as executions
@@ -740,10 +743,31 @@ def reconcile_interrupted(
                 resume="automatic",
             )
         else:
-            dispatch.settle_interrupted_host(
-                db, host, selected, succeeded=satisfied, now=now
-            )
-            decision["state"] = host.state
+            # Settled as the host is committed now, with the failure threshold
+            # decided in the same transaction: a host a concurrent pass settled
+            # first leaves nothing to record here.
+            try:
+                claimed = dispatch.settle_reconciled_host(
+                    db,
+                    host,
+                    selected,
+                    succeeded=satisfied,
+                    now=now,
+                    actor_user_id=execution.started_by,
+                    actor_username=_starter(db, execution),
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                # Nothing was recorded; the host stays for a later pass.
+                db.rollback()
+                logger.warning(
+                    "interrupted host %s was not settled: %s",
+                    host.id,
+                    type(exc).__name__,
+                )
+                continue
+            if claimed is None:
+                continue
+            decision["state"] = claimed.state
             decision["reason"] = (
                 "reconciled from package evidence collected after the "
                 "interrupted dispatch"
@@ -757,7 +781,137 @@ def reconcile_interrupted(
             context={"execution_id": execution.id, **decision},
         )
         decisions.append(decision)
+    try:
+        complete_settled(db, execution)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Nothing of the completion was recorded; a later pass completes it.
+        db.rollback()
+        logger.warning(
+            "execution %s completion failed: %s", execution.id, type(exc).__name__
+        )
     return decisions
+
+
+def _starter(db: Session, execution: PatchUpdateExecution) -> Optional[str]:
+    return db.query(User.username).filter(User.id == execution.started_by).scalar()
+
+
+def _no_host_command(_system: System, _argv: List[str]) -> Dict[str, Any]:
+    """Reboot-required probe runner for completion done by reconciliation, which
+    never sends a command to a host. The observation is then inconclusive, so
+    under ``if_required`` the reboot stays queued as unknown, as for a host that
+    could not be reached; a later dispatcher pass may observe it."""
+    raise RuntimeError("reconciliation does not run commands on the host")
+
+
+def complete_settled(
+    db: Session, execution: PatchUpdateExecution, *, followup: bool = False
+) -> None:
+    """Record what settled hosts completed in a running execution: each wave now
+    complete and, once every host is terminal, the execution's own completion,
+    each exactly once, through the dispatcher's lifecycle bookkeeping. It also
+    completes what an earlier pass settled without completing. With
+    ``followup``, for the sweep, a completed execution's outstanding follow-up
+    steps are tried again instead. Nothing is dispatched, no host is claimed and
+    no command reaches a host. It is recorded for the operator who started the
+    execution, as a batch dispatched for that run would be."""
+    actor = {
+        "actor_user_id": execution.started_by,
+        "actor_username": _starter(db, execution),
+        "evidence_runner": _no_host_command,
+    }
+    if execution.state == executions.EXECUTION_STATE_RUNNING:
+        dispatch.complete_settled_hosts(db, execution.id, **actor)
+    elif followup and dispatch.completion_followup_steps(execution):
+        dispatch.retry_completion_followup(db, execution.id, **actor)
+
+
+# Where the last sweep of drained executions stopped, so the next one starts
+# after it and one that keeps failing or is busy elsewhere never holds the
+# front of the line. Per process; a restart starts from the beginning again.
+_DRAINED_SWEEP = {"after": 0}
+
+
+def _followup_attempted_since(execution: PatchUpdateExecution, begun: datetime) -> bool:
+    marker = (execution.progress_summary or {}).get(dispatch.COMPLETION_FOLLOWUP_KEY)
+    last = marker.get("last_attempt_at") if isinstance(marker, dict) else None
+    try:
+        return last is not None and datetime.fromisoformat(last) >= begun
+    except (TypeError, ValueError):
+        return False
+
+
+def _complete_drained(db: Session, begun: Optional[datetime] = None) -> None:
+    """Complete running remediation executions whose every host is terminal,
+    and retry the follow-up steps completed executions still owe.
+
+    A plan whose items all settled is no longer visited by the plan pass, so an
+    execution whose last hosts were reconciled before it was completed would
+    otherwise stay running for good. A completed execution lists the follow-up
+    steps it still owes on itself until they are done, and is retried here
+    once its marker's ``next_attempt_at`` is due (every pass at first, then
+    with a growing delay); one already attempted since the pass ``begun``
+    (completed by it) waits for the next. Each pass examines at
+    most ``MAX_EXAMINED_PER_PASS`` of them in id order, starting after the last
+    one the previous pass examined and wrapping around. A failure on one is
+    logged and leaves it for a later pass."""
+    unsettled = db.query(PatchUpdateExecutionHost.id).filter(
+        PatchUpdateExecutionHost.execution_id == PatchUpdateExecution.id,
+        PatchUpdateExecutionHost.state.notin_(dispatch.TERMINAL_HOST_STATES),
+    )
+    linked = db.query(PatchRemediationItem.execution_id).filter(
+        PatchRemediationItem.execution_id.isnot(None)
+    )
+    due = cast(
+        PatchUpdateExecution.progress_summary[dispatch.COMPLETION_FOLLOWUP_KEY][
+            "next_attempt_at"
+        ].astext,
+        DateTime,
+    )
+    candidates = db.query(PatchUpdateExecution).filter(
+        or_(
+            (PatchUpdateExecution.state == executions.EXECUTION_STATE_RUNNING)
+            & PatchUpdateExecution.id.in_(linked)
+            & ~unsettled.exists(),
+            PatchUpdateExecution.state.in_(
+                (
+                    executions.EXECUTION_STATE_SUCCEEDED,
+                    executions.EXECUTION_STATE_FAILED,
+                )
+            )
+            & PatchUpdateExecution.progress_summary.has_key(
+                dispatch.COMPLETION_FOLLOWUP_KEY
+            )
+            & (due.is_(None) | (due <= datetime.utcnow())),
+        )
+    )
+    after = _DRAINED_SWEEP["after"]
+    drained = (
+        candidates.filter(PatchUpdateExecution.id > after)
+        .order_by(PatchUpdateExecution.id)
+        .limit(MAX_EXAMINED_PER_PASS)
+        .all()
+    )
+    if len(drained) < MAX_EXAMINED_PER_PASS:
+        drained += (
+            candidates.filter(PatchUpdateExecution.id <= after)
+            .order_by(PatchUpdateExecution.id)
+            .limit(MAX_EXAMINED_PER_PASS - len(drained))
+            .all()
+        )
+    for execution in drained:
+        _DRAINED_SWEEP["after"] = execution.id
+        if begun is not None and _followup_attempted_since(execution, begun):
+            continue
+        try:
+            complete_settled(db, execution, followup=True)
+        except Exception as exc:  # pylint: disable=broad-except
+            db.rollback()
+            logger.warning(
+                "remediation execution %s completion failed: %s",
+                execution.id,
+                type(exc).__name__,
+            )
 
 
 def request_evidence(db: Session, system_id: int) -> bool:
@@ -882,6 +1036,7 @@ def reconcile(
     time of the pass-level decisions."""
     clock = clock or datetime.utcnow
     now = now or clock()
+    begun = datetime.utcnow()
     report: Dict[str, Any] = {
         "advanced": 0,
         "started": 0,
@@ -909,6 +1064,7 @@ def reconcile(
         except Exception as exc:  # pylint: disable=broad-except
             db.rollback()
             logger.warning("remediation plan %s pass failed: %s", plan_id, exc)
+    _complete_drained(db, begun)
     rem.refresh_items(db)
     _scan_verifying(db, report)
     _scan_failed(db, report, now=now)

@@ -268,13 +268,33 @@ def _alternating_callable(fail_first: int = 1):
     return _impl
 
 
-def _capture_audit(monkeypatch) -> List[dict]:
-    captured: List[dict] = []
+# Lifecycle events are written on the caller's session, so each commits with
+# the state or marker it reports; host events keep safe_emit's own session.
+LIFECYCLE_ACTIONS = {AUDIT_EXECUTION_WAVE_COMPLETED, AUDIT_EXECUTION_COMPLETED}
+
+
+def _record_dispatch_audit(monkeypatch, captured: List[dict]) -> None:
+    def transactional(db, **kwargs):
+        captured.append({**kwargs, "transactional": True})
+        db.commit()  # the contract: the event commits the caller's session
+
     monkeypatch.setattr(
         patch_execution_dispatch_service,
         "safe_emit",
         lambda **kwargs: captured.append(kwargs),
     )
+    monkeypatch.setattr(patch_execution_dispatch_service, "emit_audit", transactional)
+
+
+def _assert_session_boundaries(captured: List[dict]) -> None:
+    for c in captured:
+        assert "db" not in c
+        assert c.get("transactional", False) == (c["action"] in LIFECYCLE_ACTIONS)
+
+
+def _capture_audit(monkeypatch) -> List[dict]:
+    captured: List[dict] = []
+    _record_dispatch_audit(monkeypatch, captured)
     return captured
 
 
@@ -380,9 +400,8 @@ def test_wave_completed_recorded_for_all_skipped_wave(
     actions = [c["action"] for c in captured]
     assert AUDIT_EXECUTION_WAVE_COMPLETED in actions
     assert AUDIT_EXECUTION_COMPLETED in actions
-    # safe_emit session-boundary lock: no db= argument anywhere.
-    for c in captured:
-        assert "db" not in c
+    # Host events: safe_emit with no db=; lifecycle events: the caller's session.
+    _assert_session_boundaries(captured)
 
 
 # ---------------------------------------------------------------------------
@@ -655,20 +674,15 @@ def test_cancel_emits_wave_completed_for_newly_terminal_wave(
     path must run the Slice 3 wave-completion reconciliation and
     emit ``patch_update_execution.wave_completed`` for that wave."""
     captured: List[dict] = []
-    # Patch BOTH safe_emit references — cancel emits its own
-    # ``canceled`` event via patch_execution_service.safe_emit while
-    # the reconciliation helper emits ``wave_completed`` via
-    # patch_execution_dispatch_service.safe_emit.
+    # Patch both emit paths: cancel emits its own ``canceled`` event via
+    # patch_execution_service.safe_emit, while the reconciliation helper
+    # writes ``wave_completed`` through the dispatch service's emit_audit.
     monkeypatch.setattr(
         patch_execution_service,
         "safe_emit",
         lambda **kwargs: captured.append(kwargs),
     )
-    monkeypatch.setattr(
-        patch_execution_dispatch_service,
-        "safe_emit",
-        lambda **kwargs: captured.append(kwargs),
-    )
+    _record_dispatch_audit(monkeypatch, captured)
 
     pol = _make_policy(db, admin_user, "comp-cancel-recon")
     h = _seed_host_with_update(db, host_factory, "a")
@@ -683,9 +697,9 @@ def test_cancel_emits_wave_completed_for_newly_terminal_wave(
 
     actions = [c["action"] for c in captured]
     assert AUDIT_EXECUTION_WAVE_COMPLETED in actions
-    # safe_emit session-boundary lock: no db= argument anywhere.
-    for c in captured:
-        assert "db" not in c
+    # Cancel's own events: safe_emit with no db=; the wave event: the caller's
+    # session.
+    _assert_session_boundaries(captured)
 
     refreshed = patch_execution_service.get_execution(db, execution.id)
     assert refreshed.state == "canceled"
@@ -706,11 +720,7 @@ def test_cancel_does_not_duplicate_already_recorded_wave_completed(
         "safe_emit",
         lambda **kwargs: captured.append(kwargs),
     )
-    monkeypatch.setattr(
-        patch_execution_dispatch_service,
-        "safe_emit",
-        lambda **kwargs: captured.append(kwargs),
-    )
+    _record_dispatch_audit(monkeypatch, captured)
 
     pol = _make_policy(db, admin_user, "comp-cancel-noredup")
     h_a = _seed_host_with_update(db, host_factory, "a")
@@ -752,11 +762,7 @@ def test_cancel_does_not_emit_execution_completed(
         "safe_emit",
         lambda **kwargs: captured.append(kwargs),
     )
-    monkeypatch.setattr(
-        patch_execution_dispatch_service,
-        "safe_emit",
-        lambda **kwargs: captured.append(kwargs),
-    )
+    _record_dispatch_audit(monkeypatch, captured)
 
     pol = _make_policy(db, admin_user, "comp-cancel-no-complete")
     h = _seed_host_with_update(db, host_factory, "a")
@@ -785,11 +791,7 @@ def test_cancel_does_not_re_emit_for_pure_pending_execution(
         "safe_emit",
         lambda **kwargs: captured.append(kwargs),
     )
-    monkeypatch.setattr(
-        patch_execution_dispatch_service,
-        "safe_emit",
-        lambda **kwargs: captured.append(kwargs),
-    )
+    _record_dispatch_audit(monkeypatch, captured)
 
     pol = _make_policy(db, admin_user, "comp-cancel-pure-pending")
     h_a = _seed_host_with_update(db, host_factory, "a")

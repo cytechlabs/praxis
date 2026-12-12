@@ -36,8 +36,11 @@ non-zero, every package row is marked ``failed`` with the same
 structured error code. Per-package output parsing for partial
 success is deferred to a later slice.
 
-Audit events emitted (via ``safe_emit`` no ``db=`` per the
-session-boundary lock):
+Audit events emitted. Host events go through ``safe_emit`` with no
+``db=``, per the session-boundary lock. The lifecycle events (wave
+completed, completed, threshold auto-pause) go through ``emit(db, ...)``
+instead, so each is committed in one transaction with the state or marker
+it reports, and a failure to write it leaves neither:
 
 - ``patch_update_execution.host_started`` — once per host before
   the dispatch attempt.
@@ -67,12 +70,15 @@ import contextlib
 import functools
 import logging
 import shlex
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from sqlalchemy import func, null
+from sqlalchemy import text as sql_text
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from ..db.models import (
@@ -96,6 +102,7 @@ from . import (
 )
 from . import third_party_update_service as candidates
 from . import transport_control
+from .audit_event_service import emit as emit_audit
 from .audit_event_service import safe_emit
 from .patch_execution_service import (  # noqa: F401  (re-export friendliness)
     AUDIT_EXECUTION_PAUSED,
@@ -596,6 +603,19 @@ def _terminal_host_counts(db: Session, execution_id: int) -> Tuple[int, int]:
     return failed, len(rows)
 
 
+def _acknowledged_failures(execution: PatchUpdateExecution) -> int:
+    """Failed hosts the latest persisted threshold pause already accounted for.
+    An operator resume keeps that snapshot, so the same failures do not pause
+    the run again; only a further failure can."""
+    snapshot = (execution.progress_summary or {}).get("threshold_pause")
+    if not isinstance(snapshot, dict):
+        return 0
+    try:
+        return int(snapshot.get("failed_terminal_hosts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _threshold_breach_context(
     execution: PatchUpdateExecution, failed: int, total: int
 ) -> Optional[Dict[str, Any]]:
@@ -631,30 +651,113 @@ def _completed_wave_indexes(execution: PatchUpdateExecution) -> List[int]:
     return [int(x) for x in raw]
 
 
-def _record_completed_wave(execution: PatchUpdateExecution, wave_index: int) -> None:
+def _lock_progress(db: Session, execution: PatchUpdateExecution) -> Dict[str, Any]:
+    """Lock the execution row for a ``progress_summary`` change and return the
+    summary as last committed.
+
+    Every writer here takes this lock, then reads, changes and commits, so the
+    completed-wave marker, the pause context and the host counts never overwrite
+    one another from a stale read. Pending changes are flushed first, since the
+    row is read again."""
+    db.flush()
+    db.query(PatchUpdateExecution).filter(
+        PatchUpdateExecution.id == execution.id
+    ).with_for_update(key_share=True).populate_existing().one()
+    return dict(execution.progress_summary or {})
+
+
+def _refresh_progress(db: Session, execution: PatchUpdateExecution) -> None:
+    """Rebuild the host and package counts under the row lock."""
+    _lock_progress(db, execution)
+    progress = _build_progress_summary(db, execution.id)
+    if progress != execution.progress_summary:
+        execution.progress_summary = progress
+
+
+def _record_completed_wave(
+    db: Session, execution: PatchUpdateExecution, wave_index: int
+) -> bool:
     """Append ``wave_index`` to the JSONB completed-waves list in
-    ``progress_summary`` (idempotent)."""
-    summary = dict(execution.progress_summary or {})
+    ``progress_summary``. Returns whether it was not recorded yet."""
+    summary = _lock_progress(db, execution)
     existing = list(summary.get("completed_wave_indexes") or [])
-    if wave_index not in existing:
-        existing.append(wave_index)
-        existing.sort()
-        summary["completed_wave_indexes"] = existing
-        execution.progress_summary = summary
+    if wave_index in existing:
+        return False
+    existing.append(wave_index)
+    existing.sort()
+    summary["completed_wave_indexes"] = existing
+    execution.progress_summary = summary
+    return True
 
 
 def _record_threshold_pause(
-    execution: PatchUpdateExecution, breach_context: Dict[str, Any]
+    db: Session, execution: PatchUpdateExecution, breach_context: Dict[str, Any]
 ) -> None:
     """Stash the breach context inside ``progress_summary`` so the
     operator UI can render the threshold-pause callout without parsing
     the freeform pause_reason text."""
-    summary = dict(execution.progress_summary or {})
+    summary = _lock_progress(db, execution)
     summary["threshold_pause"] = breach_context
     execution.progress_summary = summary
 
 
+# Advisory-lock namespace ("PE") serializing one execution's lifecycle
+# bookkeeping: wave completion, finalization and the reboot reconciliation they
+# start. The second key is the execution id.
+_LIFECYCLE_LOCK_NAMESPACE = 0x5045
+# How long a caller waits for another worker doing that bookkeeping.
+LIFECYCLE_LOCK_TIMEOUT_MS = 5000
+
+
+@contextlib.contextmanager
+def _lifecycle_lock(
+    db: Session, execution_id: int, *, wait: bool = True
+) -> Iterator[bool]:
+    """Hold the lifecycle lock of one execution while the body runs.
+
+    The lock is taken on a connection of its own, so a commit the bookkeeping
+    makes on ``db`` (a reboot probe commits) does not release it, and it never
+    blocks a row update ``db`` makes. Yields whether it was acquired; ``wait``
+    False only tries. A caller without it does none of the wave or completion
+    bookkeeping: the holder, or a later dispatch or reconciliation pass, records
+    what it finds complete."""
+    bind = db.get_bind()
+    engine = bind.engine if isinstance(bind, Connection) else bind
+    own: Optional[Connection] = None
+    held = False
+    key = {"ns": _LIFECYCLE_LOCK_NAMESPACE, "id": execution_id}
+    try:
+        own = engine.connect()
+        if wait:
+            own.execute(
+                sql_text("SELECT set_config('lock_timeout', :timeout, true)"),
+                {"timeout": f"{LIFECYCLE_LOCK_TIMEOUT_MS}ms"},
+            )
+            own.execute(sql_text("SELECT pg_advisory_xact_lock(:ns, :id)"), key)
+            held = True
+        else:
+            held = bool(
+                own.execute(
+                    sql_text("SELECT pg_try_advisory_xact_lock(:ns, :id)"), key
+                ).scalar()
+            )
+    except SQLAlchemyError as exc:
+        # A lock wait that timed out, or no connection free for the lock.
+        logger.info(
+            "lifecycle bookkeeping for execution=%d was not locked: %s",
+            execution_id,
+            type(exc).__name__,
+        )
+    try:
+        yield held
+    finally:
+        if own is not None:
+            # Ending the lock's transaction releases the lock.
+            own.close()
+
+
 def _emit_lifecycle_audit(
+    db: Session,
     *,
     action: str,
     execution: PatchUpdateExecution,
@@ -670,7 +773,10 @@ def _emit_lifecycle_audit(
     }
     if extra:
         context.update(extra)
-    safe_emit(
+    # Commits what the session holds with the event: the state or marker the
+    # event reports. A failed write rolls both back and raises.
+    emit_audit(
+        db,
         action=action,
         outcome="success",
         actor_user_id=actor_user_id,
@@ -683,6 +789,31 @@ def _emit_lifecycle_audit(
     )
 
 
+def _waves_missing_reboot_rows(
+    db: Session, execution_id: int, wave_indexes: List[int]
+) -> List[int]:
+    """Recorded waves with fewer reboot queue rows than hosts: their reboot
+    setup failed or was interrupted after the wave was recorded."""
+    if not wave_indexes:
+        return []
+    reboot_row = patch_reboot_service.PatchUpdateExecutionReboot
+    hosts = Counter(
+        w
+        for (w,) in db.query(PatchUpdateExecutionHost.wave_index).filter(
+            PatchUpdateExecutionHost.execution_id == execution_id,
+            PatchUpdateExecutionHost.wave_index.in_(wave_indexes),
+        )
+    )
+    rows = Counter(
+        w
+        for (w,) in db.query(reboot_row.wave_index).filter(
+            reboot_row.execution_id == execution_id,
+            reboot_row.wave_index.in_(wave_indexes),
+        )
+    )
+    return [w for w in sorted(set(wave_indexes)) if rows[w] < hosts[w]]
+
+
 def _emit_unrecorded_wave_completions(
     db: Session,
     *,
@@ -690,19 +821,30 @@ def _emit_unrecorded_wave_completions(
     actor_user_id: int,
     actor_username: Optional[str],
     actor_ip: Optional[str],
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> List[int]:
     """Walk all wave indexes on this execution; for any wave that is
     complete and whose index is not yet in
     ``progress_summary.completed_wave_indexes``, emit
     ``patch_update_execution.wave_completed`` and record the index.
 
+    The record and its event are committed together, before the wave's reboot
+    setup, which is attempted again on every later call for as long as the wave
+    has fewer reboot rows than hosts, so a failed or interrupted setup is
+    repaired without the event being written again. A failure to write the
+    event records neither and raises; a later call records both.
+
     Returns the list of newly-emitted wave indexes for the caller to
     surface in the dispatch summary.
     """
+    audit_actor = {
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+    }
     newly_completed: List[int] = []
-    already_recorded = set(_completed_wave_indexes(execution))
     for wave_index in _wave_indexes_for_execution(db, execution.id):
-        if wave_index in already_recorded:
+        if wave_index in _completed_wave_indexes(execution):
             continue
         if not _wave_is_complete(db, execution.id, wave_index):
             continue
@@ -718,15 +860,14 @@ def _emit_unrecorded_wave_completions(
         wave_counts: Dict[str, int] = {}
         for (s,) in wave_rows:
             wave_counts[s] = wave_counts.get(s, 0) + 1
-        _record_completed_wave(execution, wave_index)
-        already_recorded.add(wave_index)
-        newly_completed.append(wave_index)
+        if not _record_completed_wave(db, execution, wave_index):
+            db.commit()
+            continue
         _emit_lifecycle_audit(
+            db,
             action=AUDIT_EXECUTION_WAVE_COMPLETED,
             execution=execution,
-            actor_user_id=actor_user_id,
-            actor_username=actor_username,
-            actor_ip=actor_ip,
+            **audit_actor,
             extra={
                 "wave_index": wave_index,
                 "host_count": len(wave_rows),
@@ -736,105 +877,152 @@ def _emit_unrecorded_wave_completions(
                 db, execution.id, wave_index
             ),
         )
-
-        # PRA-172 Slice 5: as each wave completes, reconcile the
-        # reboot queue rows for THAT wave's hosts so the
-        # dependent-wave gate has rows to inspect before the
-        # next wave can dispatch. The execution stays in
-        # ``running`` here — the per-wave reconcile entry point
-        # gates on the wave being complete, not the whole
-        # execution. Best-effort: a reboot-queue failure must
-        # not roll back the just-emitted ``wave_completed``
-        # audit.
-        try:
-            existing_reboot_ids = {
-                r.id
-                for r in db.query(patch_reboot_service.PatchUpdateExecutionReboot.id)
-                .filter(
-                    patch_reboot_service.PatchUpdateExecutionReboot.execution_id
-                    == execution.id,
-                    patch_reboot_service.PatchUpdateExecutionReboot.wave_index
-                    == wave_index,
-                )
-                .all()
-            }
-            from . import direct_update_service
-
-            # A completed wave's reboots are scheduled at once, so a staged
-            # rollout can finish them before its next wave is released.
-            wave_reboot_rows = patch_reboot_service.reconcile_wave_reboots(
-                db,
-                execution.id,
-                wave_index,
-                promote=True,
-                actor={
-                    "actor_user_id": actor_user_id,
-                    "actor_username": actor_username,
-                    "actor_ip": actor_ip,
-                },
-            )
-            # A direct update records this audit with the rows themselves.
-            direct = direct_update_service.is_direct_execution(db, execution)
-            for row in wave_reboot_rows:
-                if row.id in existing_reboot_ids:
-                    continue
-                actions: List[str] = []
-                if row.state in (
-                    patch_reboot_service.REBOOT_STATE_PENDING,
-                    patch_reboot_service.REBOOT_STATE_SCHEDULED,
-                ):
-                    actions.append(patch_reboot_service.AUDIT_REBOOT_QUEUED)
-                    if row.state == patch_reboot_service.REBOOT_STATE_SCHEDULED:
-                        actions.append(patch_reboot_service.AUDIT_REBOOT_SCHEDULED)
-                    direct_update_service.notify_queued_reboot(db, execution, row)
-                elif row.state == patch_reboot_service.REBOOT_STATE_SKIPPED:
-                    actions.append(patch_reboot_service.AUDIT_REBOOT_SKIPPED)
-                for action in [] if direct else actions:
-                    safe_emit(
-                        **patch_reboot_service.reboot_audit_event(
-                            action=action,
-                            row=row,
-                            actor_user_id=actor_user_id,
-                            actor_username=actor_username,
-                            actor_ip=actor_ip,
-                        )
-                    )
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(
-                "per-wave reboot reconcile failed for execution=%d wave=%d: %s",
-                execution.id,
-                wave_index,
-                type(exc).__name__,
-            )
-            try:
-                db.rollback()
-            except Exception:  # pylint: disable=broad-except
-                pass
-            # The wave's reboot rows are missing or partial, so the
-            # gate will block the next wave. Report that to operators
-            # rather than leaving it to a log line.
-            patch_reboot_service.surface_reconciliation_failure(
-                db,
-                execution.id,
-                reason=str(exc),
-                phase="wave_reconcile",
-                wave_index=wave_index,
-                actor_user_id=actor_user_id,
-                actor_username=actor_username,
-                actor_ip=actor_ip,
+        newly_completed.append(wave_index)
+        _set_up_wave_reboots(
+            db, execution, wave_index, audit_actor, evidence_runner=evidence_runner
+        )
+    for wave_index in _waves_missing_reboot_rows(
+        db, execution.id, _completed_wave_indexes(execution)
+    ):
+        if wave_index not in newly_completed:
+            _set_up_wave_reboots(
+                db, execution, wave_index, audit_actor, evidence_runner=evidence_runner
             )
     return newly_completed
 
 
-def _record_cve_status(db: Session, execution_id: int) -> None:
-    """Record, per host, that the finished run now awaits verification, before
-    any post-update inventory arrives. Best effort: it never undoes the terminal
-    state it follows."""
+def _set_up_wave_reboots(
+    db: Session,
+    execution: PatchUpdateExecution,
+    wave_index: int,
+    audit_actor: Dict[str, Any],
+    *,
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> None:
+    """Reconcile the reboot queue rows of one completed wave.
+
+    PRA-172 Slice 5: as each wave completes, reconcile the reboot queue rows
+    for THAT wave's hosts so the dependent-wave gate has rows to inspect before
+    the next wave can dispatch. The execution stays in ``running`` here. Best
+    effort: a failure is surfaced to operators and never undoes the recorded
+    wave; a later call sets the wave up again while rows are missing.
+    ``evidence_runner`` carries the reboot-required probe; the default is the
+    dispatch transport."""
+    actor_user_id = audit_actor["actor_user_id"]
+    actor_username = audit_actor["actor_username"]
+    actor_ip = audit_actor["actor_ip"]
+    # Read now: after a failed flush the row's attributes cannot be loaded
+    # until the session is rolled back.
+    execution_id = execution.id
     try:
-        patch_cve_changes_service.record_execution(db, execution_id)
-    except Exception:  # pylint: disable=broad-except
-        db.rollback()
-        logger.exception("could not record CVE status for execution %s", execution_id)
+        existing_reboot_ids = {
+            r.id
+            for r in db.query(patch_reboot_service.PatchUpdateExecutionReboot.id)
+            .filter(
+                patch_reboot_service.PatchUpdateExecutionReboot.execution_id
+                == execution.id,
+                patch_reboot_service.PatchUpdateExecutionReboot.wave_index
+                == wave_index,
+            )
+            .all()
+        }
+        from . import direct_update_service
+
+        # A completed wave's reboots are scheduled at once, so a staged
+        # rollout can finish them before its next wave is released.
+        wave_reboot_rows = patch_reboot_service.reconcile_wave_reboots(
+            db,
+            execution.id,
+            wave_index,
+            promote=True,
+            evidence_runner=evidence_runner,
+            actor={
+                "actor_user_id": actor_user_id,
+                "actor_username": actor_username,
+                "actor_ip": actor_ip,
+            },
+        )
+        # A direct update records this audit with the rows themselves.
+        direct = direct_update_service.is_direct_execution(db, execution)
+        for row in wave_reboot_rows:
+            if row.id in existing_reboot_ids:
+                continue
+            actions: List[str] = []
+            if row.state in (
+                patch_reboot_service.REBOOT_STATE_PENDING,
+                patch_reboot_service.REBOOT_STATE_SCHEDULED,
+            ):
+                actions.append(patch_reboot_service.AUDIT_REBOOT_QUEUED)
+                if row.state == patch_reboot_service.REBOOT_STATE_SCHEDULED:
+                    actions.append(patch_reboot_service.AUDIT_REBOOT_SCHEDULED)
+                direct_update_service.notify_queued_reboot(db, execution, row)
+            elif row.state == patch_reboot_service.REBOOT_STATE_SKIPPED:
+                actions.append(patch_reboot_service.AUDIT_REBOOT_SKIPPED)
+            for action in [] if direct else actions:
+                safe_emit(
+                    **patch_reboot_service.reboot_audit_event(
+                        action=action,
+                        row=row,
+                        actor_user_id=actor_user_id,
+                        actor_username=actor_username,
+                        actor_ip=actor_ip,
+                    )
+                )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "per-wave reboot reconcile failed for execution=%d wave=%d: %s",
+            execution_id,
+            wave_index,
+            type(exc).__name__,
+        )
+        try:
+            db.rollback()
+        except Exception:  # pylint: disable=broad-except
+            pass
+        # The wave's reboot rows are missing or partial, so the
+        # gate will block the next wave. Report that to operators
+        # rather than leaving it to a log line.
+        patch_reboot_service.surface_reconciliation_failure(
+            db,
+            execution_id,
+            reason=str(exc),
+            phase="wave_reconcile",
+            wave_index=wave_index,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+        )
+
+
+def _record_cve_status(db: Session, execution_id: int) -> bool:
+    """Record, per host, that the finished run now awaits verification, before
+    any post-update inventory arrives. It never undoes the terminal state it
+    follows. Returns whether every succeeded host is recorded; recording a host
+    again keeps its rows, so a failed pass is safe to repeat."""
+    recorded = True
+    hosts = (
+        db.query(
+            PatchUpdateExecutionHost.system_id_snapshot,
+            PatchUpdateExecutionHost.plan_host_id,
+        )
+        .filter(
+            PatchUpdateExecutionHost.execution_id == execution_id,
+            PatchUpdateExecutionHost.state == "succeeded",
+            PatchUpdateExecutionHost.system_id_snapshot.isnot(None),
+        )
+        .all()
+    )
+    for system_id, plan_host_id in hosts:
+        try:
+            patch_cve_changes_service.record_execution_host(db, system_id, plan_host_id)
+            db.commit()
+        except Exception:  # pylint: disable=broad-except
+            db.rollback()
+            recorded = False
+            logger.exception(
+                "could not record CVE status for execution %s", execution_id
+            )
+    return recorded
 
 
 def _record_cve_status_for_host(
@@ -866,6 +1054,7 @@ def _maybe_finalize_execution(
     actor_user_id: int,
     actor_username: Optional[str],
     actor_ip: Optional[str],
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> bool:
     """If every host across every wave is terminal and the execution
     is still ``running``, transition it to ``succeeded`` (no failed
@@ -873,9 +1062,15 @@ def _maybe_finalize_execution(
     ``patch_update_execution.completed`` exactly once. Returns True
     on transition, False otherwise.
 
-    Idempotency: the existing dispatch refusal path (`state != running`
-    raises 422) prevents a re-call from re-running the finalize
-    branch; the audit event therefore emits at most once.
+    Idempotency: the transition is a compare-and-set on ``running``, so a
+    pause, cancel or finalization another session committed first wins and
+    everything below runs at most once. The terminal state, its
+    ``completed_at``, the final counts, the ``completed`` event (carrying the
+    same ``completed_at``) and the follow-up marker are committed in one
+    transaction; a failure to write the event commits none of them and raises,
+    and a later pass completes the run afresh. The follow-up work (notification,
+    CVE status, reboot queue) then runs, each step cleared from the marker as
+    it is durably done; see ``_run_completion_followup``.
     """
     if execution.state != EXECUTION_STATE_RUNNING:
         return False
@@ -885,16 +1080,40 @@ def _maybe_finalize_execution(
     failed, total = _terminal_host_counts(db, execution.id)
     final_state = EXECUTION_STATE_FAILED if failed > 0 else EXECUTION_STATE_SUCCEEDED
     now = datetime.utcnow()
-    execution.state = final_state
-    execution.completed_at = now
     db.flush()
-
+    claimed = (
+        db.query(PatchUpdateExecution)
+        .filter(
+            PatchUpdateExecution.id == execution.id,
+            PatchUpdateExecution.state == EXECUTION_STATE_RUNNING,
+        )
+        .update(
+            {
+                PatchUpdateExecution.state: final_state,
+                PatchUpdateExecution.completed_at: now,
+            },
+            synchronize_session=False,
+        )
+    )
+    db.refresh(execution)
+    if not claimed:
+        return False
+    _refresh_progress(db, execution)
+    summary = dict(execution.progress_summary or {})
+    # A finished run is no longer held for a reboot gate.
+    summary.pop("wave_reboot_gate_blocker", None)
+    summary[COMPLETION_FOLLOWUP_KEY] = {"steps": list(COMPLETION_FOLLOWUP_STEPS)}
+    execution.progress_summary = summary
+    audit_actor = {
+        "actor_user_id": actor_user_id,
+        "actor_username": actor_username,
+        "actor_ip": actor_ip,
+    }
     _emit_lifecycle_audit(
+        db,
         action=AUDIT_EXECUTION_COMPLETED,
         execution=execution,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
+        **audit_actor,
         extra={
             "final_state": final_state,
             "failed_terminal_hosts": failed,
@@ -903,37 +1122,180 @@ def _maybe_finalize_execution(
         },
         related_system_ids=patch_scope.execution_target_system_ids(db, execution.id),
     )
-
-    # PRA-178 Slice 3: emit the patch.executed notification beside the
-    # existing audit event. Best-effort — a notification/alert delivery
-    # failure must not unwind the just-committed terminal state.
-    plan_name = None
-    if execution.plan is not None:
-        plan_name = getattr(execution.plan, "name", None)
-    notification_events.emit_patch_executed(
-        db,
-        execution_id=execution.id,
-        plan_id=execution.plan_id,
-        plan_name=plan_name,
-        state=final_state,
-        progress=dict(execution.progress_summary or {}),
-    )
-
-    # PRA-172 Slice 2: auto-reconcile the reboot queue after a terminal
-    # state. Commit the terminal state first so reconcile reads from
-    # stable state (the call shares this session). Best-effort — a
-    # reboot-queue failure does NOT roll back the just-emitted
-    # ``completed`` audit.
-    db.commit()
-    _record_cve_status(db, execution.id)
-    patch_reboot_service.auto_reconcile_on_terminal(
-        db,
-        execution.id,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-        actor_ip=actor_ip,
-    )
+    _run_completion_followup(db, execution, audit_actor, evidence_runner)
     return True
+
+
+# What a completed execution still owes after its terminal commit, kept in its
+# ``progress_summary`` from that commit until each step is durably done: the
+# ``patch.executed`` notification, the CVE status of its hosts and its reboot
+# queue. A step that fails stays listed and is tried again by the
+# reconciliation sweep: on each pass for the first
+# ``COMPLETION_FOLLOWUP_MAX_ATTEMPTS`` attempts, then no sooner than the marker's
+# ``next_attempt_at``, a delay that doubles with each further attempt up to
+# ``COMPLETION_FOLLOWUP_BACKOFF_MAX_SECONDS``. Recovery never gives up for good.
+COMPLETION_FOLLOWUP_KEY = "completion_followup"
+FOLLOWUP_NOTICE = "notice"
+FOLLOWUP_CVE_STATUS = "cve_status"
+FOLLOWUP_REBOOT_QUEUE = "reboot_queue"
+COMPLETION_FOLLOWUP_STEPS = (
+    FOLLOWUP_NOTICE,
+    FOLLOWUP_CVE_STATUS,
+    FOLLOWUP_REBOOT_QUEUE,
+)
+COMPLETION_FOLLOWUP_MAX_ATTEMPTS = 5
+COMPLETION_FOLLOWUP_BACKOFF_SECONDS = 300
+COMPLETION_FOLLOWUP_BACKOFF_MAX_SECONDS = 6 * 3600
+
+
+def _followup_retry_delay(attempts: int) -> timedelta:
+    """How long the sweep waits before trying a marker again after
+    ``attempts`` attempts."""
+    beyond = attempts - COMPLETION_FOLLOWUP_MAX_ATTEMPTS
+    if beyond < 0:
+        return timedelta(0)
+    seconds = COMPLETION_FOLLOWUP_BACKOFF_SECONDS * 2 ** min(beyond, 16)
+    return timedelta(seconds=min(seconds, COMPLETION_FOLLOWUP_BACKOFF_MAX_SECONDS))
+
+
+def completion_followup_steps(execution: PatchUpdateExecution) -> List[str]:
+    """The follow-up steps a completed execution still owes."""
+    marker = (execution.progress_summary or {}).get(COMPLETION_FOLLOWUP_KEY)
+    if not isinstance(marker, dict):
+        return []
+    return [str(step) for step in marker.get("steps") or []]
+
+
+def _clear_followup_step(
+    db: Session, execution: PatchUpdateExecution, step: str
+) -> bool:
+    """Drop ``step`` from the marker under the row lock, uncommitted, so the
+    caller commits it with the step's own durable write. Returns False when the
+    step is no longer listed: another worker did it."""
+    summary = _lock_progress(db, execution)
+    marker = summary.get(COMPLETION_FOLLOWUP_KEY)
+    if not isinstance(marker, dict) or step not in (marker.get("steps") or []):
+        return False
+    steps = [s for s in marker["steps"] if s != step]
+    if steps:
+        summary[COMPLETION_FOLLOWUP_KEY] = {**marker, "steps": steps}
+    else:
+        summary.pop(COMPLETION_FOLLOWUP_KEY, None)
+    execution.progress_summary = summary
+    return True
+
+
+def _run_completion_followup(
+    db: Session,
+    execution: PatchUpdateExecution,
+    audit_actor: Dict[str, Any],
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> None:
+    """Do the follow-up steps the execution's marker still lists.
+
+    The notification row is committed together with its step's removal, so it
+    is sent once. The CVE status and the reboot queue are safe to repeat, and
+    their steps are removed once they report success. A step that fails is left
+    listed, and the attempt is counted on the marker. ``evidence_runner``
+    carries any reboot-required probe."""
+    steps = completion_followup_steps(execution)
+    if FOLLOWUP_NOTICE in steps and _clear_followup_step(
+        db, execution, FOLLOWUP_NOTICE
+    ):
+        plan_name = None
+        if execution.plan is not None:
+            plan_name = getattr(execution.plan, "name", None)
+        try:
+            notification_events.emit_patch_executed(
+                db,
+                execution_id=execution.id,
+                plan_id=execution.plan_id,
+                plan_name=plan_name,
+                state=execution.state,
+                progress=dict(execution.progress_summary or {}),
+                strict=True,
+            )
+            db.commit()
+        except Exception as exc:  # pylint: disable=broad-except
+            db.rollback()
+            logger.warning(
+                "completion notification for execution=%d failed: %s",
+                execution.id,
+                type(exc).__name__,
+            )
+    if FOLLOWUP_CVE_STATUS in steps and _record_cve_status(db, execution.id):
+        if _clear_followup_step(db, execution, FOLLOWUP_CVE_STATUS):
+            db.commit()
+    if (
+        FOLLOWUP_REBOOT_QUEUE in steps
+        and patch_reboot_service.auto_reconcile_on_terminal(
+            db, execution.id, evidence_runner=evidence_runner, **audit_actor
+        )
+    ):
+        if _clear_followup_step(db, execution, FOLLOWUP_REBOOT_QUEUE):
+            db.commit()
+    summary = _lock_progress(db, execution)
+    marker = summary.get(COMPLETION_FOLLOWUP_KEY)
+    if isinstance(marker, dict):
+        attempts = int(marker.get("attempts") or 0) + 1
+        now = datetime.utcnow()
+        summary[COMPLETION_FOLLOWUP_KEY] = {
+            **marker,
+            "attempts": attempts,
+            "last_attempt_at": now.isoformat(),
+            "next_attempt_at": (now + _followup_retry_delay(attempts)).isoformat(),
+        }
+        execution.progress_summary = summary
+        if attempts >= COMPLETION_FOLLOWUP_MAX_ATTEMPTS:
+            logger.warning(
+                "completion follow-up for execution=%d still owes %s after %d "
+                "attempts; retrying with backoff",
+                execution.id,
+                ",".join(str(step) for step in marker.get("steps") or []),
+                attempts,
+            )
+    db.commit()
+
+
+def retry_completion_followup(
+    db: Session,
+    execution_id: int,
+    *,
+    actor_user_id: Optional[int],
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> bool:
+    """Try again the follow-up steps a completed execution still owes, under
+    its lifecycle lock (only tried: a holder is already at it). Returns whether
+    an attempt was made."""
+    with _lifecycle_lock(db, execution_id, wait=False) as held:
+        if not held:
+            return False
+        execution = (
+            db.query(PatchUpdateExecution)
+            .filter(PatchUpdateExecution.id == execution_id)
+            .populate_existing()
+            .first()
+        )
+        if (
+            execution is None
+            or execution.state
+            not in (EXECUTION_STATE_SUCCEEDED, EXECUTION_STATE_FAILED)
+            or not completion_followup_steps(execution)
+        ):
+            return False
+        _run_completion_followup(
+            db,
+            execution,
+            {
+                "actor_user_id": actor_user_id,
+                "actor_username": actor_username,
+                "actor_ip": actor_ip,
+            },
+            evidence_runner,
+        )
+        return True
 
 
 def _maybe_threshold_auto_pause(
@@ -952,22 +1314,46 @@ def _maybe_threshold_auto_pause(
     the breach context, and return the breach context dict.
 
     Returns ``None`` when no breach (or the threshold is null /
-    nothing terminal yet).
+    nothing terminal yet), and when every failed host was already accounted
+    for by the latest threshold pause, which an operator resume keeps: the
+    resumed run proceeds until a new failure. The pause is a compare-and-set
+    on ``running``:
+    when another session paused, canceled or finished the execution first,
+    nothing is recorded or emitted here. The pause, its context and its event
+    are committed together, with anything else the session holds; a failure
+    to write the event commits none of it and raises.
     """
     if execution.state != EXECUTION_STATE_RUNNING:
         return None
     failed, total = _terminal_host_counts(db, execution.id)
+    if failed <= _acknowledged_failures(execution):
+        return None
     breach = _threshold_breach_context(execution, failed, total)
     if breach is None:
         return None
     now = datetime.utcnow()
-    execution.state = EXECUTION_STATE_PAUSED
-    execution.paused_at = now
-    execution.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
-    _record_threshold_pause(execution, breach)
     db.flush()
-
+    claimed = (
+        db.query(PatchUpdateExecution)
+        .filter(
+            PatchUpdateExecution.id == execution.id,
+            PatchUpdateExecution.state == EXECUTION_STATE_RUNNING,
+        )
+        .update(
+            {
+                PatchUpdateExecution.state: EXECUTION_STATE_PAUSED,
+                PatchUpdateExecution.paused_at: now,
+                PatchUpdateExecution.pause_reason: PAUSE_REASON_THRESHOLD_EXCEEDED,
+            },
+            synchronize_session=False,
+        )
+    )
+    db.refresh(execution)
+    if not claimed:
+        return None
+    _record_threshold_pause(db, execution, breach)
     _emit_lifecycle_audit(
+        db,
         action=AUDIT_EXECUTION_PAUSED,
         execution=execution,
         actor_user_id=actor_user_id,
@@ -1983,6 +2369,7 @@ def _claim_host(
     db: Session,
     execution: PatchUpdateExecution,
     execution_host: PatchUpdateExecutionHost,
+    audit_actor: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """Claim a pending host for this dispatcher. Returns ``None`` when the claim
     is held, uncommitted, by the current transaction; otherwise the summary of
@@ -2029,6 +2416,35 @@ def _claim_host(
         state = locked.state
         db.commit()
         return _host_summary(execution_host, OUTCOME_NOT_RUNNING, execution_state=state)
+    # The candidate was selected some time ago; another dispatcher may have
+    # claimed and settled it since. Its state is read again under the lock, so
+    # a host that is no longer pending is left alone here and never stands as
+    # evidence of work left: a run whose every host is terminal is completed by
+    # whoever settled its last host, never paused.
+    current = (
+        db.query(PatchUpdateExecutionHost.state)
+        .filter(PatchUpdateExecutionHost.id == execution_host.id)
+        .scalar()
+    )
+    if current != EXECUTION_HOST_STATE_PENDING:
+        db.commit()
+        db.refresh(execution_host)
+        return _host_summary(execution_host, OUTCOME_SKIPPED_CLAIM)
+    # A failure committed earlier (by this dispatcher, another one or
+    # reconciliation) whose threshold pause was not recorded, because its
+    # event could not be written or the process stopped first, is judged here
+    # under the same lock, before any host is claimed. On a breach the pause
+    # and its event commit together; if they cannot, this raises and nothing
+    # is claimed. This host is still pending, so the run is not complete.
+    if locked is not None:
+        breach = _maybe_threshold_auto_pause(db, execution=locked, **audit_actor)
+        if breach is not None:
+            return _host_summary(
+                execution_host,
+                OUTCOME_NOT_RUNNING,
+                execution_state=locked.state,
+                threshold_pause=breach,
+            )
     running_here, running_earlier = _running_hosts_by_wave(
         db, execution.id, execution_host.wave_index
     )
@@ -2549,7 +2965,16 @@ def _process_host(
     rows + emits audit events. Returns a summary dict for the
     batch result envelope."""
     plan_host_id = execution_host.plan_host_id
-    left_alone = _claim_host(db, execution, execution_host)
+    left_alone = _claim_host(
+        db,
+        execution,
+        execution_host,
+        {
+            "actor_user_id": actor_user_id,
+            "actor_username": actor_username,
+            "actor_ip": actor_ip,
+        },
+    )
     if left_alone is not None:
         return left_alone
 
@@ -2638,12 +3063,8 @@ def _close_drained_execution(
         wave_index=None,
         no_pending=True,
     )
-    summary.completed_wave_indexes = _emit_unrecorded_wave_completions(
-        db, execution=execution, **audit_actor
-    )
-    if _maybe_finalize_execution(db, execution=execution, **audit_actor):
-        summary.finalized_state = execution.state
-    execution.progress_summary = _build_progress_summary(db, execution.id)
+    _run_lifecycle_hooks(db, execution, summary, audit_actor, pause_on_threshold=False)
+    _refresh_progress(db, execution)
     db.commit()
     db.refresh(execution)
     return summary
@@ -2666,7 +3087,7 @@ def _hold_for_reboot_gate(
     # Refresh progress_summary so the read API surfaces the
     # blocker context.
     execution.progress_summary = {
-        **(execution.progress_summary or {}),
+        **_lock_progress(db, execution),
         "wave_reboot_gate_blocker": gate_blocker,
     }
     db.commit()
@@ -2677,9 +3098,9 @@ def _hold_for_reboot_gate(
 def _clear_reboot_gate_blocker(db: Session, execution: PatchUpdateExecution) -> None:
     """Drop blocker context a previous call recorded."""
     if (execution.progress_summary or {}).get("wave_reboot_gate_blocker") is not None:
-        updated_summary = dict(execution.progress_summary or {})
-        updated_summary.pop("wave_reboot_gate_blocker", None)
-        execution.progress_summary = updated_summary
+        updated_summary = _lock_progress(db, execution)
+        if updated_summary.pop("wave_reboot_gate_blocker", None) is not None:
+            execution.progress_summary = updated_summary
         db.commit()
         db.refresh(execution)
 
@@ -2727,6 +3148,10 @@ def _run_lifecycle_hooks(
     execution: PatchUpdateExecution,
     summary: DispatchBatchSummary,
     audit_actor: Dict[str, Any],
+    *,
+    pause_on_threshold: bool = True,
+    wait: bool = True,
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> bool:
     """The lifecycle hooks after one host. Returns whether the batch
     must stop.
@@ -2738,24 +3163,49 @@ def _run_lifecycle_hooks(
        stop the loop.
     3. Threshold auto-pause: if not finalized, check the failure-threshold and
        pause if breached.
+
+    Steps 1 and 2 run under the execution's lifecycle lock and read the
+    execution again once it is held, so a dispatcher, a reconciliation pass and
+    a repeated pass never record the same wave or completion twice. Without the
+    lock (another worker holds it, or no connection is free) they are left to
+    the holder or a later pass, but step 3 still runs for an execution with work
+    left: its pause is a compare-and-set on ``running``, so no further host is
+    dispatched past a breach whoever holds the lock. An execution that is no
+    longer running is left as it is; a batch notices that before its next host.
     """
-    newly_done = _emit_unrecorded_wave_completions(
-        db, execution=execution, **audit_actor
-    )
-    for w in newly_done:
-        if w not in summary.completed_wave_indexes:
-            summary.completed_wave_indexes.append(w)
+    # Every caller has committed what it changed, so no row lock is held while
+    # waiting, and the session keeps its own connection while the lock takes
+    # another.
+    with _lifecycle_lock(db, execution.id, wait=wait) as held:
+        db.refresh(execution)
+        if execution.state != EXECUTION_STATE_RUNNING:
+            return False
+        if held:
+            newly_done = _emit_unrecorded_wave_completions(
+                db, execution=execution, evidence_runner=evidence_runner, **audit_actor
+            )
+            for w in newly_done:
+                if w not in summary.completed_wave_indexes:
+                    summary.completed_wave_indexes.append(w)
 
-    if _maybe_finalize_execution(db, execution=execution, **audit_actor):
-        summary.finalized_state = execution.state
+            if _maybe_finalize_execution(
+                db, execution=execution, evidence_runner=evidence_runner, **audit_actor
+            ):
+                summary.finalized_state = execution.state
+                return True
+        elif _execution_is_complete(db, execution.id):
+            # Nothing is left to dispatch; the holder or a later pass completes it.
+            return False
+
+        if not pause_on_threshold:
+            return False
+        breach = _maybe_threshold_auto_pause(db, execution=execution, **audit_actor)
+        if breach is None:
+            return False
+        summary.threshold_pause = breach
+        summary.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
+        db.commit()
         return True
-
-    breach = _maybe_threshold_auto_pause(db, execution=execution, **audit_actor)
-    if breach is None:
-        return False
-    summary.threshold_pause = breach
-    summary.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
-    return True
 
 
 def dispatch_next_batch(
@@ -2881,6 +3331,9 @@ def dispatch_next_batch(
         if stop_reason is not None:
             summary.dispatched_count -= 1
             summary.pause_reason = stop_reason
+            if host_summary.get("threshold_pause") is not None:
+                summary.threshold_pause = host_summary["threshold_pause"]
+                summary.pause_reason = PAUSE_REASON_THRESHOLD_EXCEEDED
             break
         if host_summary["outcome"] == OUTCOME_SKIPPED_CLAIM:
             # PRA-180 PATCH-01: a concurrent dispatcher claimed this host
@@ -2890,10 +3343,14 @@ def dispatch_next_batch(
             continue
         if not _count_host_result(db, summary, host_row, host_summary):
             continue
+        # The host's result is committed on its own: a lifecycle event that
+        # cannot be written must not take the outcome of a sent command with
+        # it. A pause owed for it is then recorded before any further claim.
+        db.commit()
         if _run_lifecycle_hooks(db, execution, summary, audit_actor):
             break
 
-    execution.progress_summary = _build_progress_summary(db, execution.id)
+    _refresh_progress(db, execution)
     db.commit()
     db.refresh(execution)
     return summary
@@ -2935,6 +3392,127 @@ def selected_packages_for_host(
 ) -> List[PatchUpdatePlanSelectedPackage]:
     """The packages the plan selected for one host, as the dispatch sees them."""
     return _selected_packages_for_host(db, plan_host_id)
+
+
+def complete_settled_hosts(
+    db: Session,
+    execution_id: int,
+    *,
+    actor_user_id: int,
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    evidence_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Optional[DispatchBatchSummary]:
+    """Bring a running execution's lifecycle up to date after hosts were settled
+    outside a batch, as the reconciliation of an interrupted dispatch settles
+    them.
+
+    It runs the bookkeeping a batch runs after a host, under the same lock: each
+    wave now complete is recorded with its ``wave_completed`` event and reboot
+    reconciliation, and when every host is terminal the execution is finalized
+    with its ``completed`` event, notification, CVE status and reboot queue.
+    Each happens once, whoever gets there first; the lock is only tried, since
+    a holder is already doing this work. The failure threshold is not evaluated
+    here: ``settle_reconciled_host`` decides it with the failure it settles.
+    Nothing is claimed or dispatched:
+    a pending, running or paused host stays as it is. ``evidence_runner``
+    carries any reboot-required probe. Returns ``None`` for an execution that is
+    not running, which is not touched."""
+    execution = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution_id)
+        .first()
+    )
+    if execution is None or execution.state != EXECUTION_STATE_RUNNING:
+        return None
+    summary = DispatchBatchSummary(
+        execution_id=execution.id,
+        wave_index=None,
+        no_pending=_select_lowest_pending_wave(db, execution.id) is None,
+    )
+    _run_lifecycle_hooks(
+        db,
+        execution,
+        summary,
+        {
+            "actor_user_id": actor_user_id,
+            "actor_username": actor_username,
+            "actor_ip": actor_ip,
+        },
+        pause_on_threshold=False,
+        wait=False,
+        evidence_runner=evidence_runner,
+    )
+    _refresh_progress(db, execution)
+    db.commit()
+    db.refresh(execution)
+    return summary
+
+
+def settle_reconciled_host(
+    db: Session,
+    execution_host: PatchUpdateExecutionHost,
+    selected_packages: List[PatchUpdatePlanSelectedPackage],
+    *,
+    succeeded: bool,
+    now: datetime,
+    actor_user_id: Optional[int],
+    actor_username: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+) -> Optional[PatchUpdateExecutionHost]:
+    """Settle an interrupted host from reconciled evidence, and decide the
+    failure threshold with it, in one transaction.
+
+    The execution row is locked first and then the host, the order a
+    dispatcher claiming a host takes them, so no dispatcher can claim another
+    host between a failure being recorded and the threshold being evaluated
+    for it. A failure that breaches the threshold while other hosts still have
+    work pauses the execution, and the host's result, the pause, its context
+    and its event are committed together; when no host is left, completion
+    takes precedence and nothing is paused. A host no longer running, settled
+    by a concurrent pass, is left as it is and ``None`` returned. Nothing is
+    dispatched. A failure to write the pause event commits nothing and raises,
+    leaving the host for a later pass."""
+    db.commit()
+    execution = (
+        db.query(PatchUpdateExecution)
+        .filter(PatchUpdateExecution.id == execution_host.execution_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    claimed = (
+        db.query(PatchUpdateExecutionHost)
+        .filter(
+            PatchUpdateExecutionHost.id == execution_host.id,
+            PatchUpdateExecutionHost.state == EXECUTION_HOST_STATE_RUNNING,
+        )
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if execution is None or claimed is None:
+        db.commit()
+        return None
+    settle_interrupted_host(
+        db, claimed, selected_packages, succeeded=succeeded, now=now, commit=False
+    )
+    db.flush()
+    if (
+        not succeeded
+        and execution.state == EXECUTION_STATE_RUNNING
+        and not _execution_is_complete(db, execution.id)
+    ):
+        _maybe_threshold_auto_pause(
+            db,
+            execution=execution,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+            actor_ip=actor_ip,
+        )
+    db.commit()
+    _record_cve_status_for_host(db, claimed)
+    return claimed
 
 
 def settle_interrupted_host(
